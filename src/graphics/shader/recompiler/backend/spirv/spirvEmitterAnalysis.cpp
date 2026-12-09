@@ -146,7 +146,11 @@ uint32_t ImageViewSizeType(EmitterState& state, ImageDimension dimension) {
 }
 
 namespace {
-void DecorateNonUniformDescriptor(EmitterState& state, uint32_t id, spv::Capability capability) {
+void DecorateNonUniformDescriptor(EmitterState& state, uint32_t id, spv::Capability capability,
+                                  bool force = false) {
+	// A wave-uniform index (UniformDescriptorScope) needs no NonUniform: drivers turn each
+	// NonUniform access into a loop over the distinct indices of the wave.
+	if (!force && state.uniform_descriptor_depth > 0u) return;
 	state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
 	state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
 	state.builder.RequireCapability(capability);
@@ -205,8 +209,10 @@ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampl
 	}
 	state.builder.AddFunction(spv::OpSampledImage, definition.sampled_type, sampled_image, image,
 	                          sampler_id);
-	if (array_index != 0u || sampler_dynamic) {
-		DecorateNonUniformDescriptor(state, sampled_image, spv::CapabilitySampledImageArrayNonUniformIndexing);
+	// A non-uniform sampler still makes the combination non-uniform inside a uniform image scope.
+	if ((array_index != 0u && state.uniform_descriptor_depth == 0u) || sampler_dynamic) {
+		DecorateNonUniformDescriptor(state, sampled_image, spv::CapabilitySampledImageArrayNonUniformIndexing,
+		                             true);
 	}
 	return sampled_image;
 }

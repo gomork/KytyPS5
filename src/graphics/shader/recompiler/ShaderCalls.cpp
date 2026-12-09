@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
 #include <functional>
@@ -635,6 +636,21 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			}
 			std::fprintf(stderr, "[diag] table call at pc 0x%08x: entry %zu target 0x%016llx left out: %s\n", call.pc,
 			             e, static_cast<unsigned long long>(site.table_entries[e].address), error.c_str());
+		}
+		// [diag] KYTY_DIAG_TABLE_FUNCTIONS=N links only the first N distinct functions (by address);
+		// calls to the others are skipped. Measures how the driver's compile time grows with N.
+		if (const char* limit_text = std::getenv("KYTY_DIAG_TABLE_FUNCTIONS"); limit_text != nullptr) {
+			const auto        limit = static_cast<size_t>(std::strtoul(limit_text, nullptr, 10));
+			std::vector<uint64_t> kept;
+			std::erase_if(usable, [&](size_t e) {
+				const auto address = site.table_entries[e].address;
+				if (std::ranges::find(kept, address) != kept.end()) return false;
+				if (kept.size() >= limit) return true;
+				kept.push_back(address);
+				return false;
+			});
+			std::fprintf(stderr, "[diag] table call at pc 0x%08x: KYTY_DIAG_TABLE_FUNCTIONS=%zu keeps %zu functions\n",
+			             call.pc, limit, kept.size());
 		}
 		std::vector<std::pair<size_t, size_t>> case_branches; // chain branch index, entry index
 		std::vector<size_t>                    next_entry;    // branches to the following entry's tests

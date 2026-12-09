@@ -649,6 +649,9 @@ struct DescriptorSource {
 			// are its rows; their pointers lead to the V# that holds the descriptor table.
 			uint64_t function_address = 0;
 			uint32_t target_offset    = 0;
+			// The key is the same on every lane (a constant, or built from ReadFirstLane), so its
+			// descriptor accesses need no NonUniform decoration.
+			bool uniform_key = false;
 
 			bool operator==(const PointerTable& other) const = default;
 		};

@@ -765,16 +765,18 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				uint64_t    base = 0, size = 0, entries = 0;
 				const char* mode = "no V#";
 				double      heap_ms = 0.0;
+				size_t      kinds   = 0;
 				std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 				~DiagReport() {
 					static std::atomic<uint32_t> printed {0};
 					const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 					if (printed.fetch_add(1) < 400u || ms > 50.0) {
 						std::fprintf(stderr,
-						             "[diag] buffered %s %u: V# 0x%llx size %llu, %s, %llu entries, %.1f ms (heap acquire %.1f ms)\n",
+						             "[diag] buffered %s %u: V# 0x%llx size %llu, %s, %llu entries, %zu kinds, %.1f ms "
+						             "(heap acquire %.1f ms)\n",
 						             dword_count == 8u ? "image" : "sampler", resource,
 						             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size), mode,
-						             static_cast<unsigned long long>(entries), ms, heap_ms);
+						             static_cast<unsigned long long>(entries), kinds, ms, heap_ms);
 						std::fflush(stderr);
 					}
 				}
@@ -813,7 +815,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				    runtime.image_heap->Acquire({base, size, p.stride, p.offset, count, &image}, view);
 				diag.heap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - heap_start).count();
 				if (acquired) {
-					diag.mode = "heap";
+					diag.mode  = "heap";
+					diag.kinds = view.kinds.size();
 					snapshot.specialization_reads.emplace_back(base, size);
 					if (view.kinds.empty()) return true;
 					auto root = root_resource;

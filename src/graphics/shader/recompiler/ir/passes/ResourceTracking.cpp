@@ -3419,6 +3419,30 @@ private:
 				auto*      block = handle.Parent();
 				const auto where = std::ranges::find_if(block->Instructions(),
 				    [&](const Inst& inst) { return &inst == &handle; });
+				// A key from constants and ReadFirstLane (a waterfall loop's index) is the same on every
+				// lane; arithmetic over such values keeps it so.
+				const auto uniform = [&](auto&& self, Value value, uint32_t depth) -> bool {
+					value = value.Resolve();
+					if (value.IsImmediate()) return true;
+					const auto* inst = value.TryInstruction();
+					if (inst == nullptr || depth > 16u) return false;
+					switch (inst->GetOpcode()) {
+						case ValueOpcode::ReadFirstLane: return true;
+						case ValueOpcode::IAdd32:
+						case ValueOpcode::IMul32:
+						case ValueOpcode::ShiftLeftLogical32:
+						case ValueOpcode::ShiftRightLogical32:
+						case ValueOpcode::BitwiseAnd32:
+						case ValueOpcode::BitwiseOr32:
+						case ValueOpcode::UMin32:
+						case ValueOpcode::UMax32:
+							for (size_t i = 0; i < inst->NumArgs(); ++i)
+								if (!self(self, inst->Arg(i), depth + 1u)) return false;
+							return true;
+						default: return false;
+					}
+				};
+				child.uniform_key = child_key.IsEmpty() || uniform(uniform, child_key, 0u);
 				if (child_key.IsEmpty()) {
 					key = Value(child.offset);
 				} else {

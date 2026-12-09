@@ -30,6 +30,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <fmt/format.h>
 #include <limits>
 #include <ranges>
@@ -287,6 +289,30 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	if (program.call_source) {
+		// [diag] Linked call programs: SPIR-V size and the instructions that drive driver compile time.
+		std::map<uint32_t, uint32_t> opcodes;
+		for (size_t word = 5; word < result.spirv.size();) {
+			const auto count = result.spirv[word] >> 16u;
+			opcodes[result.spirv[word] & 0xffffu]++;
+			word += count == 0u ? 1u : count;
+		}
+		uint32_t samples = 0;
+		for (uint32_t op = 87; op <= 98; ++op) samples += opcodes[op]; // OpImageSample* .. OpImageRead
+		std::fprintf(stderr,
+		             "[diag] program 0x%016llx SPIR-V: %zu words, %u image ops, %u OpSwitch, %u OpLoopMerge, "
+		             "%u OpSelectionMerge, %u OpPhi, %u OpLabel, %u OpBranchConditional\n",
+		             static_cast<unsigned long long>(key.hash), result.spirv.size(), samples, opcodes[251],
+		             opcodes[246], opcodes[247], opcodes[245], opcodes[248], opcodes[250]);
+		std::error_code ec;
+		std::filesystem::create_directories("_diag", ec);
+		const auto path = fmt::format("_diag/{}_{:016x}.spv", stage, key.hash);
+		if (auto* file = std::fopen(path.c_str(), "wb")) {
+			std::fwrite(result.spirv.data(), sizeof(uint32_t), result.spirv.size(), file);
+			std::fclose(file);
+		}
+		std::fflush(stderr);
+	}
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,

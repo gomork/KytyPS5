@@ -113,6 +113,9 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// Nonzero while emitting descriptor accesses whose index is the same on every lane, which
+	// therefore need no NonUniform decoration (see UniformDescriptorScope).
+	uint32_t                                         uniform_descriptor_depth = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
@@ -171,6 +174,28 @@ struct EmitterState {
 	std::vector<OutputBinding> outputs;
 	std::vector<uint32_t>      interface_variables;
 };
+
+// Marks descriptor accesses emitted in its lifetime as wave-uniform when `uniform` is true.
+struct UniformDescriptorScope {
+	EmitterState& state;
+	bool          active;
+	UniformDescriptorScope(EmitterState& state, bool uniform): state(state), active(uniform) {
+		if (active) ++state.uniform_descriptor_depth;
+	}
+	~UniformDescriptorScope() {
+		if (active) --state.uniform_descriptor_depth;
+	}
+	UniformDescriptorScope(const UniformDescriptorScope&)            = delete;
+	UniformDescriptorScope& operator=(const UniformDescriptorScope&) = delete;
+};
+
+// Whether a descriptor source is a buffered pointer table with a wave-uniform key.
+inline bool UniformBufferedSource(const EmitterState& state, uint32_t source) {
+	if (source >= state.program.descriptor_sources.size()) return false;
+	const auto& indirect = state.program.descriptor_sources[source].indirect_descriptor;
+	return indirect && indirect->pointer_table && indirect->pointer_table->buffered &&
+	       indirect->pointer_table->uniform_key;
+}
 
 uint32_t TypeVoid(EmitterState& state);
 uint32_t TypeBool(EmitterState& state);

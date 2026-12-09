@@ -86,6 +86,45 @@ Blocking findings:
   buffers, so the heap would need a region spanning them (if they share an arena) or support for
   many small regions, and samplers and buffers need equivalent treatment.
 
+## Driver compile time (AMD RX 7900 XTX, Windows driver)
+
+With per-function linking and the heap, the material shader materializes in ~12 ms and emits
+SPIR-V in ~0.3 s, but `vkCreateComputePipelines` does not scale:
+
+| Linked functions | SPIR-V words | Blocks / Phis | Driver compile |
+|---|---|---|---|
+| 1 | 248,626 | 2,655 / 4,797 | 34 s |
+| 14 | 822,671 | 12,285 / 13,510 | > 30 min, unfinished |
+| 14, `DISABLE_OPTIMIZATION` | same | same | > 29 min, unfinished |
+
+SPIR-V grows linearly per function (~670 phis, ~360 selections each); the driver's code
+generation for one huge function does not, and its optimizer is not the cause. Dropping
+`NonUniform` for wave-uniform keys did not change it either. On the PS5 `S_SWAPPC_B64` is a real
+call into separately compiled code; Vulkan compute has no function pointers, so inlining every
+target is what breaks. Ray-tracing callable shaders would restore real calls but give no wave
+guarantees, and the material functions and caller rely on readfirstlane waterfalls and
+wave-relative LDS.
+
+## Split passes (next)
+
+Side effects of the material shader: 8 `IMAGE_STORE`s at the end of the caller, per-lane scratch
+(`FLAT_STORE_DWORD`, 91) and wave-relative LDS (`DS_*_ADDTID`); no atomics, GDS or messages. So
+the guest dispatch can run as several passes, each linking a few functions:
+
+1. Buckets: function address -> bucket b of B (fixed B, about 2 functions per bucket). Pass b links
+   only the functions of bucket b; its compile stays near the 1-function cost.
+2. Lane kill: the compare chain's no-match path kills the active lanes (`V_MOV_B32 v<alive>, 1`
+   on a VGPR the shader does not use; unknown targets are kept alive in pass 0 only). The
+   translator initializes that VGPR to 0 at entry and ANDs every EXEC write (`SetExec`, and the
+   `exec_lo` / `exec_hi` masks) with "alive", so a guest restore of a saved mask cannot revive a
+   killed lane, and its later stores are masked off. Each pixel is then written by the pass that
+   shades it.
+3. Programs: the pipeline cache key gets the pass index; each pass has its own `ShaderSource`
+   (linked with its bucket) and modules. The compute dispatch path issues the guest dispatch once
+   per pass with that pass's program.
+4. Risks: lanes without a material run (and store) in every pass, which is only correct if the
+   output is not read back and modified; GPU cost of the shared part grows with B.
+
 ## Open questions
 
 - Whether `TryMakeNestedDescriptor`'s child-key handling can host the extra level, or a

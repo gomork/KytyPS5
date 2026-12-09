@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -458,21 +459,35 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (module.info.info.uses_gds) {
 		info.flags = vk::PipelineCreateFlagBits::eDispatchBase;
 	}
+	// Programs with linked call targets (material table calls) produce very large, branchy
+	// shaders whose driver compile time grows far faster than their size (Wolverine on AMD: 34 s
+	// for one linked function, over 30 min for 14). Skipping driver optimization keeps it bounded.
+	// KYTY_CALL_PIPELINE_OPTIMIZE=1 restores normal optimization.
+	static const bool optimize_call_pipelines = [] {
+		const char* value = std::getenv("KYTY_CALL_PIPELINE_OPTIMIZE");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (!module.function_code.empty() && !optimize_call_pipelines) {
+		info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+	}
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
+	const auto diag_driver_start = std::chrono::steady_clock::now();
 	const auto result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
+	const auto diag_driver_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	    std::chrono::steady_clock::now() - diag_driver_start).count();
 	{
 		// [diag] Every compute pipeline built, in order, so the last ones before a GPU hang stand out.
 		static std::atomic<uint32_t> diag_compute_pipelines {0};
 		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 		    std::chrono::steady_clock::now().time_since_epoch()).count();
-		std::fprintf(stderr, "[diag] cs #%u shader=0x%016llx wave=%u t=%lld ms %s\n",
+		std::fprintf(stderr, "[diag] cs #%u shader=0x%016llx wave=%u t=%lld ms %s driver=%lld ms\n",
 		             diag_compute_pipelines.fetch_add(1) + 1u,
 		             static_cast<unsigned long long>(module.info.shader_hash),
 		             static_cast<unsigned>(wave_size), static_cast<long long>(elapsed_ms),
-		             result == vk::Result::eSuccess ? "ok" : "FAILED");
+		             result == vk::Result::eSuccess ? "ok" : "FAILED", static_cast<long long>(diag_driver_ms));
 		std::fflush(stderr);
 	}
 	if (result != vk::Result::eSuccess) {

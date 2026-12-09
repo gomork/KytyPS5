@@ -681,6 +681,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	    image.indirect_resources.size() < 2u) {
 		ctx.Fail(inst, "has no indirect image runtime mapping");
 	}
+	const UniformDescriptorScope uniform_scope(state, UniformBufferedSource(state, image.source));
 	if (image.heap) {
 		const auto entry = EmitImageHeapEntry(state, key, image.indirect_mapping_offset);
 		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
@@ -847,7 +848,9 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 				    samplers[index].indirect_search_iterations, 0u);
 			array_index = SamplerArrayIndex(state, selected, candidates);
 		}
-		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u};
+		const bool                   uniform = UniformBufferedSource(state, samplers[index].source);
+		const UniformDescriptorScope uniform_scope(state, uniform);
+		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u && !uniform};
 	};
 	const auto& image = state.program.info.images[mem.resource];
 	load(image);
