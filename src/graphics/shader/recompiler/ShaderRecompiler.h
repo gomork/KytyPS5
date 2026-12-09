@@ -45,17 +45,38 @@ struct CompileResult {
 // Decoded source and typed scalar call queries are retained once per cache source.
 struct ShaderSource {
 	struct Call {
+		// One target dword pair read from a CPU-reachable table at a GPU-chosen entry
+		// (target = table[id * stride + dword_offset]): every entry is a candidate.
+		struct TableEntry {
+			uint32_t              low;
+			uint32_t              high;
+			uint64_t              address;
+			std::vector<uint32_t> data; // Values of table_data registers for this entry.
+			bool                  operator==(const TableEntry& other) const = default;
+		};
 		uint32_t instruction;
 		std::array<IR::Value, 2> target;
 		std::bitset<128> preserved_registers;
 		uint64_t address = 0;
+		bool                     table = false;
+		std::array<IR::Value, 4> table_descriptor;
+		uint32_t                 table_stride = 0;
+		std::array<uint32_t, 2>  table_dword_offset {};
+		// Other registers loaded from the same entry (scalar register, byte offset in the entry),
+		// such as a data pointer passed to the function; each case sets them to its entry's values.
+		std::vector<std::pair<uint32_t, uint32_t>> table_data;
+		std::vector<TableEntry>  table_entries;
 	};
 	struct Linked {
-		struct Function { uint32_t offset; uint32_t size; };
+		struct Function { uint32_t offset; uint32_t size; uint64_t address = 0; };
 		std::vector<uint32_t> code;
 		Decoder::Program decoded;
 		std::vector<Function> functions;
 		std::vector<uint32_t> observed_function;
+		// Per call site, the table entries the link used (empty for single-target calls).
+		std::vector<std::vector<Call::TableEntry>> table_entries;
+		// Per call site, the single target the link used (0 for table calls).
+		std::vector<uint64_t> call_addresses;
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;

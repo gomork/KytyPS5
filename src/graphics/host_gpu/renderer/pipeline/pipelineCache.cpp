@@ -28,6 +28,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
@@ -37,6 +38,11 @@
 #include <utility>
 #include <vector>
 #include <xxhash.h>
+
+namespace Libs::Graphics::ShaderRecompiler::IR {
+// [diag] Selector fallbacks taken on the calling thread (ResourceMaterialization.cpp).
+uint32_t DiagSelectorFallbackCount();
+} // namespace Libs::Graphics::ShaderRecompiler::IR
 
 namespace Libs::Graphics {
 
@@ -203,6 +209,34 @@ std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
 	    : std::span<const uint32_t>{};
 }
 
+// Marks resource_plan as the plan of the current linked function code.
+void PipelineCache::Program::RememberLinkedPlan() {
+	const auto code = FunctionCode();
+	active_plan_code.assign(code.begin(), code.end());
+}
+
+// After a relink: parks the active plan under its code and, if the new code was linked before,
+// makes that plan active again. Plans cannot be copied, so they move between the two places.
+bool PipelineCache::Program::RestoreLinkedPlan() {
+	constexpr size_t MaxLinkedPlans = 16;
+	const auto       code           = FunctionCode();
+	if (!active_plan_code.empty() && !std::ranges::equal(active_plan_code, code)) {
+		std::erase_if(linked_plans, [&](const auto& plan) { return plan.first == active_plan_code; });
+		if (linked_plans.size() >= MaxLinkedPlans) linked_plans.erase(linked_plans.begin());
+		linked_plans.emplace_back(std::move(active_plan_code), std::move(resource_plan));
+		active_plan_code.clear();
+	}
+	const auto found = std::ranges::find_if(linked_plans, [&](const auto& plan) {
+		return std::ranges::equal(plan.first, code);
+	});
+	if (found == linked_plans.end()) return false;
+	resource_plan              = std::move(found->second);
+	active_plan_code           = std::move(found->first);
+	resource_plan.source_reads = call_source->reads;
+	linked_plans.erase(found);
+	return true;
+}
+
 bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
 	const auto revision = call_source->revision;
 	ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
@@ -330,10 +364,24 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
-		if (cached.skip_dispatch) return nullptr;
+		if (cached.skip_dispatch) {
+			// [diag] Upstream's unsupported-callable skip: report when (and how often) it fires.
+			static std::atomic<uint32_t> diag_skips {0};
+			const auto count = diag_skips.fetch_add(1) + 1u;
+			if (count <= 5u || (count & (count - 1u)) == 0u) {
+				const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+				    std::chrono::steady_clock::now().time_since_epoch()).count();
+				std::fprintf(stderr, "[diag] callable skip: dispatch #%u of shader 0x%016llx t=%lld ms\n", count,
+				             static_cast<unsigned long long>(params.hash), static_cast<long long>(ms));
+				std::fflush(stderr);
+			}
+			return nullptr;
+		}
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
+			// A linked version seen before: its plan (and usually its module) is still known.
+			if (source_changed && cached.RestoreLinkedPlan()) source_changed = false;
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);
@@ -381,10 +429,22 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
+		std::fprintf(stderr, "[diag] program %s addr=0x%016llx hash=0x%016llx\n",
+		             ShaderRecompiler::StageName(options.stage), static_cast<unsigned long long>(params.Base()),
+		             static_cast<unsigned long long>(params.hash));
+		std::fflush(stderr);
+		const auto diag_fallbacks = ShaderRecompiler::IR::DiagSelectorFallbackCount();
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
+		if (ShaderRecompiler::IR::DiagSelectorFallbackCount() != diag_fallbacks) {
+			std::fprintf(stderr, "[diag] shader 0x%016llx (%s) uses the selector fallback\n",
+			             static_cast<unsigned long long>(params.hash), ShaderRecompiler::StageName(options.stage));
+			std::fflush(stderr);
+		}
+		if (program.call_source) program.RememberLinkedPlan();
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		entry->second.RememberLinkedPlan();
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
 			return bind(*module);
 		}
@@ -791,6 +851,48 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		                     Prospero::IsRectList(user_config.GetPrimType()));
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
+	{
+		// [diag] KYTY_DIAG_SKIP_DRAW=11d0134500,... skips every draw that uses a vertex, mesh,
+		// tessellation or pixel shader at one of those guest addresses (hex, 0x optional).
+		// A null first vertex module makes PrepareDrawRenderState drop the draw.
+		static const std::vector<uint64_t> skip_addresses = [] {
+			std::vector<uint64_t> list;
+			const char*           value = std::getenv("KYTY_DIAG_SKIP_DRAW");
+			while (value != nullptr && *value != '\0') {
+				char* end     = nullptr;
+				const auto address = std::strtoull(value, &end, 16);
+				if (end == value) break;
+				list.push_back(address);
+				std::fprintf(stderr, "[diag] skip-draw: will skip draws using the shader at 0x%016llx\n",
+				             static_cast<unsigned long long>(address));
+				value = *end == ',' ? end + 1 : end;
+			}
+			std::fflush(stderr);
+			return list;
+		}();
+		if (!skip_addresses.empty()) {
+			const auto listed = [&](const ShaderParams& params) {
+				return std::ranges::find(skip_addresses, params.Base()) != skip_addresses.end();
+			};
+			uint64_t matched = 0;
+			for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
+				if (listed(vertex_params[i])) matched = vertex_params[i].Base();
+			}
+			if (pixel_active && listed(pixel_params)) matched = pixel_params.Base();
+			if (matched != 0) {
+				vertex_info[0].stage.module = nullptr;
+				static std::atomic<uint32_t> skipped {0};
+				const auto count = skipped.fetch_add(1) + 1u;
+				if (count <= 5u || (count & (count - 1u)) == 0u) {
+					std::fprintf(stderr, "[diag] skip-draw: skipped draw #%u (shader at 0x%016llx, %s)\n",
+					             count, static_cast<unsigned long long>(matched),
+					             mesh_active ? "mesh" : tess_active ? "tessellation" : "vertex");
+					std::fflush(stderr);
+				}
+				return;
+			}
+		}
+	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
@@ -812,6 +914,36 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
                                                      ShaderComputeInputInfo&      input_info) {
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto        params      = PrepareProgram(regs, input_info);
+	{
+		// [diag] KYTY_DIAG_SKIP_CS=11d0288800,11d04f8800,... skips every dispatch of the compute
+		// shaders at those guest addresses (hex, 0x optional), to find the one that hangs the GPU.
+		static const std::vector<uint64_t> skip_addresses = [] {
+			std::vector<uint64_t> list;
+			const char*           value = std::getenv("KYTY_DIAG_SKIP_CS");
+			while (value != nullptr && *value != '\0') {
+				char* end     = nullptr;
+				const auto address = std::strtoull(value, &end, 16);
+				if (end == value) break;
+				list.push_back(address);
+				std::fprintf(stderr, "[diag] skip-cs: will skip compute shader at 0x%016llx\n",
+				             static_cast<unsigned long long>(address));
+				value = *end == ',' ? end + 1 : end;
+			}
+			std::fflush(stderr);
+			return list;
+		}();
+		if (!skip_addresses.empty() &&
+		    std::ranges::find(skip_addresses, params.Base()) != skip_addresses.end()) {
+			static std::atomic<uint32_t> skipped {0};
+			const auto count = skipped.fetch_add(1) + 1u;
+			if (count <= 5u || (count & (count - 1u)) == 0u) {
+				std::fprintf(stderr, "[diag] skip-cs: skipped dispatch #%u of shader at 0x%016llx\n", count,
+				             static_cast<unsigned long long>(params.Base()));
+				std::fflush(stderr);
+			}
+			return nullptr;
+		}
+	}
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;

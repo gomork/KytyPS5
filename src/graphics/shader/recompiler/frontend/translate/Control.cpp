@@ -201,7 +201,10 @@ void Translator::S_INST_PREFETCH() {
 }
 
 void Translator::S_GETPC_B64(const Decoder::Instruction& inst) {
-	const auto base    = IR::U64(ir.Emit(IR::ValueOpcode::GetShaderBase));
+	// Flag 1 marks a call's return address (S_SWAPPC_B64): linked shaders must not keep it,
+	// while an ordinary S_GETPC_B64 (pc-relative data) stays shader-relative and is allowed.
+	const auto base = IR::U64(ir.Emit(IR::ValueOpcode::GetShaderBase, {},
+	                                  uint64_t {inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ? 1u : 0u}));
 	const auto address = IR::U64(
 	    ir.Emit(IR::ValueOpcode::IAdd64, {base, IR::Value(static_cast<uint64_t>(inst.pc) + 4u)}));
 	if (inst.dst.kind == Decoder::OperandKind::Null) {

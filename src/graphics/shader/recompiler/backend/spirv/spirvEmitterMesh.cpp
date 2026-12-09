@@ -153,14 +153,38 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.builder.AllocateId());
+	// Workgroup memory starts undefined: a workgroup whose guest code never allocates outputs
+	// must report zero vertices and primitives, not whatever the slots held. The barrier orders
+	// these stores before the guest's own allocation store.
+	state.lane_half  = 0;
+	const auto first = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), first, EmitLocalInvocationIndex(state),
+	                          ConstantU32(state, 0));
+	EmitIfCondition(state, first, [&] {
+		for (uint32_t field = 0; field < 2; field++) {
+			state.builder.AddFunction(spv::OpStore,
+			                          MeshElement(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+			                                      TypeU32(state), ConstantU32(state, field)),
+			                          ConstantU32(state, 0));
+		}
+	});
+	EmitBarrier(state);
 	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
 	                          state.mesh_guest_func);
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
-	const auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 0));
-	const auto primitives = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 1));
+	// OpSetMeshOutputsEXT counts above the declared OutputVertices / OutputPrimitivesEXT are
+	// undefined behavior; the guest's 10- and 11-bit fields can exceed them, and some drivers
+	// (AMD) hang the GPU on it. Clamp to what the shader declared.
+	const auto& mesh_limits = state.input_info.vertex->mesh;
+	const auto vertices   = EmitUMin32(state,
+	                                   MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+	                                            TypeU32(state), ConstantU32(state, 0)),
+	                                   ConstantU32(state, mesh_limits.max_vertices));
+	const auto primitives = EmitUMin32(state,
+	                                   MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+	                                            TypeU32(state), ConstantU32(state, 1)),
+	                                   ConstantU32(state, mesh_limits.max_primitives));
 	state.builder.AddFunction(spv::OpSetMeshOutputsEXT, vertices,
 	                          primitives); // OpSetMeshOutputsEXT
 	for (uint32_t half = 0; half < state.lane_count; half++) {

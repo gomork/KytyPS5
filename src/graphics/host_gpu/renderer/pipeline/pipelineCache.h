@@ -218,8 +218,15 @@ private:
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
+		// Resource plans of recently linked call targets (by linked function code), so a call
+		// table that switches back to a version seen before reuses its plan and compiled module
+		// instead of translating the whole linked program again.
+		std::vector<std::pair<std::vector<uint32_t>, ShaderRecompiler::IR::ResourcePlan>> linked_plans;
+		std::vector<uint32_t> active_plan_code; // Linked function code of resource_plan.
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		void RememberLinkedPlan();
+		bool RestoreLinkedPlan();
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,

@@ -8,6 +8,10 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -414,6 +418,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
+	if (result != vk::Result::eSuccess) {
+		std::fprintf(stderr, "[diag] createGraphicsPipelines failed: %s stages=", vk::to_string(result).c_str());
+		for (const auto* stage: stages) {
+			std::fprintf(stderr, " 0x%016llx",
+			             static_cast<unsigned long long>(stage != nullptr ? stage->info.shader_hash : 0u));
+		}
+		std::fprintf(stderr, "\n");
+		std::fflush(stderr);
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
@@ -450,6 +463,24 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	const auto result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
+	{
+		// [diag] Every compute pipeline built, in order, so the last ones before a GPU hang stand out.
+		static std::atomic<uint32_t> diag_compute_pipelines {0};
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		    std::chrono::steady_clock::now().time_since_epoch()).count();
+		std::fprintf(stderr, "[diag] cs #%u shader=0x%016llx wave=%u t=%lld ms %s\n",
+		             diag_compute_pipelines.fetch_add(1) + 1u,
+		             static_cast<unsigned long long>(module.info.shader_hash),
+		             static_cast<unsigned>(wave_size), static_cast<long long>(elapsed_ms),
+		             result == vk::Result::eSuccess ? "ok" : "FAILED");
+		std::fflush(stderr);
+	}
+	if (result != vk::Result::eSuccess) {
+		std::fprintf(stderr, "[diag] createComputePipelines failed: %s shader=0x%016llx wave=%u\n",
+		             vk::to_string(result).c_str(), static_cast<unsigned long long>(module.info.shader_hash),
+		             static_cast<unsigned>(wave_size));
+		std::fflush(stderr);
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 

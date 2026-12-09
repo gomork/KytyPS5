@@ -609,9 +609,12 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	simplify();
 	if (decoded.has_swap_pc) {
 		// Leaf returns are resolved CFG edges; native PC values must not escape into GPU data.
+		// Only call return addresses (flag 1) are checked: the caller's own S_GETPC_B64 reads
+		// stay shader-relative, as in shaders without calls.
 		for (const auto* block: ir.blocks)
 			for (const auto& inst: *block)
-				EXIT_NOT_IMPLEMENTED(inst.GetOpcode() == IR::ValueOpcode::GetShaderBase);
+				EXIT_NOT_IMPLEMENTED(inst.GetOpcode() == IR::ValueOpcode::GetShaderBase &&
+				                     inst.Flags<uint64_t>() != 0u);
 	}
 	LowerTessellationMemory(ir, options);
 	std::string cfg_dump;

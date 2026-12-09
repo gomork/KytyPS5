@@ -544,9 +544,12 @@ struct Bindings {
 };
 
 struct ShaderInfo {
-	static constexpr uint32_t MaxBufferRoots  = 64;
-	static constexpr uint32_t MaxImages       = 64;
-	static constexpr uint32_t MaxSamplers     = 32;
+	// [diag] Raised from 64/64/32: a table call specialized per entry (Wolverine's material
+	// pass, 47 entries) binds each entry's resources separately. Device limits are still
+	// checked when the pipeline layout is created (shaders.cpp).
+	static constexpr uint32_t MaxBufferRoots  = 1024;
+	static constexpr uint32_t MaxImages       = 512;
+	static constexpr uint32_t MaxSamplers     = 256;
 
 	std::vector<BufferResource>      buffers;
 	std::vector<ImageResource>       images;

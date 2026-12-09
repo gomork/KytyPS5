@@ -23,8 +23,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
+#include <functional>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <semaphore>
@@ -35,6 +38,9 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+// [diag] Frames handed to presentation, for the GPU heartbeat.
+static std::atomic<uint32_t>      g_diag_flips        = 0;
+static std::atomic<int64_t>       g_diag_last_flip_ms = 0;
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -263,6 +269,39 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		// [diag] Report a wait that keeps failing: the queue stops here until the value arrives.
+		// Tracked per address: queues sharing the GPU thread may each wait on their own value.
+		// Blocked queues are retried about every 100 ms, so a gap of over a second means the
+		// earlier wait at this address was satisfied and this is a new one.
+		struct DiagWait {
+			uint64_t                              ref = 0;
+			std::chrono::steady_clock::time_point since;
+			std::chrono::steady_clock::time_point last_seen;
+			std::chrono::steady_clock::time_point reported;
+		};
+		thread_local std::unordered_map<const void*, DiagWait> diag_waits;
+		const auto now = std::chrono::steady_clock::now();
+		auto [entry, inserted] = diag_waits.try_emplace(addr);
+		auto& diag             = entry->second;
+		if (inserted || diag.ref != static_cast<uint64_t>(ref) ||
+		    now - diag.last_seen > std::chrono::seconds(1)) {
+			diag = {.ref = static_cast<uint64_t>(ref), .since = now, .last_seen = now, .reported = {}};
+		}
+		diag.last_seen = now;
+		if (now - diag.since > std::chrono::seconds(2) &&
+		    now - diag.reported > std::chrono::seconds(5)) {
+			diag.reported = now;
+			const auto seconds =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(now - diag.since).count() / 1000.0;
+			std::fprintf(stderr,
+			             "[diag] wait_reg_mem stuck %.1f s: addr=%p value=0x%llx ref=0x%llx mask=0x%llx "
+			             "func=%u size=%u thread=%zx\n",
+			             seconds, static_cast<const void*>(addr),
+			             static_cast<unsigned long long>(*addr), static_cast<unsigned long long>(ref),
+			             static_cast<unsigned long long>(mask), func, static_cast<unsigned>(sizeof(T) * 8u),
+			             std::hash<std::thread::id> {}(std::this_thread::get_id()));
+			std::fflush(stderr);
+		}
 		SuspendPm4();
 	}
 }
@@ -416,6 +455,35 @@ void GuestGpu::ThreadRun(void* data) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));
 	}
+	// [diag] Heartbeat: frames presented and what each guest queue holds, every 5 seconds.
+	std::thread([gpu] {
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::seconds(5));
+			std::string queues;
+			bool        processing = false;
+			size_t      commands   = 0;
+			{
+				Common::LockGuard lock(gpu->m_queue_mutex);
+				if (gpu->m_stopping) return;
+				processing = gpu->m_processing;
+				commands   = gpu->m_commands.size();
+				for (uint32_t id = 0; id < QueueCount; id++) {
+					const auto& queue = gpu->m_queues[id];
+					if (queue.empty()) continue;
+					queues += fmt::format(" q{}={}{}{}", id, queue.size(),
+					                      queue.front().blocked ? " blocked" : "",
+					                      queue.front().type == SubmissionType::FlipPreparation ? " (flip next)" : "");
+				}
+			}
+			const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			    std::chrono::steady_clock::now().time_since_epoch()).count();
+			const auto last   = g_diag_last_flip_ms.load();
+			std::fprintf(stderr, "[diag] gpu heartbeat: flips=%u last_flip=%.1f s ago busy=%d commands=%zu queues:%s\n",
+			             g_diag_flips.load(), last == 0 ? -1.0 : (now_ms - last) / 1000.0, processing ? 1 : 0,
+			             commands, queues.empty() ? " all empty" : queues.c_str());
+			std::fflush(stderr);
+		}
+	}).detach();
 
 	for (;;) {
 		Submission                   submission;
@@ -525,6 +593,9 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			break;
 		case SubmissionType::FlipPreparation:
+			g_diag_flips.fetch_add(1);
+			g_diag_last_flip_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+			    std::chrono::steady_clock::now().time_since_epoch()).count());
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
 		case SubmissionType::SuspendPoint:
