@@ -197,16 +197,13 @@ bool RecognizeTableCall(const IR::ResourcePlan& plan, const std::array<IR::Value
 		site.table_descriptor[i] = resource->Arg(i);
 	}
 	// The registers after the target pair often carry the rest of the entry (a data pointer for
-	// the function). Recorded ones become constants per case, so the function's resources
-	// resolve from a known address.
+	// the function). They stay as loaded: each function is linked once, and resource tracking
+	// plans descriptors read through that pointer as pointer-selected candidates, so changes to
+	// the entries' data neither relink nor recompile. (Per-entry constants, table_data, made
+	// every new material mix a new program.)
+	static_cast<void>(read_register);
+	static_cast<void>(target_reg);
 	site.table_data.clear();
-	for (uint32_t reg = target_reg + 2u; reg < target_reg + 6u && reg < 105u; ++reg) {
-		TableRead data;
-		if (!MatchTableRead(plan, read_register(reg), data).empty() || !SameTableEntry(halves[0], data) ||
-		    data.offset + 4u > stride || (data.offset & 3u) != 0u)
-			continue;
-		site.table_data.emplace_back(reg, data.offset);
-	}
 	site.table        = true;
 	site.table_stride = stride;
 	return true;
@@ -410,6 +407,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 					site.table_entries.push_back(candidate);
 			}
 			EXIT_NOT_IMPLEMENTED(site.table_entries.size() > 256u);
+			// Row order does not matter to the chain; a stable order keeps the linked program
+			// unchanged while only the table's rows or data move.
+			std::ranges::sort(site.table_entries, {}, [](const ShaderSource::Call::TableEntry& entry) {
+				return std::pair {entry.address, entry.low};
+			});
 			site.address = 0;
 			continue;
 		}

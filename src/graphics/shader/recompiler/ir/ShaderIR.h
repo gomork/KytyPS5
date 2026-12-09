@@ -641,6 +641,10 @@ struct DescriptorSource {
 			uint32_t stride = 0;
 			uint32_t count = 1;
 			bool indexed = false; // Parent pointers use raw MUBUF record addressing.
+			// Buffered: the pointer leads to a V# at buffer_offset, and the descriptor is read
+			// from that buffer at offset (material tables: [[D + k] + c]).
+			bool     buffered      = false;
+			uint32_t buffer_offset = 0;
 
 			bool operator==(const PointerTable& other) const = default;
 		};

@@ -654,6 +654,40 @@ private:
 		std::abort();
 	}
 
+	// The IR scalar-buffer read that defines scalar register `reg` where the native instruction at
+	// `use_pc` reads it. Follows the unstructured CFG (merge Phis of restructured control flow do
+	// not apply) and S_MOV_B32 copies; nullptr when several definitions reach it.
+	const Inst* NativeScalarBufferRead(uint32_t reg, uint32_t use_pc) const {
+		const auto at = std::ranges::lower_bound(m_decoded.instructions, use_pc, {}, &Decoder::Instruction::pc);
+		if (at == m_decoded.instructions.end() || at->pc != use_pc || m_native_cfg.blocks.empty()) return nullptr;
+		auto before = static_cast<uint32_t>(at - m_decoded.instructions.begin());
+		for (uint32_t hop = 0; hop < 8u; ++hop) {
+			std::vector<uint32_t> crossed;
+			const auto definition =
+			    CFG::FindScalarDefinition(m_decoded, m_native_cfg, before, reg, m_program.wave_size, crossed);
+			if (!definition || *definition == UINT32_MAX) return nullptr;
+			const auto& inst = m_decoded.instructions[*definition];
+			if (inst.opcode == Decoder::Opcode::S_MOV_B32 && inst.src0.kind == Decoder::OperandKind::Sgpr) {
+				reg    = inst.src0.reg;
+				before = *definition;
+				continue;
+			}
+			if (inst.dst.kind != Decoder::OperandKind::Sgpr || reg < inst.dst.reg) return nullptr;
+			const auto component = reg - inst.dst.reg;
+			for (const auto* block: m_program.blocks) {
+				for (const auto& read: *block) {
+					if (read.GetOpcode() != ValueOpcode::ReadConstBuffer) continue;
+					const auto flags = read.Flags<MemoryFlags>();
+					if (flags.pc == inst.pc && flags.index < m_program.memory_info.size() &&
+					    m_program.memory_info[flags.index].component_index == component)
+						return &read;
+				}
+			}
+			return nullptr;
+		}
+		return nullptr;
+	}
+
 	Value NativeDescriptorSource(Value value, uint32_t reg, uint32_t use_pc) const {
 		value = value.Resolve();
 		const auto* phi = value.TryInstruction();
@@ -3195,38 +3229,197 @@ private:
 		auto reads = plan;
 		Value child_key;
 		uint32_t offset = 0, stride = 0, immediate = 0;
+		const auto diag_pc = handle.Uses().empty() ? 0u : handle.Uses().front().user->Flags<MemoryFlags>().pc;
 		if (!MatchDescriptorReads(handle, descriptor, reads, child_key, offset, stride, immediate, true) ||
-		    m_program.memory_info[reads.memory[0]].kind != ResourceKind::ScalarAddress ||
-		    uint64_t {offset & ~3u} + (immediate & ~3u) > UINT32_MAX) return false;
-		const auto* pointer = reads.reads[0]->Arg(0).ResolveInstruction();
+		    uint64_t {offset & ~3u} + (immediate & ~3u) > UINT32_MAX) {
+			// [diag] Only reads through a buffer descriptor matter for buffered pointers.
+			const auto* first = descriptor.dwords[0].Resolve().TryInstruction();
+			if (first != nullptr && first->GetOpcode() == ValueOpcode::ReadConstBuffer) {
+				std::fprintf(stderr, "[diag] buffered descriptor at pc 0x%08x rejected: descriptor reads not matched\n",
+				             diag_pc);
+				std::fflush(stderr);
+			}
+			return false;
+		}
+		const Inst* pointer  = nullptr;
+		uint32_t    pointer_pc = UINT32_MAX; // Native pc of the scalar load through a buffered pointer.
+		bool        buffered = false;
+		uint32_t    buffer_offset = 0;
+		const auto  first_kind = m_program.memory_info[reads.memory[0]].kind;
+		if (first_kind == ResourceKind::ScalarAddress) {
+			pointer = reads.reads[0]->Arg(0).ResolveInstruction();
+		} else if (first_kind == ResourceKind::ScalarBuffer) {
+			// Buffered: the descriptor is read from a buffer whose V# is itself read at a fixed
+			// offset through the pointer ([[D + k] + c], material tables), optionally at a second
+			// GPU-chosen index into that buffer ([[D + k] + t * stride + c], a texture table).
+			auto* vsharp = reads.reads[0]->Arg(0).Resolve().TryInstruction();
+			const auto vreject = [&](const char* reason) {
+				std::fprintf(stderr, "[diag] buffered descriptor at pc 0x%08x rejected: %s\n", diag_pc, reason);
+				std::fflush(stderr);
+				return false;
+			};
+			if (vsharp == nullptr || vsharp->GetOpcode() != ValueOpcode::GetBufferResource ||
+			    vsharp->NumArgs() != 4u) return vreject("buffer handle is not a GetBufferResource");
+			DescriptorSource vsource;
+			MakeSource(*vsharp, 4u, 0u, vsource, reads.reads[0]->Flags<MemoryFlags>().pc);
+			auto     vreads = plan;
+			Value    vkey;
+			uint32_t voffset = 0, vstride = 0, vimmediate = 0;
+			vreads.read_dwords = 4u;
+			if (!MatchDescriptorReads(*vsharp, vsource, vreads, vkey, voffset, vstride, vimmediate, true))
+				return vreject("V# reads not matched");
+			if (!vkey.IsEmpty()) return vreject("V# is read at a GPU-chosen offset");
+			if (m_program.memory_info[vreads.memory[0]].kind != ResourceKind::ScalarAddress)
+				return vreject("V# is not read through a pointer");
+			if (uint64_t {voffset & ~3u} + (vimmediate & ~3u) > UINT32_MAX) return vreject("V# offset too large");
+			pointer       = vreads.reads[0]->Arg(0).ResolveInstruction();
+			pointer_pc    = vreads.reads[0]->Flags<MemoryFlags>().pc;
+			buffered      = true;
+			buffer_offset = (voffset & ~3u) + (vimmediate & ~3u);
+		} else {
+			return false;
+		}
 		DescriptorSource::IndirectDescriptor indirect;
 		DescriptorSource::IndirectDescriptor::PointerTable child {
-		    .offset = (offset & ~3u) + (immediate & ~3u), .stride = stride};
+		    .offset = (offset & ~3u) + (immediate & ~3u), .stride = stride,
+		    .buffered = buffered, .buffer_offset = buffer_offset};
+		// A table index with no provable bound (a waterfall loop's readfirstlane id) is clamped
+		// for selection only: rows past the table's end are not candidates and read as null.
+		const auto table_maximum = [&](Value& selection) {
+			if (SetExactTableMaximum(selection, indirect)) return true;
+			if (!buffered ||
+			    (selection.TryInstruction() != nullptr && !AvailableBefore(*selection.Instruction(), handle)))
+				return false;
+			// With a child index, rows x children must stay within the candidate probe limit.
+			const uint32_t MaxBufferedRows = child_key.IsEmpty() ? 4096u : 256u;
+			auto*      block = handle.Parent();
+			const auto where = std::ranges::find_if(block->Instructions(),
+			    [&](const Inst& inst) { return &inst == &handle; });
+			selection = Value(&*block->PrependNewInst(where, ValueOpcode::UMin32,
+			                                          {selection, Value(MaxBufferedRows - 1u)}));
+			return SetExactTableMaximum(selection, indirect);
+		};
 		DescriptorSource table_source;
 		Value key;
-		if (child_key.IsEmpty()) {
+		if (child_key.IsEmpty() || buffered) {
 			// Missing scalar-buffer pointer words are zero-filled. Only the existing
 			// unmapped first page permits omitted rows to map directly to a null image.
-			if (uint64_t {child.offset} + plan.read_dwords * 4u > 0x4000u) return false;
-			const auto* low = pointer->Arg(0).Resolve().TryInstruction();
-			const auto* high = pointer->Arg(1).Resolve().TryInstruction();
+			// (A buffered row without a pointer reads as null in materialization instead.)
+			if (!buffered && uint64_t {child.offset} + plan.read_dwords * 4u > 0x4000u) return false;
+			// Restructured linked control flow can wrap a value that never changes in merge Phis.
+			// For buffered pointers, a Phi web whose only non-Phi, defined input is one read is
+			// that read on every path that can execute.
+			// With more than one input, the read still wins when every path to the handle passes it
+			// and every other input is older than it (defined before the read, or a constant): a
+			// waterfall loop reloads s16:s17 each iteration over the value from before the loop.
+			std::string web_inputs;
+			const auto single_source = [&](Value value) -> const Inst* {
+				std::vector<Value> inputs;
+				for (const auto node: PhiWeb(value)) {
+					const auto* inst = node.TryInstruction();
+					if (inst != nullptr &&
+					    (inst->GetOpcode() == ValueOpcode::Phi || inst->GetOpcode() == ValueOpcode::UndefU32)) continue;
+					inputs.push_back(node);
+					web_inputs += web_inputs.empty() ? "" : ", ";
+					web_inputs += inst != nullptr ? std::string(ValueOpcodeName(inst->GetOpcode())) : "imm";
+				}
+				for (const auto candidate: inputs) {
+					const auto* read = candidate.TryInstruction();
+					if (read == nullptr || read->GetOpcode() != ValueOpcode::ReadConstBuffer ||
+					    !AvailableBefore(*read, handle)) continue;
+					const bool older = std::ranges::all_of(inputs, [&](Value other) {
+						const auto* inst = other.TryInstruction();
+						return inst == nullptr || inst == read || AvailableBefore(*inst, *read);
+					});
+					if (older) return read;
+				}
+				return nullptr;
+			};
+			const auto* low  = buffered ? single_source(pointer->Arg(0)) : pointer->Arg(0).Resolve().TryInstruction();
+			const auto* high = buffered ? single_source(pointer->Arg(1)) : pointer->Arg(1).Resolve().TryInstruction();
+			if (buffered && (low == nullptr || high == nullptr)) {
+				// Linked functions share merged control flow: ask the native CFG which read defines
+				// the pointer register where the function reads through it.
+				const auto at = std::ranges::lower_bound(m_decoded.instructions, pointer_pc, {},
+				                                         &Decoder::Instruction::pc);
+				if (at != m_decoded.instructions.end() && at->pc == pointer_pc &&
+				    at->src0.kind == Decoder::OperandKind::Sgpr) {
+					low  = NativeScalarBufferRead(at->src0.reg, pointer_pc);
+					high = NativeScalarBufferRead(at->src0.reg + 1u, pointer_pc);
+				}
+			}
 			uint32_t low_index, high_index;
 			const auto* low_memory = low != nullptr ? ScalarReadMemory(*low, low_index) : nullptr;
 			const auto* high_memory = high != nullptr ? ScalarReadMemory(*high, high_index) : nullptr;
-			if (low_memory == nullptr || high_memory == nullptr ||
-			    low_memory->kind != ResourceKind::ScalarBuffer ||
-			    high_memory->kind != ResourceKind::ScalarBuffer ||
-			    low_memory->offset > INT32_MAX || high_memory->offset > INT32_MAX ||
-			    (low_memory->offset & ~3u) + 4u != (high_memory->offset & ~3u) ||
-			    !EquivalentValue(m_program, low->Arg(0), high->Arg(0)) ||
-			    !EquivalentValue(m_program, low->Arg(1), high->Arg(1)) ||
-			    !AvailableBefore(*low, *pointer) || !AvailableBefore(*high, *pointer) ||
-			    !MatchTableOffset(low->Arg(1), key, indirect.table_offset, indirect.table_stride) ||
-			    indirect.table_stride < 8u || (indirect.table_stride & 3u) != 0u ||
-			    !SetExactTableMaximum(key, indirect) ||
-			    (key.TryInstruction() != nullptr && !AvailableBefore(*key.Instruction(), handle)) ||
-			    !MakeRuntimeTableSource(*low, table_source)) return false;
+			// [diag] Named checks, reported for buffered pointers so a rejected shape is traceable.
+			const auto reject = [&](const char* reason) {
+				if (buffered) {
+					std::fprintf(stderr, "[diag] buffered descriptor at pc 0x%08x rejected: %s\n",
+					             handle.Uses().empty() ? 0u
+					                 : handle.Uses().front().user->Flags<MemoryFlags>().pc, reason);
+					std::fflush(stderr);
+				}
+				return false;
+			};
+			if (low_memory == nullptr || high_memory == nullptr) {
+				// [diag] What the halves are instead, two levels deep.
+				const auto describe = [&](Value value) {
+					value = value.Resolve();
+					const auto* inst = value.TryInstruction();
+					if (inst == nullptr) return fmt::format("immediate type 0x{:x}", static_cast<uint32_t>(value.GetType()));
+					std::string text(ValueOpcodeName(inst->GetOpcode()));
+					text += "(";
+					for (size_t i = 0; i < inst->NumArgs() && i < 4u; ++i) {
+						const auto* arg = inst->Arg(i).Resolve().TryInstruction();
+						text += i ? ", " : "";
+						text += arg != nullptr ? std::string(ValueOpcodeName(arg->GetOpcode())) : "imm";
+					}
+					return text + ")";
+				};
+				const auto detail = fmt::format("pointer halves are not scalar reads (low: {}, high: {}; web inputs: {})",
+				                                describe(pointer->Arg(0)), describe(pointer->Arg(1)), web_inputs);
+				return reject(detail.c_str());
+			}
+			if (low_memory->kind != ResourceKind::ScalarBuffer || high_memory->kind != ResourceKind::ScalarBuffer)
+				return reject("pointer halves are not scalar buffer reads");
+			if (low_memory->offset > INT32_MAX || high_memory->offset > INT32_MAX ||
+			    (low_memory->offset & ~3u) + 4u != (high_memory->offset & ~3u))
+				return reject("pointer halves are not adjacent dwords");
+			if (!EquivalentValue(m_program, low->Arg(0), high->Arg(0)) ||
+			    !EquivalentValue(m_program, low->Arg(1), high->Arg(1)))
+				return reject("pointer halves read different tables or rows");
+			if (!AvailableBefore(*low, *pointer) || !AvailableBefore(*high, *pointer))
+				return reject("pointer halves are not available before the pointer");
+			if (!MatchTableOffset(low->Arg(1), key, indirect.table_offset, indirect.table_stride))
+				return reject("table offset is not key * stride + offset");
+			if (indirect.table_stride < 8u || (indirect.table_stride & 3u) != 0u)
+				return reject("table stride is below 8 or unaligned");
+			if (!table_maximum(key)) return reject("no table maximum, and the key cannot be clamped");
+			if (key.TryInstruction() != nullptr && !AvailableBefore(*key.Instruction(), handle))
+				return reject("key is not available before the handle");
+			if (!MakeRuntimeTableSource(*low, table_source))
+				return reject("function table is not known before the dispatch");
 			indirect.table_immediate = low_memory->offset & ~3u;
+			if (buffered && !child_key.IsEmpty()) {
+				// The texture index within the buffer: a provable bound, or a clamp to 256 entries.
+				// Children past the buffer's size read as null in materialization.
+				constexpr uint32_t MaxBufferedChildren = 256;
+				if (!ImmediateU32(UnsignedResourceBound(child_key, handle), child.count) || child.count == 0u ||
+				    child.count > MaxBufferedChildren) {
+					if (child_key.TryInstruction() != nullptr &&
+					    !AvailableBefore(*child_key.Instruction(), handle)) return false;
+					auto*      block = handle.Parent();
+					const auto where = std::ranges::find_if(block->Instructions(),
+					    [&](const Inst& inst) { return &inst == &handle; });
+					child_key   = Value(&*block->PrependNewInst(where, ValueOpcode::UMin32,
+					                                            {child_key, Value(MaxBufferedChildren - 1u)}));
+					child.count = MaxBufferedChildren;
+				}
+				if (stride < plan.read_dwords * 4u || ((offset | stride) & 3u) != 0u ||
+				    (uint64_t {*indirect.table_maximum} + 1u) * child.count > MaxIndirectDescriptorProbes ||
+				    uint64_t {child.offset} + uint64_t {child.count - 1u} * stride + plan.read_dwords * 4u >
+				        UINT32_MAX) return false;
+			}
 		} else {
 			if (handle.GetOpcode() != ValueOpcode::GetImageResource ||
 			    !ImmediateU32(UnsignedResourceBound(child_key, handle), child.count) || child.count == 0u ||

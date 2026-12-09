@@ -795,9 +795,25 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						return read_failed("parent pointer read", word, 0u, table_base, table_offset, sizeof(address));
 					pointer_base = (uint64_t {address[1]} << 32u) | address[0];
 				}
+				// [[D + k] + child * stride + c]: each row's V# is read once; a row without a
+				// pointer, or a child past the V#'s buffer, leaves a null descriptor.
+				// Rows of a large table that are not filled in yet can hold pointers to memory that
+				// cannot be read; their candidates stay null instead of failing the program.
+				ShaderBufferResource buffer;
+				if (pointer != nullptr && pointer->buffered && pointer_base != 0u) {
+					std::array<uint32_t, 4> vsharp {};
+					if (ReadScalarTable(pointer_base, UINT64_MAX, pointer->buffer_offset, runtime, vsharp))
+						std::copy_n(vsharp.begin(), 4u, buffer.fields);
+				}
 				for (uint32_t child = 0; child < child_count; ++child) {
 					DescriptorValue candidate {.dword_count = dword_count};
-					if (pointer != nullptr) {
+					if (pointer != nullptr && pointer->buffered) {
+						const auto read_offset = uint64_t {child} * pointer->stride + pointer->offset;
+						if (buffer.Base48() != 0u && read_offset + descriptor_bytes <= buffer.GetSize() &&
+						    !ReadScalarTable(buffer.Base48(), buffer.GetSize(), read_offset, runtime,
+						                     std::span(candidate.dwords).first(read_dwords)))
+							candidate.dwords.fill(0u);
+					} else if (pointer != nullptr) {
 						if (!ReadScalarTable(pointer_base, UINT64_MAX,
 						        uint64_t {child} * pointer->stride + pointer->offset, runtime,
 						        std::span(candidate.dwords).first(read_dwords)))
