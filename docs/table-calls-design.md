@@ -1,0 +1,77 @@
+# Table calls: per-function linking with pointer-selected descriptors
+
+Status: design, not implemented. Branch `wolverine-amd-fixes` has the first, per-entry version.
+
+## The pattern (Wolverine, PPSA03671, shader `0x1a04c58a9fbc2052`)
+
+A compute pass shades pixels by material. A waterfall loop picks one material id per
+iteration and calls that material's function through a table:
+
+```
+2430  vcc_lo  = readfirstlane(v1)          ; material id still pending in this wave
+2444  vcc_lo  = id << 4                     ; 16-byte entries
+2448  s[8:11] = T# at [s12 + 144]           ; function table, reachable from user data
+2454  s[8:11] = table[id]                  ; {function lo, hi, data pointer lo, hi}
+2460  s[14:17] = s[8:11]
+2470  S_SWAPPC_B64 s14, s14                ; s16:s17 = the material's data pointer D
+```
+
+Inside every function, each resource is reached through D in two levels:
+
+```
+S_LOAD_DWORDX4        s20, s16, 32        ; table V# = [D + k],     k in {0,16,32,48,64}
+S_BUFFER_LOAD_DWORDX8 s20, s20, 224       ; image T# = table[224]   (constant offsets)
+S_BUFFER_LOAD_DWORDX4 s28, s24, 32        ; sampler S# likewise
+image_sample_lz v21, v23, s20, s28
+```
+
+Observed: 14 distinct functions, 2-47 entries, 28 distinct D in one arena
+(`0x10_a0000070` .. `0x10_a019cdd0`). The table changes almost every frame as materials stream.
+
+## Why the per-entry version does not scale
+
+It links one copy of the function per entry with D as a constant, so the existing resource
+tracking sees ordinary constant descriptors. Every table change then produces a different
+~50k-instruction program: minutes of translation and compilation per new table version, and
+hundreds of descriptor bindings (caps raised to 1024/512/256 to get there).
+
+## Target design
+
+1. **Link per function, not per entry.** The compare chain tests only the target address and
+   branches to one shared copy per distinct function. s16:s17 keep the value loaded from the
+   table. Linked code then depends only on the set of functions, which is stable while
+   materials stream, so ordinary table changes no longer relink or recompile.
+   (Change detection compares function addresses and code, not entry data.)
+
+2. **Pointer-selected descriptors in resource tracking.** Teach `PlanIndirectDescriptors` a
+   new planner for the shape
+
+   ```
+   descriptor = Read{4,8}(GetBufferResource(Read4(D + k)), c)    D = ReadConstBuffer(T, id*s + o)
+   ```
+
+   where `T` (the function table) is known before the dispatch and only `id` is GPU-chosen.
+   The plan records: the table source and layout (as `TableRead` in `ShaderCalls.cpp`), `k`,
+   `c` and the read width, and keys the descriptor by D (or by the table row).
+
+3. **Materialization enumerates candidates at dispatch.** For every table entry, read D, then
+   `[D + k]` (a V#), then the descriptor at `V# + c`, exactly as the per-entry version's walker
+   does today with constants. Deduplicate descriptors and fill the existing indirect mapping
+   (`flattened_srt`: key -> ordinal, binary search in the shader, as the selector fallback
+   already does for sampler tables). Images and samplers become candidate arrays; buffers can
+   use the device-address path (`TryMakeIndirectBuffer` / `IndirectBuffer`).
+
+4. **Keys.** The shader can key the selection by the 64-bit D read from the table (stable
+   across table reorders) or by the row index; D is preferable because the function copy is
+   shared by entries in different rows.
+
+## Open questions
+
+- Whether `TryMakeNestedDescriptor`'s child-key handling can host the extra level, or a
+  separate planner is cleaner.
+- Candidate counts per resource (up to the number of distinct D, 28 so far) against device
+  limits and the shader's binary search cost.
+- Buffers read with `S_BUFFER_LOAD` from a pointer-selected V# (constant loads): device-address
+  loads vs candidate arrays.
+- `ResolveSelectorKeys`-style bounds: the table's record count bounds `id`; D values outside
+  the table read nothing.
