@@ -674,7 +674,15 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			function_pc += stub.word_count * sizeof(uint32_t);
 			const auto stub_index = linked.decoded.instructions.size();
 			linked.decoded.instructions.push_back(stub);
-			linked.decoded.instructions[stub_index].branch_target = append_function(site, call, entry.address);
+			const auto function_start = append_function(site, call, entry.address);
+			linked.decoded.instructions[stub_index].branch_target = function_start;
+			// Resource tracking selects table rows by this function's address.
+			linked.decoded.linked_functions.push_back(
+			    {.begin_pc      = function_start,
+			     .end_pc        = function_start + linked.functions.back().size * static_cast<uint32_t>(sizeof(uint32_t)),
+			     .address       = entry.address,
+			     .target_offset = site.table_dword_offset[0],
+			     .table_stride  = site.table_stride});
 		}
 		for (const auto& [index, entry]: case_branches)
 			linked.decoded.instructions[index].branch_target = case_pcs[entry];

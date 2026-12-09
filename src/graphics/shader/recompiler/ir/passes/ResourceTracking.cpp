@@ -3394,31 +3394,40 @@ private:
 				return reject("table offset is not key * stride + offset");
 			if (indirect.table_stride < 8u || (indirect.table_stride & 3u) != 0u)
 				return reject("table stride is below 8 or unaligned");
-			if (!table_maximum(key)) return reject("no table maximum, and the key cannot be clamped");
-			if (key.TryInstruction() != nullptr && !AvailableBefore(*key.Instruction(), handle))
-				return reject("key is not available before the handle");
+			if (!buffered) {
+				if (!table_maximum(key)) return reject("no table maximum, and the key cannot be clamped");
+				if (key.TryInstruction() != nullptr && !AvailableBefore(*key.Instruction(), handle))
+					return reject("key is not available before the handle");
+			}
 			if (!MakeRuntimeTableSource(*low, table_source))
 				return reject("function table is not known before the dispatch");
 			indirect.table_immediate = low_memory->offset & ~3u;
-			if (buffered && !child_key.IsEmpty()) {
-				// The texture index within the buffer: a provable bound, or a clamp to 256 entries.
-				// Children past the buffer's size read as null in materialization.
-				constexpr uint32_t MaxBufferedChildren = 256;
-				if (!ImmediateU32(UnsignedResourceBound(child_key, handle), child.count) || child.count == 0u ||
-				    child.count > MaxBufferedChildren) {
-					if (child_key.TryInstruction() != nullptr &&
-					    !AvailableBefore(*child_key.Instruction(), handle)) return false;
-					auto*      block = handle.Parent();
-					const auto where = std::ranges::find_if(block->Instructions(),
-					    [&](const Inst& inst) { return &inst == &handle; });
-					child_key   = Value(&*block->PrependNewInst(where, ValueOpcode::UMin32,
-					                                            {child_key, Value(MaxBufferedChildren - 1u)}));
-					child.count = MaxBufferedChildren;
+			if (buffered) {
+				// The rows of this function lead to the V# that holds its descriptor table, which
+				// materialization resolves at dispatch. The key is the descriptor's byte offset in
+				// that table: constant, or t * stride + offset for a GPU-chosen index t.
+				const auto& functions = m_decoded.linked_functions;
+				const auto  function  = std::ranges::find_if(functions, [&](const auto& f) {
+                    return f.begin_pc <= diag_pc && diag_pc < f.end_pc;
+                });
+				if (function == functions.end()) return reject("not inside a linked table-call function");
+				if (function->table_stride != indirect.table_stride)
+					return reject("row stride differs from the call table's");
+				child.function_address = function->address;
+				child.target_offset    = function->target_offset;
+				if (((offset | stride) & 3u) != 0u) return reject("descriptor offset or stride unaligned");
+				auto*      block = handle.Parent();
+				const auto where = std::ranges::find_if(block->Instructions(),
+				    [&](const Inst& inst) { return &inst == &handle; });
+				if (child_key.IsEmpty()) {
+					key = Value(child.offset);
+				} else {
+					if (stride < plan.read_dwords * 4u) return reject("child stride below the descriptor size");
+					if (child_key.TryInstruction() != nullptr && !AvailableBefore(*child_key.Instruction(), handle))
+						return reject("child key is not available before the handle");
+					key = Value(&*block->PrependNewInst(where, ValueOpcode::IMul32, {child_key, Value(stride)}));
+					key = Value(&*block->PrependNewInst(where, ValueOpcode::IAdd32, {key, Value(child.offset)}));
 				}
-				if (stride < plan.read_dwords * 4u || ((offset | stride) & 3u) != 0u ||
-				    (uint64_t {*indirect.table_maximum} + 1u) * child.count > MaxIndirectDescriptorProbes ||
-				    uint64_t {child.offset} + uint64_t {child.count - 1u} * stride + plan.read_dwords * 4u >
-				        UINT32_MAX) return false;
 			}
 		} else {
 			if (handle.GetOpcode() != ValueOpcode::GetImageResource ||
@@ -3484,7 +3493,7 @@ private:
 		source.dwords.fill(Value(0u));
 		std::copy_n(table_source.dwords.begin(), 4u, source.dwords.begin());
 		source.indirect_descriptor = indirect;
-		if (!child_key.IsEmpty()) {
+		if (!child_key.IsEmpty() && !buffered) {
 			auto* block = handle.Parent();
 			const auto where = std::ranges::find_if(block->Instructions(),
 			    [&](const Inst& inst) { return &inst == &handle; });

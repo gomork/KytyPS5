@@ -899,9 +899,19 @@ struct Instruction {
 };
 
 struct Program {
+	// A function linked for a table call: its copy's pc range, its guest address, and where the
+	// call table's rows keep the target address (byte offset within a row of table_stride bytes).
+	struct LinkedFunction {
+		uint32_t begin_pc      = 0;
+		uint32_t end_pc        = 0;
+		uint64_t address       = 0;
+		uint32_t target_offset = 0;
+		uint32_t table_stride  = 0;
+	};
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
 	bool                     has_swap_pc = false;
+	std::vector<LinkedFunction> linked_functions;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

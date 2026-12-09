@@ -434,8 +434,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		             static_cast<unsigned long long>(params.hash));
 		std::fflush(stderr);
 		const auto diag_fallbacks = ShaderRecompiler::IR::DiagSelectorFallbackCount();
+		const auto diag_materialize_start = std::chrono::steady_clock::now();
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
+		if (program.call_source) {
+			std::fprintf(stderr, "[diag] program 0x%016llx: first materialization %lld ms\n",
+			             static_cast<unsigned long long>(params.hash),
+			             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			                 std::chrono::steady_clock::now() - diag_materialize_start).count()));
+			std::fflush(stderr);
+		}
 		if (ShaderRecompiler::IR::DiagSelectorFallbackCount() != diag_fallbacks) {
 			std::fprintf(stderr, "[diag] shader 0x%016llx (%s) uses the selector fallback\n",
 			             static_cast<unsigned long long>(params.hash), ShaderRecompiler::StageName(options.stage));
@@ -449,8 +457,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return bind(*module);
 		}
 	}
-	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
-	                          push_data));
+	const auto diag_compile_start = std::chrono::steady_clock::now();
+	auto&      diag_module        = CompileModule(entry->second, entry->first, options, std::move(translated), push_data);
+	if (entry->second.call_source) {
+		std::fprintf(stderr, "[diag] program 0x%016llx: module compile %lld ms\n",
+		             static_cast<unsigned long long>(params.hash),
+		             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+		                 std::chrono::steady_clock::now() - diag_compile_start).count()));
+		std::fflush(stderr);
+	}
+	return bind(diag_module);
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,

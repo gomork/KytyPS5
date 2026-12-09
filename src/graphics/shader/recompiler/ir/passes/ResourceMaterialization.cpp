@@ -9,12 +9,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -333,6 +336,81 @@ bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::
 
 // [diag] Selector fallbacks taken on this thread; the pipeline cache reports the shader.
 thread_local uint32_t g_diag_selector_fallbacks = 0;
+
+// Counts MaterializeResources calls, so data read once per pass can be shared by its resources.
+thread_local uint64_t g_materialize_pass = 0;
+
+// The V# that a linked table-call function's rows lead to: rows of the call table whose target
+// is the function hold a pointer D, and the V# is read at D + buffer_offset. The most common V#
+// wins (they normally agree); nullopt when no row of the function has a readable one.
+std::optional<ShaderBufferResource> BufferedTableVsharp(uint64_t table_base, uint64_t table_size,
+                                                        uint32_t row_stride, uint32_t pointer_offset,
+                                                        const DescriptorSource::IndirectDescriptor::PointerTable& p,
+                                                        const SrtRuntime& runtime) {
+	struct TableCache {
+		uint64_t              pass = 0, base = 0, size = 0;
+		std::vector<uint32_t> words;
+		bool                  valid = false;
+	};
+	thread_local TableCache cache;
+	if (cache.pass != g_materialize_pass || cache.base != table_base || cache.size != table_size) {
+		cache = {.pass = g_materialize_pass, .base = table_base, .size = table_size};
+		cache.words.resize(table_size / sizeof(uint32_t));
+		cache.valid = ReadScalarTable(table_base, table_size, 0u, runtime, cache.words);
+	}
+	if (!cache.valid || row_stride == 0u || (row_stride & 3u) != 0u) return std::nullopt;
+	const auto row_words = row_stride / sizeof(uint32_t);
+	std::vector<uint64_t> pointers;
+	for (size_t row = 0; (row + 1u) * row_words <= cache.words.size(); ++row) {
+		const auto* words  = cache.words.data() + row * row_words;
+		const auto  target = ((uint64_t {words[(p.target_offset + 4u) / 4u]} << 32u) | words[p.target_offset / 4u]) &
+		                    ~uint64_t {3};
+		if (target != p.function_address) continue;
+		const auto d = (uint64_t {words[(pointer_offset + 4u) / 4u]} << 32u) | words[pointer_offset / 4u];
+		if (d != 0u) pointers.push_back(d);
+	}
+	std::ranges::sort(pointers);
+	pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
+	std::vector<std::pair<uint64_t, uint64_t>> found; // (base, size) per readable V#
+	for (const auto d: pointers) {
+		std::array<uint32_t, 4> v {};
+		if (!ReadScalarTable(d, UINT64_MAX, p.buffer_offset, runtime, v)) continue;
+		ShaderBufferResource b;
+		std::copy_n(v.begin(), 4u, b.fields);
+		if (b.Base48() != 0u) found.emplace_back(b.Base48(), b.GetSize());
+	}
+	if (found.empty()) return std::nullopt;
+	std::ranges::sort(found);
+	std::pair<uint64_t, uint64_t> best = found.front();
+	size_t best_count = 0, distinct = 0;
+	for (size_t i = 0; i < found.size();) {
+		size_t j = i;
+		while (j < found.size() && found[j] == found[i]) ++j;
+		++distinct;
+		if (j - i > best_count) {
+			best_count = j - i;
+			best       = found[i];
+		}
+		i = j;
+	}
+	if (distinct > 1u) {
+		static std::atomic<uint32_t> reports {0};
+		if (reports.fetch_add(1) < 8u)
+			std::fprintf(stderr,
+			             "[diag] buffered table: function 0x%llx k=%u has %zu different V#s; using 0x%llx (%llu bytes)\n",
+			             static_cast<unsigned long long>(p.function_address), p.buffer_offset, distinct,
+			             static_cast<unsigned long long>(best.first), static_cast<unsigned long long>(best.second));
+	}
+	// Re-read the chosen V# whole (its other fields) from the first pointer that has it.
+	for (const auto d: pointers) {
+		std::array<uint32_t, 4> v {};
+		if (!ReadScalarTable(d, UINT64_MAX, p.buffer_offset, runtime, v)) continue;
+		ShaderBufferResource b;
+		std::copy_n(v.begin(), 4u, b.fields);
+		if (b.Base48() == best.first && b.GetSize() == best.second) return b;
+	}
+	return std::nullopt;
+}
 
 // [diag] Reports which ResolveSelectorKeys check rejected the selector.
 bool SelectorFail(int line) {
@@ -676,6 +754,107 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			              fmt::format("table_dword_count={}", table_value.dword_count));
 		}
 		if (byte_keys && table_size > UINT32_MAX) return failed("table geometry");
+		if (indirect.pointer_table && indirect.pointer_table->buffered) {
+			// Buffered pointer: this function's rows lead to one V#, its descriptor table. The key
+			// is the descriptor's byte offset in it: a fixed offset is one descriptor, a GPU-chosen
+			// index makes the V#'s buffer a table (resident in the image heap where possible).
+			const auto& p = *indirect.pointer_table;
+			// [diag] One line per buffered resource: its V#, the mode it took and the time spent.
+			struct DiagReport {
+				uint32_t    resource = 0, dword_count = 0;
+				uint64_t    base = 0, size = 0, entries = 0;
+				const char* mode = "no V#";
+				double      heap_ms = 0.0;
+				std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+				~DiagReport() {
+					static std::atomic<uint32_t> printed {0};
+					const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+					if (printed.fetch_add(1) < 400u || ms > 50.0) {
+						std::fprintf(stderr,
+						             "[diag] buffered %s %u: V# 0x%llx size %llu, %s, %llu entries, %.1f ms (heap acquire %.1f ms)\n",
+						             dword_count == 8u ? "image" : "sampler", resource,
+						             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size), mode,
+						             static_cast<unsigned long long>(entries), ms, heap_ms);
+						std::fflush(stderr);
+					}
+				}
+			} diag {.resource = resource_index, .dword_count = dword_count};
+			descriptors[resource_index] = {.dword_count = dword_count};
+			const auto vsharp = BufferedTableVsharp(table_base, table_size, indirect.table_stride,
+			                                        indirect.table_immediate, p, runtime);
+			if (!vsharp) return true;
+			const auto base = vsharp->Base48();
+			const auto size = vsharp->GetSize();
+			diag.base = base;
+			diag.size = size;
+			diag.mode = "single";
+			diag.entries = 1;
+			if (p.stride == 0u) {
+				DescriptorValue candidate {.dword_count = dword_count};
+				if (uint64_t {p.offset} + descriptor_bytes <= size &&
+				    ReadScalarTable(base, size, p.offset, runtime, std::span(candidate.dwords).first(read_dwords)) &&
+				    normalize(candidate))
+					descriptors[resource_index] = candidate;
+				return true;
+			}
+			const uint64_t count = size >= uint64_t {p.offset} + descriptor_bytes
+			                           ? (size - p.offset - descriptor_bytes) / p.stride + 1u
+			                           : 0u;
+			diag.entries = count;
+			diag.mode    = "dense";
+			if (count == 0u) return true;
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
+				const auto&   image = program.info.images[resource_index];
+				ImageHeapView view;
+				const auto    heap_start = std::chrono::steady_clock::now();
+				const bool    acquired =
+				    dword_count == 8u && runtime.image_heap != nullptr &&
+				    image.resource_class == ImageResourceClass::Sampled && image.mip_mode != ImageMipMode::Dynamic &&
+				    runtime.image_heap->Acquire({base, size, p.stride, p.offset, count, &image}, view);
+				diag.heap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - heap_start).count();
+				if (acquired) {
+					diag.mode = "heap";
+					snapshot.specialization_reads.emplace_back(base, size);
+					if (view.kinds.empty()) return true;
+					auto root = root_resource;
+					root.indirect_root           = resource_index;
+					root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+					root.heap                    = true;
+					specializations[resource_index] = root;
+					snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
+					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+					for (const auto& kind: view.kinds) {
+						descriptors.push_back(kind);
+						specializations.push_back(root);
+					}
+					return true;
+				}
+			}
+			// A dense mapping indexed by the key's dword (key >> 2), as for bounded tables.
+			const auto children = std::min<uint64_t>(count, MaxIndirectDescriptorProbes);
+			const auto words    = (uint64_t {p.offset} + (children - 1u) * p.stride) / sizeof(uint32_t) + 1u;
+			const auto mapping_offset = snapshot.flattened_srt.size();
+			snapshot.flattened_srt.resize(mapping_offset + 1u + words, 0u);
+			snapshot.flattened_srt[mapping_offset] = static_cast<uint32_t>(words);
+			for (uint64_t child = 0; child < children; ++child) {
+				const auto      offset = uint64_t {p.offset} + child * p.stride;
+				DescriptorValue candidate {.dword_count = dword_count};
+				if (!ReadScalarTable(base, size, offset, runtime, std::span(candidate.dwords).first(read_dwords)) ||
+				    !normalize(candidate))
+					continue;
+				const auto ordinal = intern_candidate(candidate);
+				if (ordinal != 0u) snapshot.flattened_srt[mapping_offset + 1u + offset / sizeof(uint32_t)] = ordinal;
+			}
+			if (descriptors.size() == children_begin) {
+				snapshot.flattened_srt.resize(mapping_offset);
+			} else {
+				auto& root = specializations[resource_index];
+				root.indirect_root              = resource_index;
+				root.indirect_mapping_offset    = static_cast<uint32_t>(mapping_offset);
+				root.indirect_search_iterations = 0u;
+			}
+			return true;
+		}
 		bool use_selector = selector != nullptr;
 		if (absolute_offsets && selector != nullptr) {
 			ShaderBufferResource material;
@@ -1728,6 +1907,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	++g_materialize_pass; // Buffered pointer tables read each call table once per pass.
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {

@@ -645,6 +645,10 @@ struct DescriptorSource {
 			// from that buffer at offset (material tables: [[D + k] + c]).
 			bool     buffered      = false;
 			uint32_t buffer_offset = 0;
+			// Buffered: only rows whose target (at target_offset in the row) is this function
+			// are its rows; their pointers lead to the V# that holds the descriptor table.
+			uint64_t function_address = 0;
+			uint32_t target_offset    = 0;
 
 			bool operator==(const PointerTable& other) const = default;
 		};
