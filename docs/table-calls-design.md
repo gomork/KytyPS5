@@ -65,6 +65,27 @@ hundreds of descriptor bindings (caps raised to 1024/512/256 to get there).
    across table reorders) or by the row index; D is preferable because the function copy is
    shared by entries in different rows.
 
+## Status after the first implementation (commit 54468f66)
+
+Done: per-function linking (14 copies, stable across data changes), buffered pointer planning in
+`TryMakeNestedDescriptor` (with a child index, merge-Phi and native-CFG resolution of D), and
+row-based candidates in materialization. The material shader passes resource tracking.
+
+Blocking findings:
+
+- The function table is large: 360000 rows (5.76 MB) in the first scene, of which the linker
+  reads 64 KB. Row-based candidates (clamped to 4096 rows, or 256 x 256 with a texture index)
+  take minutes per dispatch and give rows past the clamp the wrong descriptors.
+- Keying by D (or by descriptor address, with `EmitIndirectResourceIndex`'s sorted search) fixes
+  the per-row cost but not churn: `ResourceSpecialization` holds one entry per indirect candidate
+  and each mapping's `indirect_mapping_offset`, so any change in the candidate set selects a new
+  module, which re-translates and recompiles the program. Streaming materials change it often.
+- The scalable path is the bindless image heap (`Image::heap`, `ImageHeapView`): specialization
+  per image kind only, slots resolved at runtime. It currently maps one contiguous descriptor
+  table per resource (`ImageHeapSource::Acquire`). Material descriptors live in per-material V#
+  buffers, so the heap would need a region spanning them (if they share an arena) or support for
+  many small regions, and samplers and buffers need equivalent treatment.
+
 ## Open questions
 
 - Whether `TryMakeNestedDescriptor`'s child-key handling can host the extra level, or a
