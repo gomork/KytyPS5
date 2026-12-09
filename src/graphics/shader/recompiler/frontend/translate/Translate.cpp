@@ -1047,7 +1047,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
 				continue;
 			}
-			IncludeInstructionVectorRegisters(instruction, vector_limit);
+			if (!std::ranges::binary_search(decoded.lane_kill_pcs, instruction.pc)) {
+				IncludeInstructionVectorRegisters(instruction, vector_limit);
+			}
 			if (instruction.opcode == Decoder::Opcode::V_WRITELANE_B32) {
 				auto& first = lane_spills[instruction.dst.reg].first;
 				first       = std::min(first, instruction.pc);
@@ -1057,6 +1059,17 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				last       = std::max(last, instruction.pc);
 			}
 		}
+	}
+
+	// Lane kill (split table calls): a VGPR past the program's own holds "alive".
+	const bool    lane_kill = !decoded.lane_kill_pcs.empty();
+	IR::VectorReg kill_reg {};
+	if (lane_kill) {
+		if (vector_limit >= IR::NumVectorRegs) {
+			EXIT("no free VGPR for the lane kill flag");
+		}
+		kill_reg = static_cast<IR::VectorReg>(vector_limit);
+		vector_limit++;
 	}
 
 	result.block_storage.reserve(cfg.blocks.size() + 1u);
@@ -1169,6 +1182,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		                                               : IR::U32(IR::Value(0u));
 		entry_ir.SetExecLo(initial_lo);
 		entry_ir.SetExecHi(initial_hi);
+		if (lane_kill) {
+			entry_ir.SetVectorReg(kill_reg, IR::U32(IR::Value(1u)));
+		}
 		const auto active_lane_count = [&] {
 			auto count = IR::U32(entry_ir.Emit(IR::ValueOpcode::BitCount32, {initial_lo}));
 			if (options.wave_size == 64u) {
@@ -1465,9 +1481,52 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                  options.input_info.vertex->resources[resource]);
 				continue;
 			}
+			if (lane_kill && std::ranges::binary_search(decoded.lane_kill_pcs, instruction.pc)) {
+				// V_MOV_B32 vN, 0 on the alive flag: EXEC-predicated like any VALU write.
+				auto kill    = instruction;
+				kill.dst.reg = static_cast<uint32_t>(kill_reg);
+				translator.TranslateInstruction(kill);
+				continue;
+			}
 			translator.TranslateInstruction(instruction);
 		}
 		translator.AddBranchCondition(cfg, cfg_block, *block);
+	}
+	if (lane_kill) {
+		// Every EXEC write after entry keeps only live lanes, in the per-lane predicate and in
+		// the scalar mask words alike, so a restored saved mask cannot revive a killed lane and
+		// scalar loops over EXEC (waterfalls) never wait for one.
+		for (auto* block: result.blocks) {
+			if (block == result.blocks.front()) {
+				continue;
+			}
+			for (auto it = block->begin(); it != block->end(); ++it) {
+				const auto opcode = it->GetOpcode();
+				if (opcode != IR::ValueOpcode::SetExec && opcode != IR::ValueOpcode::SetExecLo &&
+				    opcode != IR::ValueOpcode::SetExecHi) {
+					continue;
+				}
+				const auto flag  = block->PrependNewInst(it, IR::ValueOpcode::GetVectorRegister,
+				                                         {IR::Value(kill_reg)});
+				const auto alive = block->PrependNewInst(it, IR::ValueOpcode::INotEqual32,
+				                                         {IR::Value(&*flag), IR::Value(0u)});
+				IR::Value  masked;
+				if (opcode == IR::ValueOpcode::SetExec) {
+					masked = IR::Value(&*block->PrependNewInst(it, IR::ValueOpcode::LogicalAnd,
+					                                           {it->Arg(0), IR::Value(&*alive)}));
+				} else {
+					const auto ballot =
+					    block->PrependNewInst(it, IR::ValueOpcode::Ballot, {IR::Value(&*alive)});
+					const auto word = block->PrependNewInst(
+					    it, IR::ValueOpcode::CompositeExtractU32x4,
+					    {IR::Value(&*ballot),
+					     IR::Value(opcode == IR::ValueOpcode::SetExecLo ? 0u : 1u)});
+					masked = IR::Value(&*block->PrependNewInst(it, IR::ValueOpcode::BitwiseAnd32,
+					                                           {it->Arg(0), IR::Value(&*word)}));
+				}
+				it->SetArg(0, masked);
+			}
+		}
 	}
 	return result;
 }

@@ -912,6 +912,10 @@ struct Program {
 	std::vector<Instruction>  instructions;
 	bool                     has_swap_pc = false;
 	std::vector<LinkedFunction> linked_functions;
+	// Split table calls: pcs (sorted) of synthetic V_MOV_B32 vN, 0 that kill the active lanes.
+	// The translator moves them to a VGPR of its own ("alive", 1 at entry) and ANDs alive into
+	// every EXEC write, so killed lanes stay inactive for the rest of the program.
+	std::vector<uint32_t> lane_kill_pcs;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

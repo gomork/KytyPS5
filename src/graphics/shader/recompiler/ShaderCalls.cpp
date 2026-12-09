@@ -639,13 +639,21 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		}
 		// [diag] KYTY_DIAG_TABLE_FUNCTIONS=N links only the first N distinct functions (by address);
 		// calls to the others are skipped. Measures how the driver's compile time grows with N.
+		// With KYTY_DIAG_LANE_KILL=1 the left-out entries kill their lanes instead (one pass of a
+		// split dispatch): those lanes then store nothing.
+		std::vector<size_t> killed;
 		if (const char* limit_text = std::getenv("KYTY_DIAG_TABLE_FUNCTIONS"); limit_text != nullptr) {
 			const auto        limit = static_cast<size_t>(std::strtoul(limit_text, nullptr, 10));
+			const char*       kill_text = std::getenv("KYTY_DIAG_LANE_KILL");
+			const bool        kill      = kill_text != nullptr && kill_text[0] == '1';
 			std::vector<uint64_t> kept;
 			std::erase_if(usable, [&](size_t e) {
 				const auto address = site.table_entries[e].address;
 				if (std::ranges::find(kept, address) != kept.end()) return false;
-				if (kept.size() >= limit) return true;
+				if (kept.size() >= limit) {
+					if (kill) killed.push_back(e);
+					return true;
+				}
 				kept.push_back(address);
 				return false;
 			});
@@ -669,9 +677,38 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			const std::array<uint32_t, 1> take {Branch};
 			case_branches.emplace_back(append_synthetic(take, Decoder::Opcode::S_BRANCH, 0u), e);
 		}
+		std::vector<size_t> kill_branches; // chain branches into the kill block
+		for (const auto e: killed) {
+			const auto& entry = site.table_entries[e];
+			for (const auto index: next_entry) linked.decoded.instructions[index].branch_target = function_pc;
+			next_entry.clear();
+			const std::array<std::pair<uint32_t, uint32_t>, 2> tests {{{low_reg, entry.low}, {low_reg + 1u, entry.high}}};
+			for (const auto& [reg, value]: tests) {
+				const std::array<uint32_t, 2> compare {CmpEqU32Literal | reg, value};
+				const std::array<uint32_t, 1> mismatch {CbranchScc0};
+				append_synthetic(compare, Decoder::Opcode::S_CMP_EQ_U32, UINT32_MAX);
+				next_entry.push_back(append_synthetic(mismatch, Decoder::Opcode::S_CBRANCH_SCC0, 0u));
+			}
+			const std::array<uint32_t, 1> take {Branch};
+			kill_branches.push_back(append_synthetic(take, Decoder::Opcode::S_BRANCH, 0u));
+		}
 		for (const auto index: next_entry) linked.decoded.instructions[index].branch_target = function_pc;
 		const std::array<uint32_t, 1> fallthrough {Branch};
 		append_synthetic(fallthrough, Decoder::Opcode::S_BRANCH, return_pc);
+		if (!kill_branches.empty()) {
+			// Kill block: clear the active lanes' alive flag (the translator moves this VGPR to
+			// its own), drop them from EXEC at once, and return.
+			constexpr uint32_t VMovB32Zero = 0x7FFE0280u; // V_MOV_B32 v255, 0
+			constexpr uint32_t SMovB64Exec = 0xBEFE047Eu; // S_MOV_B64 exec, exec
+			for (const auto index: kill_branches) linked.decoded.instructions[index].branch_target = function_pc;
+			linked.decoded.lane_kill_pcs.push_back(function_pc);
+			const std::array<uint32_t, 1> clear {VMovB32Zero};
+			const std::array<uint32_t, 1> mask {SMovB64Exec};
+			const std::array<uint32_t, 1> back {Branch};
+			append_synthetic(clear, Decoder::Opcode::V_MOV_B32, UINT32_MAX);
+			append_synthetic(mask, Decoder::Opcode::S_MOV_B64, UINT32_MAX);
+			append_synthetic(back, Decoder::Opcode::S_BRANCH, return_pc);
+		}
 		std::vector<uint32_t> case_pcs(site.table_entries.size());
 		for (const auto e: usable) {
 			const auto& entry = site.table_entries[e];
@@ -703,8 +740,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		for (const auto& [index, entry]: case_branches)
 			linked.decoded.instructions[index].branch_target = case_pcs[entry];
 		std::fprintf(stderr,
-		             "[diag] table call at pc 0x%08x linked %zu of %zu entries (%zu data registers each)\n", call.pc,
-		             usable.size(), site.table_entries.size(), site.table_data.size());
+		             "[diag] table call at pc 0x%08x linked %zu of %zu entries (%zu data registers each), %zu kill\n",
+		             call.pc, usable.size(), site.table_entries.size(), site.table_data.size(), killed.size());
 		std::fflush(stderr);
 	}
 	reads.resize(query_reads);
