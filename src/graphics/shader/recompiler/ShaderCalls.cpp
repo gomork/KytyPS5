@@ -13,7 +13,9 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <atomic>
 #include <array>
 #include <cstdio>
@@ -388,7 +390,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				if (!walked || !IR::WalkedValue(source.call_targets, site.table_descriptor[i], table.fields[i]))
 					EXIT("shader call at pc 0x%08x has an unavailable function table", call.pc);
 			}
-			constexpr uint64_t MaxTableBytes = 64u * 1024u;
+			// The whole table: rows past a smaller clamp would be unknown targets, whose lanes the
+			// split passes kill (Wolverine's material table has 360000 rows, 5.76 MB).
+			constexpr uint64_t MaxTableBytes = 16u * 1024u * 1024u;
 			const auto         size          = std::min<uint64_t>(table.GetSize(), MaxTableBytes);
 			const auto         entries       = size / site.table_stride;
 			// The passes of one split dispatch read the same table: parse it once per dispatch.
@@ -414,6 +418,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				EXIT("shader call at pc 0x%08x cannot read its function table at 0x%016llx",
 				     call.pc, static_cast<unsigned long long>(table.Base48()));
 			site.table_entries.clear();
+			std::unordered_set<uint64_t> seen; // (high, low) of entries without data registers
+			uint64_t                     used_rows = 0;
 			for (uint64_t entry = 0; entry < entries; ++entry) {
 				const auto first = entry * site.table_stride / sizeof(uint32_t);
 				const auto low   = words[first + site.table_dword_offset[0] / sizeof(uint32_t)];
@@ -421,13 +427,31 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				// SWAPPC ignores the target's low two bits.
 				const auto address = ((uint64_t {high} << 32u) | low) & ~uint64_t {3};
 				if (address == 0u) continue;
+				++used_rows;
+				if (site.table_data.empty()) {
+					if (seen.insert((uint64_t {high} << 32u) | low).second)
+						site.table_entries.push_back({low, high, address, {}});
+					continue;
+				}
 				ShaderSource::Call::TableEntry candidate {low, high, address, {}};
 				for (const auto& [reg, offset]: site.table_data)
 					candidate.data.push_back(words[first + offset / sizeof(uint32_t)]);
 				if (std::ranges::find(site.table_entries, candidate) == site.table_entries.end())
 					site.table_entries.push_back(candidate);
 			}
-			EXIT_NOT_IMPLEMENTED(site.table_entries.size() > 256u);
+			EXIT_NOT_IMPLEMENTED(site.table_entries.size() > 4096u);
+			{
+				// [diag] The table's shape, whenever it changes.
+				thread_local std::tuple<uint64_t, uint64_t, size_t> last_shape {};
+				const std::tuple<uint64_t, uint64_t, size_t> shape {entries, used_rows, site.table_entries.size()};
+				if (shape != last_shape) {
+					last_shape = shape;
+					std::fprintf(stderr, "[diag] call table at 0x%016llx: %llu rows (%llu bytes of %llu), %llu used, %zu distinct targets\n",
+					             static_cast<unsigned long long>(table.Base48()), static_cast<unsigned long long>(entries),
+					             static_cast<unsigned long long>(size), static_cast<unsigned long long>(table.GetSize()),
+					             static_cast<unsigned long long>(used_rows), site.table_entries.size());
+				}
+			}
 			// Row order does not matter to the chain; a stable order keeps the linked program
 			// unchanged while only the table's rows or data move.
 			std::ranges::sort(site.table_entries, {}, [](const ShaderSource::Call::TableEntry& entry) {
@@ -787,7 +811,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			for (const auto& [reg, value]: tests) {
 				const std::array<uint32_t, 2> compare {CmpEqU32Literal | reg, value};
 				const std::array<uint32_t, 1> mismatch {CbranchScc0};
-				link_compare(append_synthetic(compare, Decoder::Opcode::S_CMP_EQ_U32, UINT32_MAX), value);
+				// Literal: the unlinkable entries could need more link constants than push data holds.
+				append_synthetic(compare, Decoder::Opcode::S_CMP_EQ_U32, UINT32_MAX);
 				next_entry.push_back(append_synthetic(mismatch, Decoder::Opcode::S_CBRANCH_SCC0, 0u));
 			}
 			const std::array<uint32_t, 1> skip {Branch};

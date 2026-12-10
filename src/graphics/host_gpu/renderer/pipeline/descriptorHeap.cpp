@@ -13,7 +13,9 @@ constexpr std::array DescriptorPoolSizes = {
     vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 8192},
     vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, 8192},
     vk::DescriptorPoolSize {vk::DescriptorType::eStorageImage, 1024},
-    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 1024},
+    // Dense sampler tables are padded to a power of two (128 for Wolverine's material tables),
+    // and one material program can bind several.
+    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 16384},
 };
 
 } // namespace
