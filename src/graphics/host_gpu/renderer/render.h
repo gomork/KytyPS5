@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -145,6 +146,18 @@ public:
 	                    uint32_t thread_group_z, uint32_t mode, bool async_compute);
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
+	// One pass of a dispatch; table-call programs run several (PipelineCache::SplitPassCount).
+	void DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
+	                        uint32_t thread_group_z, uint32_t mode, bool async_compute);
+	void DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+	                          bool async_compute);
+	// Set while the passes of a split dispatch only look up their programs and start their
+	// pipeline builds, before any pass dispatches.
+	bool m_split_prefetch = false;
+	// Set while a pass of the main loop checks for a missing pipeline (m_split_stalled reports it).
+	bool m_split_check_stall = false;
+	bool m_split_stalled     = false;
+	void RunSplitPasses(const std::function<void()>& dispatch_pass);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);

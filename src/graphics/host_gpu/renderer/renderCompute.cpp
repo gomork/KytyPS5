@@ -293,6 +293,79 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
 	m_context.GetCommandScheduler().PopPendingOperations();
+	// The pipeline cache's split state belongs to this dispatch until all passes are issued.
+	Common::LockGuard lock(m_context.GetMutex());
+	RunSplitPasses([&] {
+		DispatchDirectPass(buffer, thread_group_x, thread_group_y, thread_group_z, mode, async_compute);
+	});
+}
+
+void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+                                      bool async_compute) {
+	m_context.GetCommandScheduler().PopPendingOperations();
+	Common::LockGuard lock(m_context.GetMutex());
+	RunSplitPasses([&] { DispatchIndirectPass(buffer, args_addr, mode, async_compute); });
+}
+
+void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) {
+	auto& cache = m_context.GetPipelineCache();
+	cache.m_split_diag = {};
+	const auto diag_start = std::chrono::steady_clock::now();
+	uint32_t   diag_passes = 1;
+	cache.BeginSplitDispatch();
+	dispatch_pass();
+	struct DiagReport {
+		PipelineCache&                         cache;
+		std::chrono::steady_clock::time_point  start;
+		uint32_t&                              passes;
+		~DiagReport() {
+			// [diag] CPU time of split dispatches (every 50th, and any slower than 1 s).
+			if (passes <= 1u) return;
+			static std::atomic<uint32_t> count {0};
+			const auto n  = count.fetch_add(1) + 1u;
+			const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			if (n % 50u != 1u && ms < 1000.0) return;
+			std::fprintf(stderr,
+			             "[diag] split dispatch #%u: %u passes, %.1f ms total, program lookup %.1f ms "
+			             "(prepare %.1f, get program %.1f: source refresh %.1f, plan restore %.1f, module find %.1f)\n",
+			             n, passes, ms, cache.m_split_diag.program, cache.m_split_diag.prepare,
+			             cache.m_split_diag.get_program, cache.m_split_diag.refresh, cache.m_split_diag.restore,
+			             cache.m_split_diag.find);
+			std::fflush(stderr);
+		}
+	} diag_report {cache, diag_start, diag_passes};
+	diag_passes = cache.SplitPassCount();
+	// Looks up the programs of the passes from `first` on and starts their missing pipeline
+	// builds in parallel, before any of them dispatches.
+	const auto prefetch_from = [&](uint32_t first) {
+		m_split_prefetch = true;
+		for (uint32_t pass = first; pass < cache.SplitPassCount(); ++pass) {
+			cache.SetSplitPass(pass);
+			dispatch_pass();
+		}
+		m_split_prefetch = false;
+	};
+	if (cache.SplitPassCount() > 1u && cache.SplitPrefetchNeeded()) prefetch_from(1u);
+	for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
+		cache.SetSplitPass(pass);
+		// A pass whose module has no pipeline yet (a new specialization of a pass seen before)
+		// stops here, so it and the passes after it build in parallel instead of one by one.
+		m_split_check_stall = true;
+		dispatch_pass();
+		m_split_check_stall = false;
+		if (m_split_stalled) {
+			m_split_stalled = false;
+			prefetch_from(pass);
+			cache.SetSplitPass(pass);
+			dispatch_pass();
+		}
+	}
+	cache.BeginSplitDispatch();
+}
+
+void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_group_x,
+                                        uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
+                                        bool async_compute) {
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -352,6 +425,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (m_split_prefetch) {
+		m_context.GetPipelineCache().PrefetchComputePipeline(input_info);
+		return;
+	}
+	if (m_split_check_stall && m_context.GetPipelineCache().NeedsComputePipeline(input_info)) {
+		m_split_stalled = true;
+		return;
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -495,11 +576,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	ResetBindings();
 }
 
-void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
-                                      bool async_compute) {
+void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+                                          bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
@@ -516,6 +596,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (m_split_prefetch) {
+		m_context.GetPipelineCache().PrefetchComputePipeline(input_info);
+		return;
+	}
+	if (m_split_check_stall && m_context.GetPipelineCache().NeedsComputePipeline(input_info)) {
+		m_split_stalled = true;
+		return;
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;

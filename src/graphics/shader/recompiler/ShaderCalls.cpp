@@ -13,6 +13,8 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <unordered_map>
+#include <atomic>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -389,6 +391,24 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			constexpr uint64_t MaxTableBytes = 64u * 1024u;
 			const auto         size          = std::min<uint64_t>(table.GetSize(), MaxTableBytes);
 			const auto         entries       = size / site.table_stride;
+			// The passes of one split dispatch read the same table: parse it once per dispatch.
+			struct TableCache {
+				uint64_t generation = 0, base = 0, bytes = 0;
+				uint32_t stride = 0, low = 0, high = 0;
+				std::vector<ShaderSource::Call::TableEntry> entries;
+			};
+			thread_local TableCache table_cache;
+			const auto bytes     = entries * site.table_stride;
+			const bool shareable = runtime.call_table_generation != 0 && site.table_data.empty();
+			if (shareable && table_cache.generation == runtime.call_table_generation &&
+			    table_cache.base == table.Base48() && table_cache.bytes == bytes &&
+			    table_cache.stride == site.table_stride && table_cache.low == site.table_dword_offset[0] &&
+			    table_cache.high == site.table_dword_offset[1]) {
+				if (bytes != 0u) reads.emplace_back(table.Base48(), bytes);
+				site.table_entries = table_cache.entries;
+				site.address       = 0;
+				continue;
+			}
 			std::vector<uint32_t> words(entries * site.table_stride / sizeof(uint32_t));
 			if (!words.empty() && !read_code(table.Base48(), words))
 				EXIT("shader call at pc 0x%08x cannot read its function table at 0x%016llx",
@@ -413,6 +433,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			std::ranges::sort(site.table_entries, {}, [](const ShaderSource::Call::TableEntry& entry) {
 				return std::pair {entry.address, entry.low};
 			});
+			if (shareable)
+				table_cache = {runtime.call_table_generation, table.Base48(), bytes, site.table_stride,
+				               site.table_dword_offset[0], site.table_dword_offset[1], site.table_entries};
 			site.address = 0;
 			continue;
 		}
@@ -628,8 +651,26 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		// Entries whose code is not a linkable leaf function (a table still being filled, or
 		// data that is not code) are left out; the chain then skips the call for them.
 		std::vector<size_t> usable;
+		// Within one split dispatch every pass checks the same entries: check each function once.
+		struct CheckCache {
+			uint64_t                                  generation = 0;
+			std::unordered_map<uint64_t, std::string> errors;
+		};
+		thread_local CheckCache check_cache;
+		if (check_cache.generation != runtime.call_table_generation) {
+			check_cache.generation = runtime.call_table_generation;
+			check_cache.errors.clear();
+		}
 		for (size_t e = 0; e < site.table_entries.size(); ++e) {
-			const auto error = check_function(site, call, site.table_entries[e].address);
+			const auto address = site.table_entries[e].address;
+			std::string error;
+			if (runtime.call_table_generation != 0) {
+				const auto [cached, inserted] = check_cache.errors.try_emplace(address);
+				if (inserted) cached->second = check_function(site, call, address);
+				error = cached->second;
+			} else {
+				error = check_function(site, call, address);
+			}
 			if (error.empty()) {
 				usable.push_back(e);
 				continue;
@@ -639,6 +680,42 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		}
 		// [diag] KYTY_DIAG_TABLE_FUNCTIONS=N links only the first N distinct functions (by address);
 		// calls to the others are skipped. Measures how the driver's compile time grows with N.
+		// Split source: this pass links only its own function and kills the lanes of every other
+		// target. Pass 0 links the first function and also keeps lanes whose target cannot be
+		// linked (a pass without any function leaves values the caller reads after the call
+		// without a source); split_functions lists the targets of the passes after it.
+		std::vector<size_t> kept_alive;          // entries whose lanes skip the call and stay alive
+		bool                kill_others = false; // the chain's no-match path kills
+		if (source.split_target != UINT64_MAX) {
+			EXIT_NOT_IMPLEMENTED(std::ranges::count_if(source.calls, &ShaderSource::Call::table) != 1);
+			// KYTY_SPLIT_GROUP=N links N consecutive functions (by address) per pass: fewer passes,
+			// larger programs. A pass is named by its group's first function.
+			static const size_t group = [] {
+				const char* value = std::getenv("KYTY_SPLIT_GROUP");
+				const auto  size  = value != nullptr ? std::strtoul(value, nullptr, 10) : 1ul;
+				return static_cast<size_t>(std::clamp<unsigned long>(size, 1ul, 64ul));
+			}();
+			std::vector<uint64_t> functions;
+			for (const auto e: usable) functions.push_back(site.table_entries[e].address);
+			std::ranges::sort(functions);
+			functions.erase(std::ranges::unique(functions).begin(), functions.end());
+			size_t first = functions.size();
+			if (source.split_target == 0u) {
+				for (size_t e = 0; e < site.table_entries.size(); ++e)
+					if (std::ranges::find(usable, e) == usable.end()) kept_alive.push_back(e);
+				first = 0;
+				source.split_functions.clear();
+				for (size_t i = group; i < functions.size(); i += group) source.split_functions.push_back(functions[i]);
+			} else if (const auto found = std::ranges::find(functions, source.split_target); found != functions.end()) {
+				first = static_cast<size_t>(found - functions.begin());
+			}
+			const auto linked_targets =
+			    std::span(functions).subspan(first, std::min(group, functions.size() - first));
+			std::erase_if(usable, [&](size_t e) {
+				return std::ranges::find(linked_targets, site.table_entries[e].address) == linked_targets.end();
+			});
+			kill_others = true;
+		}
 		// With KYTY_DIAG_LANE_KILL=1 the left-out entries kill their lanes instead (one pass of a
 		// split dispatch): those lanes then store nothing.
 		std::vector<size_t> killed;
@@ -660,6 +737,14 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			std::fprintf(stderr, "[diag] table call at pc 0x%08x: KYTY_DIAG_TABLE_FUNCTIONS=%zu keeps %zu functions\n",
 			             call.pc, limit, kept.size());
 		}
+		// In split passes the target tests read their address words from link constants.
+		const auto link_compare = [&](size_t instruction, uint32_t value) {
+			if (source.split_target == UINT64_MAX) return;
+			const auto found = std::ranges::find(linked.link_constants, value);
+			const auto index = static_cast<uint32_t>(found - linked.link_constants.begin());
+			if (found == linked.link_constants.end()) linked.link_constants.push_back(value);
+			linked.decoded.link_operands.push_back({linked.decoded.instructions[instruction].pc, index});
+		};
 		std::vector<std::pair<size_t, size_t>> case_branches; // chain branch index, entry index
 		std::vector<size_t>                    next_entry;    // branches to the following entry's tests
 		for (const auto e: usable) {
@@ -668,10 +753,12 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			next_entry.clear();
 			std::vector<std::pair<uint32_t, uint32_t>> tests {{low_reg, entry.low}, {low_reg + 1u, entry.high}};
 			for (size_t d = 0; d < site.table_data.size(); ++d) tests.emplace_back(site.table_data[d].first, entry.data[d]);
-			for (const auto& [reg, value]: tests) {
+			for (size_t t = 0; t < tests.size(); ++t) {
+				const auto [reg, value] = tests[t];
 				const std::array<uint32_t, 2> compare {CmpEqU32Literal | reg, value};
 				const std::array<uint32_t, 1> mismatch {CbranchScc0};
-				append_synthetic(compare, Decoder::Opcode::S_CMP_EQ_U32, UINT32_MAX);
+				const auto compare_index = append_synthetic(compare, Decoder::Opcode::S_CMP_EQ_U32, UINT32_MAX);
+				if (t < 2u) link_compare(compare_index, value);
 				next_entry.push_back(append_synthetic(mismatch, Decoder::Opcode::S_CBRANCH_SCC0, 0u));
 			}
 			const std::array<uint32_t, 1> take {Branch};
@@ -692,9 +779,24 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			const std::array<uint32_t, 1> take {Branch};
 			kill_branches.push_back(append_synthetic(take, Decoder::Opcode::S_BRANCH, 0u));
 		}
+		for (const auto e: kept_alive) {
+			const auto& entry = site.table_entries[e];
+			for (const auto index: next_entry) linked.decoded.instructions[index].branch_target = function_pc;
+			next_entry.clear();
+			const std::array<std::pair<uint32_t, uint32_t>, 2> tests {{{low_reg, entry.low}, {low_reg + 1u, entry.high}}};
+			for (const auto& [reg, value]: tests) {
+				const std::array<uint32_t, 2> compare {CmpEqU32Literal | reg, value};
+				const std::array<uint32_t, 1> mismatch {CbranchScc0};
+				link_compare(append_synthetic(compare, Decoder::Opcode::S_CMP_EQ_U32, UINT32_MAX), value);
+				next_entry.push_back(append_synthetic(mismatch, Decoder::Opcode::S_CBRANCH_SCC0, 0u));
+			}
+			const std::array<uint32_t, 1> skip {Branch};
+			append_synthetic(skip, Decoder::Opcode::S_BRANCH, return_pc);
+		}
 		for (const auto index: next_entry) linked.decoded.instructions[index].branch_target = function_pc;
 		const std::array<uint32_t, 1> fallthrough {Branch};
-		append_synthetic(fallthrough, Decoder::Opcode::S_BRANCH, return_pc);
+		const auto fallthrough_index = append_synthetic(fallthrough, Decoder::Opcode::S_BRANCH, return_pc);
+		if (kill_others) kill_branches.push_back(fallthrough_index);
 		if (!kill_branches.empty()) {
 			// Kill block: clear the active lanes' alive flag (the translator moves this VGPR to
 			// its own), drop them from EXEC at once, and return.
@@ -740,8 +842,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		for (const auto& [index, entry]: case_branches)
 			linked.decoded.instructions[index].branch_target = case_pcs[entry];
 		std::fprintf(stderr,
-		             "[diag] table call at pc 0x%08x linked %zu of %zu entries (%zu data registers each), %zu kill\n",
-		             call.pc, usable.size(), site.table_entries.size(), site.table_data.size(), killed.size());
+		             "[diag] table call at pc 0x%08x linked %zu of %zu entries (%zu data registers each), %zu kill, split target 0x%llx\n",
+		             call.pc, usable.size(), site.table_entries.size(), site.table_data.size(), killed.size(),
+		             static_cast<unsigned long long>(source.split_target));
 		std::fflush(stderr);
 	}
 	reads.resize(query_reads);
@@ -753,14 +856,16 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			reads.emplace_back(function.address, function.size * sizeof(uint32_t));
 	}
 	linked.decoded.code = linked.code;
-	if (std::ranges::any_of(source.calls, &ShaderSource::Call::table)) {
+	linked.decoded.link_constant_count = static_cast<uint32_t>(linked.link_constants.size());
+	static std::atomic<uint32_t> diag_dumps {0};
+	if (std::ranges::any_of(source.calls, &ShaderSource::Call::table) && diag_dumps.fetch_add(1) < 24u) {
 		// [diag] The linked program (caller, compare chain, cases and function copies), so a
 		// failure at a pc past the caller's end can be traced to its instruction.
 		std::error_code ec;
 		std::filesystem::create_directories("_diag", ec);
-		const auto path = fmt::format("_diag/linked_{:08x}_{}.txt",
+		const auto path = fmt::format("_diag/linked_{:08x}_{}_{:x}.txt",
 		                              source.decoded.instructions[source.calls.front().instruction].pc,
-		                              source.code.size());
+		                              source.code.size(), source.split_target);
 		if (auto* file = std::fopen(path.c_str(), "w")) {
 			for (const auto& inst: linked.decoded.instructions) {
 				std::fprintf(file, "%08x: %s%s\n", inst.pc, Decoder::InstructionToString(inst).c_str(),

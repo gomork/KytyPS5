@@ -916,6 +916,16 @@ struct Program {
 	// The translator moves them to a VGPR of its own ("alive", 1 at entry) and ANDs alive into
 	// every EXEC write, so killed lanes stay inactive for the rest of the program.
 	std::vector<uint32_t> lane_kill_pcs;
+	// Split table calls: synthetic S_CMP_EQ_U32 instructions (sorted by pc) whose literal is part
+	// of a guest function address. The translator compares with link constant `index` instead:
+	// an extra user-data dword after the program's own (ShaderSource::Linked::link_constants),
+	// so the shader code does not depend on where the game loaded the function.
+	struct LinkOperand {
+		uint32_t pc    = 0;
+		uint32_t index = 0;
+	};
+	std::vector<LinkOperand> link_operands;
+	uint32_t                 link_constant_count = 0;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

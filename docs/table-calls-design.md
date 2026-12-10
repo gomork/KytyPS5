@@ -125,6 +125,37 @@ the guest dispatch can run as several passes, each linking a few functions:
 4. Risks: lanes without a material run (and store) in every pass, which is only correct if the
    output is not read back and modified; GPU cost of the shared part grows with B.
 
+## Split passes: status (2026-12-10)
+
+Implemented (default on; `KYTY_SPLIT_TABLE_CALLS=0` links every function into one program):
+
+- One dispatch per linked function (`KYTY_SPLIT_GROUP=N` links N consecutive functions per pass).
+  Pass 0 links the first group and keeps lanes whose target cannot be linked; the compare chain's
+  no-match path kills every other lane (lane kill, see above).
+- Pass pipelines missing at a dispatch compile on worker threads (cores - 2), also when a pass
+  that dispatched before gets a new specialization.
+- Address independence: the chain's target tests read their address words from link constants
+  (extra user-data dwords after the program's own), so a function loaded elsewhere gives the
+  same SPIR-V and the driver cache hits across runs.
+- Dense sampler candidates are padded to a power of two of the table's slot count, so the
+  specialization does not change as the game adds samplers.
+- A relink that reproduces the active code keeps its resource plan (no retranslation).
+- An empty buffer keeps its previous layout in the specialization.
+- The call table is parsed, and its entries checked, once per dispatch for all passes.
+
+Measured in Wolverine (RX 7900 XTX): first run compiles ~80-100 functions x 4 material shaders
+(x3 for one of them, see buffer 20 below), 14 in parallel; later runs hit the driver cache. A
+warm 12-pass material dispatch costs ~16 ms of CPU (was 0.8 s), mostly resource materialization.
+The title screen runs at ~9 fps.
+
+Open:
+- Caller buffer 20 is bound as a 16-byte structured buffer or as a raw buffer, which gives up
+  to three specializations of every pass of one shader (packed stride baked into SPIR-V).
+- The call table is read up to 64 KB (4096 rows); targets in later rows are unknown and their
+  lanes are killed in every pass.
+- Per-pass CPU cost (materialization) and GPU cost (the caller runs once per pass).
+- Compiles still block the GPU thread.
+
 ## Open questions
 
 - Whether `TryMakeNestedDescriptor`'s child-key handling can host the extra level, or a

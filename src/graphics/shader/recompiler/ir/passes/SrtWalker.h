@@ -45,6 +45,9 @@ struct SrtRuntime {
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
 	ImageHeapSource*          image_heap            = nullptr;
+	// Nonzero within one dispatch: the passes of a split table-call dispatch then share their
+	// reads of the call table and the checks of its functions.
+	uint64_t                  call_table_generation = 0;
 };
 
 class SrtReadCapture {

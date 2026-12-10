@@ -50,6 +50,16 @@ namespace Libs::Graphics {
 
 namespace {
 
+// Table-call programs run as one dispatch per linked function (KYTY_SPLIT_TABLE_CALLS=0 links
+// every function into one program instead, which AMD's driver may take very long to compile).
+bool SplitTableCalls() {
+	static const bool split = [] {
+		const char* value = std::getenv("KYTY_SPLIT_TABLE_CALLS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return split;
+}
+
 constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
@@ -222,7 +232,13 @@ void PipelineCache::Program::RememberLinkedPlan() {
 bool PipelineCache::Program::RestoreLinkedPlan() {
 	constexpr size_t MaxLinkedPlans = 16;
 	const auto       code           = FunctionCode();
-	if (!active_plan_code.empty() && !std::ranges::equal(active_plan_code, code)) {
+	// A relink that produced the active code again (the call table changed, but not this
+	// program's part of it) keeps the active plan.
+	if (!active_plan_code.empty() && std::ranges::equal(active_plan_code, code)) {
+		resource_plan.source_reads = call_source->reads;
+		return true;
+	}
+	if (!active_plan_code.empty()) {
 		std::erase_if(linked_plans, [&](const auto& plan) { return plan.first == active_plan_code; });
 		if (linked_plans.size() >= MaxLinkedPlans) linked_plans.erase(linked_plans.begin());
 		linked_plans.emplace_back(std::move(active_plan_code), std::move(resource_plan));
@@ -284,6 +300,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	ShaderRecompiler::IR::Writer inputs;
 	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
 	                            info.bindings.push_data_start_dword, program.specialization);
+	if (key.split_target != UINT64_MAX) inputs.Raw(&key.split_target, sizeof(key.split_target));
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
@@ -304,10 +321,42 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		             "%u OpSelectionMerge, %u OpPhi, %u OpLabel, %u OpBranchConditional\n",
 		             static_cast<unsigned long long>(key.hash), result.spirv.size(), samples, opcodes[251],
 		             opcodes[246], opcodes[247], opcodes[245], opcodes[248], opcodes[250]);
+		{
+			// [diag] Why a program compiles again: a new pass, new function code or a new specialization.
+			ShaderRecompiler::IR::Writer spec_bytes;
+			ShaderRecompiler::IR::IoAll(spec_bytes, program.specialization);
+			std::fprintf(stderr,
+			             "[diag] program 0x%016llx pass 0x%llx: module %zu, specialization %016llx, "
+			             "function code %016llx (%zu words), spirv %016llx\n",
+			             static_cast<unsigned long long>(key.hash), static_cast<unsigned long long>(key.split_target),
+			             program.modules.size() + 1u,
+			             static_cast<unsigned long long>(XXH3_64bits(spec_bytes.bytes.data(), spec_bytes.bytes.size())),
+			             static_cast<unsigned long long>(XXH3_64bits(function_code.data(), function_code.size_bytes())),
+			             function_code.size(),
+			             static_cast<unsigned long long>(XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t))));
+			if (key.split_target != UINT64_MAX) {
+				// [diag] Compact summary of the specialization, to see what differs between versions.
+				std::string summary;
+				const auto& spec = program.specialization;
+				summary += fmt::format("b{} i{} s{} |", spec.buffers.size(), spec.images.size(), spec.samplers.size());
+				for (const auto& b: spec.buffers)
+					summary += fmt::format(" B{}/{}/{}/{}/{}", b.indirect_root, b.indirect_mapping_offset,
+					                       b.indirect_search_iterations, b.packed_stride, static_cast<uint32_t>(b.descriptor_format));
+				for (const auto& i: spec.images)
+					summary += fmt::format(" I{}/{}/{}/{}{}{}/{}/{}/{}", i.indirect_root, i.indirect_mapping_offset,
+					                       i.indirect_search_iterations, static_cast<uint32_t>(i.numeric_class),
+					                       i.cube ? "c" : "", i.heap ? "h" : "", i.mip_count, i.shader_swizzle,
+					                       static_cast<uint32_t>(i.srgb_decode));
+				for (const auto& m: spec.samplers)
+					summary += fmt::format(" S{}/{}/{}", m.indirect_root, m.indirect_mapping_offset, m.indirect_search_iterations);
+				std::fprintf(stderr, "[diag] pass 0x%llx specialization: %s\n",
+				             static_cast<unsigned long long>(key.split_target), summary.c_str());
+			}
+		}
 		std::error_code ec;
 		std::filesystem::create_directories("_diag", ec);
 		const auto path = fmt::format("_diag/{}_{:016x}.spv", stage, key.hash);
-		if (auto* file = std::fopen(path.c_str(), "wb")) {
+		if (auto* file = key.split_target == UINT64_MAX ? std::fopen(path.c_str(), "wb") : nullptr) {
 			std::fwrite(result.spirv.data(), sizeof(uint32_t), result.spirv.size(), file);
 			std::fclose(file);
 		}
@@ -375,17 +424,31 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		options.stage              = ShaderType::Compute;
 		options.input_info.compute = &input_info;
 		runtime.workgroup_counts   = input_info.workgroup_counts;
+		runtime.call_table_generation = m_split_generation;
 		runtime.indirect_args_address = input_info.indirect_args_address;
 	}
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;
 	m_lookup_key.user_data_count = params.user_data_count;
+	m_lookup_key.split_target    = options.stage == ShaderType::Compute && m_split_pass != 0u
+	                                   ? m_split_targets[m_split_pass - 1u]
+	                                   : UINT64_MAX;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
+	};
+	// Linked call programs read their link constants as user data after the guest's own.
+	std::vector<uint32_t> linked_user_data;
+	const auto use_link_constants = [&](const ShaderRecompiler::ShaderSource* source) {
+		runtime.user_data = user_data;
+		if (source == nullptr || !source->linked || source->linked->link_constants.empty()) return;
+		linked_user_data.assign(user_data.begin(), user_data.end());
+		linked_user_data.insert(linked_user_data.end(), source->linked->link_constants.begin(),
+		                        source->linked->link_constants.end());
+		runtime.user_data = linked_user_data;
 	};
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
@@ -405,10 +468,17 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
+			const auto diag_refresh_start = std::chrono::steady_clock::now();
 			source_changed = cached.RefreshCallSource(runtime);
+			m_split_diag.refresh += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_refresh_start).count();
+			use_link_constants(cached.call_source.get());
 			// A linked version seen before: its plan (and usually its module) is still known.
+			const auto diag_restore_start = std::chrono::steady_clock::now();
 			if (source_changed && cached.RestoreLinkedPlan()) source_changed = false;
+			m_split_diag.restore += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_restore_start).count();
+			const auto diag_find_start = std::chrono::steady_clock::now();
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
+			m_split_diag.find += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_find_start).count();
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);
 		}
@@ -433,11 +503,17 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return nullptr;
 		}
 	}
+	if (entry == m_program_cache.end() && options.stage == ShaderType::Compute && SplitTableCalls() &&
+	    std::ranges::count_if(source.calls, &ShaderRecompiler::ShaderSource::Call::table) == 1) {
+		// Pass 0 (the plain key) links the first function and keeps lanes with unlinkable targets.
+		source.split_target = m_lookup_key.split_target == UINT64_MAX ? 0u : m_lookup_key.split_target;
+	}
 	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
 	if (current != nullptr) {
 		if (!current->calls.empty()) {
 			if (entry == m_program_cache.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
+			use_link_constants(current);
 			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
 			translated.program.source_reads = current->reads;
 		} else {
@@ -506,6 +582,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 }
 
 PipelineCache::~PipelineCache() {
+	// Pipelines still being built use the device and the driver cache.
+	for (auto& [id, pending]: m_pending_compute) m_compute_pipelines[id] = pending.get();
+	m_pending_compute.clear();
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -954,8 +1033,18 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info) {
+	const auto diag_program_start = std::chrono::steady_clock::now();
+	struct DiagProgramTime {
+		std::chrono::steady_clock::time_point start;
+		double&                               total;
+		~DiagProgramTime() {
+			total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		}
+	} diag_program_time {diag_program_start, m_split_diag.program};
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	const auto diag_prepare_start = std::chrono::steady_clock::now();
 	const auto        params      = PrepareProgram(regs, input_info);
+	m_split_diag.prepare += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_prepare_start).count();
 	{
 		// [diag] KYTY_DIAG_SKIP_CS=11d0288800,11d04f8800,... skips every dispatch of the compute
 		// shaders at those guest addresses (hex, 0x optional), to find the one that hangs the GPU.
@@ -989,7 +1078,19 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
+	const auto diag_get_start = std::chrono::steady_clock::now();
 	const auto* module = GetProgram(params, input_info, push_data);
+	m_split_diag.get_program += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_get_start).count();
+	if (m_split_pass == 0u) {
+		// Pass 0 of a split table-call program names the passes that follow: one per function.
+		m_split_targets.clear();
+		m_split_hash = params.hash;
+		const auto entry = m_program_cache.find(m_lookup_key);
+		if (module != nullptr && !module->info.info.uses_gds && entry != m_program_cache.end() &&
+		    entry->second.call_source && entry->second.call_source->split_target == 0u) {
+			m_split_targets = entry->second.call_source->split_functions;
+		}
+	}
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
 	                     module->info.info.reads_queue_id);
@@ -1191,6 +1292,30 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	return pipeline;
 }
 
+bool PipelineCache::SplitPrefetchNeeded() const {
+	return std::ranges::any_of(m_split_targets, [&](uint64_t target) {
+		return !m_split_ready.contains({m_split_hash, target});
+	});
+}
+
+void PipelineCache::PrefetchComputePipeline(const ShaderComputeInputInfo& input_info) {
+	const auto& module = *input_info.stage.module;
+	if (m_compute_pipelines.contains(module.id) || m_pending_compute.contains(module.id)) {
+		return;
+	}
+	// Driver compiles of split passes are independent; keep a core or two for the emulator.
+	static std::counting_semaphore<64> slots(
+	    std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 2, 1, 64));
+	// The module is copied: Program::modules may reallocate while the worker runs.
+	m_pending_compute.emplace(module.id, std::async(std::launch::async, [this, copy = module] {
+		slots.acquire();
+		Pipeline pipeline;
+		CreatePipelineInternal(m_graphics, pipeline, copy, m_driver_cache);
+		slots.release();
+		return pipeline;
+	}));
+}
+
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 
@@ -1198,7 +1323,14 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
+	if (m_split_pass != 0u) m_split_ready.emplace(m_split_hash, m_split_targets[m_split_pass - 1u]);
 	if (!inserted) {
+		return pipeline;
+	}
+	if (const auto pending = m_pending_compute.find(module.id); pending != m_pending_compute.end()) {
+		pipeline = pending->second.get();
+		m_pending_compute.erase(pending);
+		CheckpointDriverCache();
 		return pipeline;
 	}
 

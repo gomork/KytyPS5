@@ -77,6 +77,8 @@ struct ShaderSource {
 		std::vector<std::vector<Call::TableEntry>> table_entries;
 		// Per call site, the single target the link used (0 for table calls).
 		std::vector<uint64_t> call_addresses;
+		// Values of decoded.link_operands' link constants, passed as extra user data.
+		std::vector<uint32_t> link_constants;
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
@@ -87,6 +89,13 @@ struct ShaderSource {
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
+	// Split table calls: the dispatch runs once per group of linked functions (KYTY_SPLIT_GROUP
+	// functions, consecutive by address), and lanes whose target belongs to another pass are
+	// killed. UINT64_MAX links every function (no split); 0 is the first pass (the first group,
+	// plus lanes whose target cannot be linked); otherwise the group starting at this function.
+	uint64_t split_target = UINT64_MAX;
+	// Filled when linking a split source: the first functions of the later passes' groups, sorted.
+	std::vector<uint64_t> split_functions;
 };
 
 [[nodiscard]] const char* StageName(ShaderType stage);

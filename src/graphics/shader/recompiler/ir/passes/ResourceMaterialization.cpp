@@ -848,6 +848,20 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				const auto ordinal = intern_candidate(candidate);
 				if (ordinal != 0u) snapshot.flattened_srt[mapping_offset + 1u + offset / sizeof(uint32_t)] = ordinal;
 			}
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Sampler>) {
+				// A sampler table's distinct samplers change as the game loads materials, and each
+				// count would specialize (and compile) the program again. The candidates are runtime
+				// data, so pad them to the table's slot count rounded up to a power of two (tables
+				// grow too): the program then changes only when a table crosses one. Padding repeats
+				// the root sampler.
+				const auto capacity = std::bit_ceil(static_cast<uint64_t>(children));
+				while (descriptors.size() - children_begin < capacity) {
+					descriptors.push_back(descriptors[resource_index]);
+					auto child          = root_resource;
+					child.indirect_root = resource_index;
+					specializations.push_back(child);
+				}
+			}
 			if (descriptors.size() == children_begin) {
 				snapshot.flattened_srt.resize(mapping_offset);
 			} else {
@@ -1976,6 +1990,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	};
 	bool validate_buffer_keys = false;
 	snapshot.buffers.resize(program.info.buffers.size());
+	// The layouts of the previous refresh, for buffers bound empty this time (see below).
+	const auto previous_buffers = specialization.buffers;
 	specialization.buffers.assign(program.info.buffers.size(), {});
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
@@ -2025,6 +2041,23 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		buffer.descriptor_swizzle = base.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7);
 		buffer.zero_stride_oob    = descriptor.OutOfBounds() == 0u && stride == 0u;
 		buffer.scalar_empty       = base.scalar && descriptor.GetSize() == 0u;
+		if (descriptor.GetSize() == 0u && !base.scalar && i < previous_buffers.size() &&
+		    previous_buffers[i].indirect_root == buffer.indirect_root) {
+			// Every access to an empty buffer is out of bounds whatever its stride or format, so it
+			// keeps the layout it was last bound with: dispatches that bind a null descriptor in
+			// place of a real buffer then share one module instead of compiling a second one.
+			const auto& previous      = previous_buffers[i];
+			buffer.packed_stride      = previous.packed_stride;
+			buffer.descriptor_format  = previous.descriptor_format;
+			buffer.descriptor_swizzle = previous.descriptor_swizzle;
+			buffer.zero_stride_oob    = previous.zero_stride_oob;
+			static std::atomic<uint32_t> diag_kept {0};
+			if (const auto count = diag_kept.fetch_add(1) + 1u; count <= 3u || (count & (count - 1u)) == 0u) {
+				std::fprintf(stderr, "[diag] empty buffer %u keeps its layout (stride word 0x%x), #%u\n", i,
+				             previous.packed_stride, count);
+				std::fflush(stderr);
+			}
+		}
 	}
 	if (validate_buffer_keys) {
 		// Only the resolved destinations can write. Check after all indirect children exist.

@@ -41,6 +41,9 @@ public:
 	                            uint32_t component_count, const ShaderBufferResource& resource);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
 	                        IR::Block& info);
+	// S_CMP_EQ_U32 src0 against the user-data dword `value_reg` (a link constant) in place of
+	// its literal.
+	void TranslateLinkCompare(const Decoder::Instruction& inst, IR::ScalarReg value_reg);
 
 private:
 	Decoder::Operand DestinationOperand(const Decoder::Instruction& inst);

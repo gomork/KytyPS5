@@ -606,6 +606,10 @@ void Translator::WriteU32Pair(const Decoder::Operand&       operand,
 	WriteRawU32(OffsetOperand(operand, 1), value[1]);
 }
 
+void Translator::TranslateLinkCompare(const Decoder::Instruction& inst, IR::ScalarReg value_reg) {
+	ir.SetScc(ir.IEqual(ReadU32(inst.src0), ir.GetUserData(value_reg)));
+}
+
 IR::U1 Translator::ThreadBit(const std::array<IR::U32, 2>& mask) {
 	const auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
 	const auto word = program.wave_size == 64u
@@ -1002,7 +1006,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	result.wave_size           = options.wave_size;
 	result.shader_hash         = options.shader_hash;
 	result.user_data_base      = options.user_data_base;
-	result.user_data_count     = options.user_data_count;
+	// Link constants follow the program's own user data (Decoder::Program::link_operands).
+	result.user_data_count     = options.user_data_count + decoded.link_constant_count;
 	uint8_t float_mode;
 	switch (options.stage) {
 		case ShaderType::Vertex:
@@ -1479,6 +1484,15 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				translator.TranslateEmbeddedFetch(instruction, static_cast<uint32_t>(resource),
 				                                  embedded->components,
 				                                  options.input_info.vertex->resources[resource]);
+				continue;
+			}
+			if (const auto link = std::ranges::lower_bound(decoded.link_operands, instruction.pc, {},
+			                                               &Decoder::Program::LinkOperand::pc);
+			    link != decoded.link_operands.end() && link->pc == instruction.pc) {
+				EXIT_NOT_IMPLEMENTED(instruction.opcode != Decoder::Opcode::S_CMP_EQ_U32);
+				translator.TranslateLinkCompare(
+				    instruction, static_cast<IR::ScalarReg>(options.user_data_base + options.user_data_count +
+				                                            link->index));
 				continue;
 			}
 			if (lane_kill && std::ranges::binary_search(decoded.lane_kill_pcs, instruction.pc)) {

@@ -18,9 +18,12 @@
 #include <condition_variable>
 #include <cstddef>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <semaphore>
+#include <set>
 #include <span>
 #include <thread>
 #include <type_traits>
@@ -208,6 +211,27 @@ public:
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
+	// Split table calls: a compute dispatch whose shader picks material functions from a call
+	// table runs once per linked function (see ShaderSource::split_target). The renderer starts
+	// at pass 0; GetComputeProgram for pass 0 records the passes that follow.
+	void     BeginSplitDispatch() { m_split_pass = 0; m_split_targets.clear(); ++m_split_generation; }
+	void     SetSplitPass(uint32_t pass) { m_split_pass = pass; }
+	[[nodiscard]] uint32_t SplitPassCount() const { return 1u + static_cast<uint32_t>(m_split_targets.size()); }
+	// Whether a pass after the first may still need its pipeline built (it has not dispatched yet).
+	[[nodiscard]] bool SplitPrefetchNeeded() const;
+	// Starts building the pipeline of this program's module on a worker thread, so the passes of
+	// a split dispatch compile in parallel; GetComputePipeline waits for it.
+	void PrefetchComputePipeline(const ShaderComputeInputInfo& input_info);
+	// [diag] Where a split dispatch spends its CPU time (milliseconds, reset by the renderer).
+	struct SplitDiag {
+		double program = 0, refresh = 0, find = 0, prepare = 0, get_program = 0, restore = 0, materialize = 0;
+	} m_split_diag;
+	// Whether this program's module has no pipeline yet, built or being built.
+	[[nodiscard]] bool NeedsComputePipeline(const ShaderComputeInputInfo& input_info) const {
+		const auto id = input_info.stage.module->id;
+		return !m_compute_pipelines.contains(id) && !m_pending_compute.contains(id);
+	}
+
 private:
 	friend struct PipelineCacheTestAccess;
 
@@ -238,6 +262,7 @@ private:
 		uint64_t              hash            = 0;
 		uint32_t              user_data_count = 0;
 		std::vector<uint32_t> static_state;
+		uint64_t              split_target    = UINT64_MAX; // Split table-call pass, or none.
 
 		bool operator==(const ProgramKey&) const = default;
 	};
@@ -259,6 +284,12 @@ private:
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
 	ProgramKey                             m_lookup_key;
+	uint32_t                               m_split_pass = 0;
+	uint64_t                               m_split_generation = 0; // Counts compute dispatches.
+	std::vector<uint64_t>                  m_split_targets;
+	uint64_t                               m_split_hash = 0; // Shader of the split dispatch.
+	std::set<std::pair<uint64_t, uint64_t>> m_split_ready;   // (shader, target) passes dispatched before.
+	std::unordered_map<uint64_t, std::future<Pipeline>> m_pending_compute; // By module id.
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
