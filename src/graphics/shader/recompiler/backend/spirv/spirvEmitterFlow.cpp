@@ -119,7 +119,7 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lane) {
 	auto&      state  = ctx.state;
 	const auto scope  = ConstantU32(state, spv::ScopeSubgroup);
-	const auto ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(state, scope, exec);
+	const auto ballot = EmitGuestBallot(state, exec);
 	if (ctx.half != 0) {
 		lane = EmitAndConstant(state, lane, 31);
 	}
@@ -819,6 +819,15 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
+	if (ctx.state.wave32_clusters) {
+		// Vote within the guest wave: any = some bit set; all = no lane without the predicate.
+		auto&      state  = ctx.state;
+		const auto ballot = EmitGuestBallot(state, zero ? EmitLogicalNotBool(state, predicate) : predicate);
+		const auto word   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, ballot, 0);
+		return Binary(state, zero ? spv::OpIEqual : spv::OpINotEqual, TypeBool(state), word,
+		              ConstantU32(state, 0));
+	}
 	const auto result = ctx.state.builder.AllocateId();
 	ctx.state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
 	                              TypeBool(ctx.state), result,
@@ -833,8 +842,7 @@ uint32_t EmitBallot(ValueEmitContext& ctx, IR::Value predicate) {
 uint32_t EmitLiveMask(EmitterState& state) {
 	const auto helper =
 	    EmitNative<spv::OpLoad, IR::Type::U1>(state, state.helper_invocation_variable);
-	return EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
-	    state, ConstantU32(state, spv::ScopeSubgroup), EmitLogicalNotBool(state, helper));
+	return EmitGuestBallot(state, EmitLogicalNotBool(state, helper));
 }
 
 uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -869,6 +877,13 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 		value = combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
 	const auto result = state.builder.AllocateId();
+	if (state.wave32_clusters) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformClustered);
+		state.builder.AddFunction(reduce, TypeU32(state), result,
+		                          ConstantU32(state, spv::ScopeSubgroup),
+		                          spv::GroupOperationClusteredReduce, value, ConstantU32(state, 32));
+		return result;
+	}
 	state.builder.AddFunction(reduce, TypeU32(state), result,
 	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
 	                          value);

@@ -34,9 +34,18 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+// [diag] Rate limit for messages printed on every resource refresh: the first 20, then
+// powers of two (they filled gigabytes of log per hour).
+bool DiagShouldPrint(std::atomic<uint64_t>& counter) {
+	const auto count = counter.fetch_add(1) + 1u;
+	return count <= 20u || (count & (count - 1u)) == 0u;
+}
+
 bool SpecializationFail(std::string_view message) {
-	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
-	             static_cast<int>(message.size()), message.data());
+	static std::atomic<uint64_t> printed {0};
+	if (DiagShouldPrint(printed))
+		std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
+		             static_cast<int>(message.size()), message.data());
 	return false;
 }
 
@@ -1103,6 +1112,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					keys.resize(fallback_entries);
 					std::iota(keys.begin(), keys.end(), 0u);
 					++g_diag_selector_fallbacks;
+					static std::atomic<uint64_t> printed_fallbacks {0};
+					if (DiagShouldPrint(printed_fallbacks))
 					std::fprintf(stderr,
 					             "[diag] selector fallback%s: resource=%u source=%u uses %u of %u entries of its "
 					             "table (stride %u, %llu bytes)\n",

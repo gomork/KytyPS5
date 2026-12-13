@@ -20,6 +20,7 @@
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <array>
 #include <chrono>
 #include <fmt/format.h>
@@ -522,6 +523,18 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		    std::chrono::steady_clock::now() - compile_begin).count());
 	};
 
+	if (options.stage == ShaderType::Mesh) {
+		// [diag] Disassembly of each mesh shader, to follow its output allocation (S_SENDMSG).
+		std::error_code ec;
+		std::filesystem::create_directories("_diag", ec);
+		const auto path = fmt::format("_diag/MS_{:016x}.txt", options.shader_hash);
+		if (!std::filesystem::exists(path, ec)) {
+			if (auto* file = std::fopen(path.c_str(), "w")) {
+				std::fputs(Decoder::ProgramToString(decoded).c_str(), file);
+				std::fclose(file);
+			}
+		}
+	}
 	std::string decoded_dump;
 	if (options.dump_ir) {
 		decoded_dump = Decoder::ProgramToString(decoded);

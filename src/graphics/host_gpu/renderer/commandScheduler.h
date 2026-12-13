@@ -15,6 +15,9 @@
 
 namespace Libs::Graphics {
 
+// [diag] Prints the KYTY_DIAG_MESH_COUNT counters (renderContext.cpp); for device-lost exits.
+void DiagMeshCountersOnDeviceLost();
+
 class CommandScheduler {
 public:
 	CommandScheduler(RenderContext& context, GraphicContext& graphics);

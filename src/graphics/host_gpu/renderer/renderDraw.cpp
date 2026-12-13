@@ -37,7 +37,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1079,8 +1081,21 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		    draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
 		    static_cast<uint64_t>(mesh_groups) * draw.instance_count >
 		        limits.maxMeshWorkGroupTotalCount) {
-			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
-			     draw.instance_count);
+			// [diag] KYTY_DIAG_NO_TASK=1 sends indirect records here; like the task shader, skip them.
+			static const bool diag_no_task = [] {
+				const char* value = std::getenv("KYTY_DIAG_NO_TASK");
+				return value != nullptr && value[0] == '1';
+			}();
+			if (!diag_no_task) {
+				EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
+				     draw.instance_count);
+			}
+			static std::atomic_bool limit_warned = false;
+			if (!limit_warned.exchange(true, std::memory_order_relaxed)) {
+				std::fprintf(stderr, "[diag] skipping mesh draws past host workgroup limits (%ux%u)\n",
+				             mesh_groups, draw.instance_count);
+			}
+			return;
 		}
 	}
 
@@ -1211,6 +1226,39 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+	// [diag] KYTY_DIAG_DRAW_LABELS=1 names each draw by its guest shader addresses, so GPU crash
+	// tools (Radeon GPU Detective) show which guest draw was in flight.
+	// The loader's instance-level entry points: the device-level ones crash AMD's crash-analysis
+	// layer.
+	struct DrawLabelFunctions {
+		PFN_vkCmdBeginDebugUtilsLabelEXT begin = nullptr;
+		PFN_vkCmdEndDebugUtilsLabelEXT   end   = nullptr;
+	};
+	static const DrawLabelFunctions label_functions = [&] {
+		DrawLabelFunctions functions;
+		const char*        value = std::getenv("KYTY_DIAG_DRAW_LABELS");
+		if (value == nullptr || value[0] != '1') return functions;
+		const auto instance = m_context.GetGraphics().instance;
+		functions.begin     = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(
+            instance.getProcAddr("vkCmdBeginDebugUtilsLabelEXT"));
+		functions.end = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(
+		    instance.getProcAddr("vkCmdEndDebugUtilsLabelEXT"));
+		if (functions.begin == nullptr || functions.end == nullptr) functions = {};
+		return functions;
+	}();
+	const bool draw_labels = label_functions.begin != nullptr;
+	if (draw_labels) {
+		const auto& sh_ctx = buffer.GetShaders();
+		const auto  text   = fmt::format(
+            "{} gs=0x{:x} es=0x{:x} ps=0x{:x} groups={}x{} count={}",
+            mesh_task ? "task" : mesh_active ? "mesh" : "draw", sh_ctx.GetVs().gs_regs.data_addr,
+            sh_ctx.GetVs().es_regs.data_addr, state.ps_active ? sh_ctx.GetPs().ps_regs.data_addr : 0u,
+            mesh_groups, draw.instance_count, draw.index_count);
+		VkDebugUtilsLabelEXT label {};
+		label.sType      = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+		label.pLabelName = text.c_str();
+		label_functions.begin(static_cast<VkCommandBuffer>(vk_buffer), &label);
+	}
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
@@ -1224,6 +1272,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
 	}
+	if (draw_labels) label_functions.end(static_cast<VkCommandBuffer>(vk_buffer));
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);

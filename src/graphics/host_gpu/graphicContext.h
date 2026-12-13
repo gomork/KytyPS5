@@ -29,6 +29,11 @@ struct GraphicContext {
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               compute_subgroup_size_control_enabled = false;
+	// Mesh pipelines can require their stage's subgroup size (the guest wave size).
+	bool                               mesh_subgroup_size_control_enabled    = false;
+	uint32_t                           mesh_required_subgroup_size           = 0; // 0: driver's choice
+	// Guest wave32 pixel shaders run on 32-lane host subgroups (KYTY_PS_WAVE32=0: driver's choice).
+	bool                               pixel_wave32_enabled                  = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
 	bool                               provoking_vertex_last_enabled         = false;

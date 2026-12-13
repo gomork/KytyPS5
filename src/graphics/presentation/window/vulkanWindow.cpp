@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
@@ -523,6 +524,32 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    (subgroup_stages & vk::ShaderStageFlagBits::eCompute) &&
 	    subgroup_control.minSubgroupSize <= 64 && subgroup_control.maxSubgroupSize >= 64;
 
+	graphics.mesh_subgroup_size_control_enabled =
+	    supported13.subgroupSizeControl == VK_TRUE &&
+	    (subgroup_stages & vk::ShaderStageFlagBits::eMeshEXT) &&
+	    subgroup_control.minSubgroupSize <= 32 && subgroup_control.maxSubgroupSize >= 32;
+	// Opt-in (KYTY_MESH_SUBGROUP_SIZE=32 or 64): requiring 32 lost the device on an RX 7900 XTX.
+	graphics.mesh_required_subgroup_size = 0;
+	if (const char* value = std::getenv("KYTY_MESH_SUBGROUP_SIZE"); value != nullptr) {
+		const auto size = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+		if (graphics.mesh_subgroup_size_control_enabled && (size == 32u || size == 64u) &&
+		    size >= subgroup_control.minSubgroupSize && size <= subgroup_control.maxSubgroupSize)
+			graphics.mesh_required_subgroup_size = size;
+	}
+	// A guest wave32 pixel shader on a 64-lane host subgroup sees two guest waves in its votes and
+	// ballots; loops that retire lanes by ballot (resource waterfalls) can then spin forever.
+	graphics.pixel_wave32_enabled =
+	    supported13.subgroupSizeControl == VK_TRUE &&
+	    (subgroup_stages & vk::ShaderStageFlagBits::eFragment) &&
+	    subgroup_control.minSubgroupSize <= 32 && subgroup_control.maxSubgroupSize >= 32;
+	if (const char* value = std::getenv("KYTY_PS_WAVE32"); value != nullptr && value[0] == '0') {
+		graphics.pixel_wave32_enabled = false;
+	}
+	std::fprintf(stderr, "[diag] Vulkan subgroup: default=%u min=%u max=%u stages=0x%08x mesh required size=%u "
+	             "pixel wave32=%u\n",
+	             graphics.subgroup_size, graphics.min_subgroup_size, graphics.max_subgroup_size,
+	             static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages), graphics.mesh_required_subgroup_size,
+	             graphics.pixel_wave32_enabled ? 1u : 0u);
 	LOGF("Vulkan subgroup: default=%u min=%u max=%u stages=0x%08x size_control=%s wave64=%s\n",
 	     graphics.subgroup_size, graphics.min_subgroup_size, graphics.max_subgroup_size,
 	     static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages),
@@ -613,7 +640,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
-	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
+	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled ||
+	                                 graphics.mesh_required_subgroup_size != 0 ||
+	                                 graphics.pixel_wave32_enabled;
 	if (fsr) {
 		device_features.shaderInt16            = supported2.features.shaderInt16;
 		features12.shaderFloat16               = supported12.shaderFloat16;

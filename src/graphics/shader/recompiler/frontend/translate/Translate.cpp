@@ -3,6 +3,9 @@
 #include "graphics/shader/shader.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
+#include <tuple>
 #include <array>
 #include <bit>
 #include <unordered_map>
@@ -604,6 +607,18 @@ void Translator::WriteU32Pair(const Decoder::Operand&       operand,
 	}
 	WriteRawU32(operand, value[0]);
 	WriteRawU32(OffsetOperand(operand, 1), value[1]);
+}
+
+void Translator::EmitDiagProbe(uint32_t index, uint32_t reg) {
+	IR::U32 value;
+	switch (reg) {
+		case 1000u: value = ir.GetVccLo(); break;
+		case 1001u: value = ir.Select(ir.GetScc(), IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u))); break;
+		case 1002u: value = ir.GetM0(); break;
+		case 1003u: value = ir.GetExecLo(); break;
+		default: value = ir.GetScalarReg(static_cast<IR::ScalarReg>(reg)); break;
+	}
+	ir.Emit(IR::ValueOpcode::DiagProbe, {IR::Value(index), value});
 }
 
 void Translator::TranslateLinkCompare(const Decoder::Instruction& inst, IR::ScalarReg value_reg) {
@@ -1485,6 +1500,41 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                  embedded->components,
 				                                  options.input_info.vertex->resources[resource]);
 				continue;
+			}
+			{
+				// [diag] KYTY_DIAG_MESH_PROBE_PCS=0,bc,8f8 (hex) probes these pcs of the mesh shader
+				// KYTY_DIAG_MESH_PROBE_HASH (hex); probe i is the i-th listed pc.
+				// Each entry is pc[:reg] with reg s<N>, vcc, scc, m0 or exec (default s3).
+				static const auto probe = [] {
+					std::tuple<uint64_t, std::vector<uint32_t>, std::vector<uint32_t>> config {0, {}, {}};
+					if (const char* hash = std::getenv("KYTY_DIAG_MESH_PROBE_HASH")) std::get<0>(config) = std::strtoull(hash, nullptr, 16);
+					const char* value = std::getenv("KYTY_DIAG_MESH_PROBE_PCS");
+					while (value != nullptr && *value != '\0' && std::get<1>(config).size() < 16u) {
+						char* end = nullptr;
+						std::get<1>(config).push_back(static_cast<uint32_t>(std::strtoul(value, &end, 16)));
+						if (end == value) break;
+						uint32_t reg = 3u;
+						if (*end == ':') {
+							const std::string_view rest(end + 1);
+							if (rest.starts_with("vcc")) reg = 1000u, end += 4;
+							else if (rest.starts_with("scc")) reg = 1001u, end += 4;
+							else if (rest.starts_with("m0")) reg = 1002u, end += 3;
+							else if (rest.starts_with("exec")) reg = 1003u, end += 5;
+							else if (rest.starts_with("s")) reg = static_cast<uint32_t>(std::strtoul(end + 2, &end, 10));
+						}
+						std::get<2>(config).push_back(reg);
+						value = *end == ',' ? end + 1 : end;
+					}
+					return config;
+				}();
+				if (options.stage == ShaderType::Mesh && options.shader_hash == std::get<0>(probe)) {
+					const auto& pcs   = std::get<1>(probe);
+					const auto  found = std::ranges::find(pcs, instruction.pc);
+					if (found != pcs.end()) {
+						const auto index = static_cast<size_t>(found - pcs.begin());
+						translator.EmitDiagProbe(static_cast<uint32_t>(index), std::get<2>(probe)[index]);
+					}
+				}
 			}
 			if (const auto link = std::ranges::lower_bound(decoded.link_operands, instruction.pc, {},
 			                                               &Decoder::Program::LinkOperand::pc);

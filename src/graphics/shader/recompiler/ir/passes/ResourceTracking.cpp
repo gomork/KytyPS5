@@ -6,6 +6,7 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -3235,6 +3236,8 @@ private:
 			// [diag] Only reads through a buffer descriptor matter for buffered pointers.
 			const auto* first = descriptor.dwords[0].Resolve().TryInstruction();
 			if (first != nullptr && first->GetOpcode() == ValueOpcode::ReadConstBuffer) {
+				static std::atomic<uint64_t> diag_unmatched {0};
+				if (const auto n = diag_unmatched.fetch_add(1) + 1u; n <= 20u || (n & (n - 1u)) == 0u)
 				std::fprintf(stderr, "[diag] buffered descriptor at pc 0x%08x rejected: descriptor reads not matched\n",
 				             diag_pc);
 				std::fflush(stderr);
@@ -3254,7 +3257,9 @@ private:
 			// GPU-chosen index into that buffer ([[D + k] + t * stride + c], a texture table).
 			auto* vsharp = reads.reads[0]->Arg(0).Resolve().TryInstruction();
 			const auto vreject = [&](const char* reason) {
-				std::fprintf(stderr, "[diag] buffered descriptor at pc 0x%08x rejected: %s\n", diag_pc, reason);
+				static std::atomic<uint64_t> diag_rejected {0};
+				if (const auto n = diag_rejected.fetch_add(1) + 1u; n <= 20u || (n & (n - 1u)) == 0u)
+					std::fprintf(stderr, "[diag] buffered descriptor at pc 0x%08x rejected: %s\n", diag_pc, reason);
 				std::fflush(stderr);
 				return false;
 			};

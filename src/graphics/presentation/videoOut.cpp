@@ -1184,6 +1184,7 @@ bool FlipQueue::Flip() {
 	}
 	if (due) {
 		Graphics::RenderDocOnGuestFlip(m_presenter.Renderer());
+		m_presenter.Renderer().DiagMeshCountersOnFlip();
 		if (Config::GraphicsDebugDumpEnabled() &&
 		    Config::GetPrintfDirection() != Config::LogDirection::Silent) {
 			LOGF("Flip done: %d\n", requests[0].index);

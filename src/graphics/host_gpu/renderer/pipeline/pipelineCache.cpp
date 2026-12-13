@@ -29,6 +29,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <unordered_set>
+#include <mutex>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -306,6 +309,23 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	if (key.stage == ShaderType::Mesh) {
+		// [diag] KYTY_DIAG_DUMP_MESH_SPV=1: SPIR-V text of each mesh module, _diag/MS_<hash>_<id>.spvasm.
+		static const bool dump_mesh = [] {
+			const char* value = std::getenv("KYTY_DIAG_DUMP_MESH_SPV");
+			return value != nullptr && value[0] == '1';
+		}();
+		std::string text;
+		if (dump_mesh && spvtools::SpirvTools(SPV_ENV_VULKAN_1_3).Disassemble(
+		                     result.spirv, &text, SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES)) {
+			std::error_code ec;
+			std::filesystem::create_directories("_diag", ec);
+			if (auto* file = std::fopen(fmt::format("_diag/MS_{:016x}_{:016x}.spvasm", key.hash, id).c_str(), "w")) {
+				std::fputs(text.c_str(), file);
+				std::fclose(file);
+			}
+		}
+	}
 	if (program.call_source) {
 		// [diag] Linked call programs: SPIR-V size and the instructions that drive driver compile time.
 		std::map<uint32_t, uint32_t> opcodes;
@@ -388,7 +408,9 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		module.mesh_task = options.input_info.vertex->indirect_draw;
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.
-	if (program.call_source == nullptr) {
+	// Mesh modules built with the [diag] counters carry this process's counter address.
+	if (program.call_source == nullptr &&
+	    !(key.stage == ShaderType::Mesh && ShaderRecompiler::DiagMeshCounterAddress() != 0)) {
 		StoreModule(key, program, module, result.spirv);
 	}
 	return module;
@@ -778,7 +800,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	const auto& db = sh.db_shader_control;
 	// Without color outputs, a pixel shader still runs for its depth or coverage side effects.
-	const bool pixel_active =
+	bool pixel_active =
 	    pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
@@ -833,7 +855,10 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
 		mesh.output_primitive_id = object_primitive_id;
-		mesh.host_subgroup_size = m_graphics.subgroup_size;
+		// With a required subgroup size the host waves match the guest's; otherwise the driver
+		// picks the mesh stage's wave size, which need not be the reported default.
+		mesh.host_subgroup_size = m_graphics.mesh_required_subgroup_size != 0 ? m_graphics.mesh_required_subgroup_size
+		                                                                       : m_graphics.subgroup_size;
 		const auto& limits      = m_graphics.mesh_shader_properties;
 		const auto  logical_threads =
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
@@ -853,15 +878,29 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			return;
 		}
 		// A task shader launches each record's groups and passes its draw parameters in a
-		// payload beside the LDS, the allocation pair and the Layer array; without room for
-		// it, the CPU reads the records.
-		if (state.indirect_draw &&
-		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
+		// payload beside the LDS, the allocation pair, the Layer array and the invalid-position
+		// bit mask; without room for it, the CPU reads the records.
+		// [diag] KYTY_DIAG_NO_TASK=1: the CPU reads every indirect mesh draw's records instead.
+		static const bool diag_no_task = [] {
+			const char* value = std::getenv("KYTY_DIAG_NO_TASK");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (state.indirect_draw && !diag_no_task &&
+		    (mesh.lds_size_dwords + 2u + mesh.max_vertices + (mesh.max_vertices + 31u) / 32u +
 		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
 		        limits.maxMeshPayloadAndSharedMemorySize) {
 			vertex_info[0].indirect_offsets = state.indirect_offsets;
 			vertex_info[0].indirect_draw    = true;
 		}
+	}
+	// [diag] KYTY_DIAG_TASK_NO_PS=1: task draws (indirect mesh draws) run without their pixel shader.
+	static const bool diag_task_no_ps = [] {
+		const char* value = std::getenv("KYTY_DIAG_TASK_NO_PS");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (diag_task_no_ps && vertex_info[0].indirect_draw && pixel_active) {
+		pixel_active    = false;
+		state.ps_active = false;
 	}
 	ShaderParams pixel_params;
 	if (pixel_active) {
@@ -878,6 +917,37 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
+		{
+			// [diag] KYTY_DIAG_PS_TARGETS=1: each distinct pixel/target setup of mesh draws, once,
+			// tagged task (indirect) or mesh (direct).
+			static const bool diag_targets = [] {
+				const char* value = std::getenv("KYTY_DIAG_PS_TARGETS");
+				return value != nullptr && value[0] == '1';
+			}();
+			if (diag_targets && vertex_info[0].logical_stage == ShaderType::Mesh) {
+				std::string key = fmt::format("{} ps=0x{:016x} wave={} colors=0x{:02x} z_export={} kill={} "
+				                              "mask_export={} dual={} alpha_to_mask={} targets:",
+				                              vertex_info[0].indirect_draw ? "task" : "mesh", pixel_params.hash,
+				                              pixel_info.wave_size,
+				                              color_output_mask, db.shader_z_export_enable ? 1 : 0,
+				                              db.shader_kill_enable ? 1 : 0, db.shader_mask_export_enable ? 1 : 0,
+				                              db.shader_dual_export_enable ? 1 : 0, sh.AlphaToMask() ? 1 : 0);
+				for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+					if ((color_output_mask & (1u << slot)) == 0) continue;
+					const auto& rt = context.GetRenderTarget(slot);
+					key += fmt::format(" {}:fmt={}/ch={}/blend={}", slot, static_cast<uint32_t>(rt.info.format),
+					                   static_cast<uint32_t>(rt.info.channel_type),
+					                   context.GetBlendControl(slot).enable ? 1 : 0);
+				}
+				static std::mutex                      diag_mutex;
+				static std::unordered_set<std::string> diag_seen;
+				std::lock_guard                        lock(diag_mutex);
+				if (diag_seen.size() < 256u && diag_seen.insert(key).second) {
+					std::fprintf(stderr, "[diag] ps targets: %s\n", key.c_str());
+					std::fflush(stderr);
+				}
+			}
+		}
 		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
@@ -1089,6 +1159,51 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 		if (module != nullptr && !module->info.info.uses_gds && entry != m_program_cache.end() &&
 		    entry->second.call_source && entry->second.call_source->split_target == 0u) {
 			m_split_targets = entry->second.call_source->split_functions;
+		}
+	}
+	{
+		// [diag] KYTY_DIAG_SKIP_PASS=11d04bb900:3-7 skips the split passes 3..7 (inclusive) of the
+		// compute shader at that guest address, to find the linked function that hangs the GPU.
+		// With a '!' before the range (11d04bb900:!3-7) only those passes run.
+		struct SkipPass {
+			uint64_t address = 0;
+			uint32_t first   = 1;
+			uint32_t last    = 0;
+			bool     invert  = false;
+		};
+		static const SkipPass skip = [] {
+			SkipPass    result;
+			const char* value = std::getenv("KYTY_DIAG_SKIP_PASS");
+			if (value == nullptr) return result;
+			char* end      = nullptr;
+			result.address = std::strtoull(value, &end, 16);
+			if (*end == ':') {
+				result.invert = end[1] == '!';
+				if (result.invert) ++end;
+				result.first = static_cast<uint32_t>(std::strtoul(end + 1, &end, 10));
+				result.last  = *end == '-' ? static_cast<uint32_t>(std::strtoul(end + 1, &end, 10)) : result.first;
+			}
+			std::fprintf(stderr, "[diag] skip-pass: will %s passes %u-%u of compute shader at 0x%016llx\n",
+			             result.invert ? "run only" : "skip", result.first, result.last,
+			             static_cast<unsigned long long>(result.address));
+			std::fflush(stderr);
+			return result;
+		}();
+		if (skip.address != 0 && params.Base() == skip.address) {
+			if (m_split_pass == 0u) {
+				static std::atomic<uint32_t> reported {0};
+				const auto passes = static_cast<uint32_t>(1u + m_split_targets.size());
+				if (reported.exchange(passes) != passes) {
+					std::string targets;
+					for (size_t i = 0; i < m_split_targets.size(); ++i)
+						targets += fmt::format(" {}:{:x}", i + 1u, m_split_targets[i]);
+					std::fprintf(stderr, "[diag] skip-pass: shader at 0x%016llx has %u passes:%s\n",
+					             static_cast<unsigned long long>(skip.address), passes, targets.c_str());
+					std::fflush(stderr);
+				}
+			}
+			const bool in_range = m_split_pass >= skip.first && m_split_pass <= skip.last;
+			if (in_range != skip.invert) return nullptr;
 		}
 	}
 	// HW_ID2 reads are translated with the graphics compute queue's values.

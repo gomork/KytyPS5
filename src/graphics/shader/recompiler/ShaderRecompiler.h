@@ -102,6 +102,11 @@ struct ShaderSource {
 [[nodiscard]] ShaderSource PrepareShaderSource(std::span<const uint32_t> code,
 	                                           const CompileOptions& options);
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);
+
+// [diag] KYTY_DIAG_MESH_COUNT: device address of four counters that mesh shaders add to from
+// their epilogue (primitives, workgroups, workgroups without output, vertices); 0 disables it.
+void     SetDiagMeshCounterAddress(uint64_t address);
+uint64_t DiagMeshCounterAddress();
 [[nodiscard]] TranslateResult TranslateProgram(const Decoder::Program& decoded,
 	                                           const CompileOptions& options);
 

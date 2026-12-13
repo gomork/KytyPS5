@@ -24,6 +24,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -643,6 +644,29 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	                              mesh.max_primitives);
 	mesh.threads_num[0] = ((threads + mesh.wave_size - 1u) / mesh.wave_size) * mesh.wave_size;
 	mesh.threads_num[1] = mesh.threads_num[2] = 1u;
+	{
+		// [diag] Mesh output limits per distinct configuration: OpSetMeshOutputsEXT is clamped to
+		// them, so a limit that is too small drops geometry.
+		static std::mutex                        diag_mutex;
+		static std::set<std::vector<uint32_t>>   diag_seen;
+		const std::vector<uint32_t> diag_key {mesh.max_vertices, mesh.max_primitives, mesh.primitives_per_group,
+		                                      mesh.vertices_per_group, mesh.threads_num[0], mesh.wave_size,
+		                                      sh.m_geNggSubgrpCntl, sh.m_vgtGsMaxVertOut, mesh.input_primitive,
+		                                      static_cast<uint32_t>(native_ngg), static_cast<uint32_t>(mesh.fast_launch)};
+		std::scoped_lock lock {diag_mutex};
+		if (diag_seen.insert(diag_key).second) {
+			std::fprintf(stderr,
+			             "[diag] mesh limits: max_vertices=%u max_primitives=%u prims/group=%u verts/group=%u "
+			             "threads=%u wave=%u GE_NGG_SUBGRP_CNTL=0x%x GS_MAX_VERT_OUT=%u input_prim=%u native_ngg=%u "
+			             "fast_launch=%u GE_CNTL=%u/%u data=0x%llx\n",
+			             mesh.max_vertices, mesh.max_primitives, mesh.primitives_per_group, mesh.vertices_per_group,
+			             mesh.threads_num[0], mesh.wave_size, sh.m_geNggSubgrpCntl, sh.m_vgtGsMaxVertOut,
+			             mesh.input_primitive, static_cast<uint32_t>(native_ngg), static_cast<uint32_t>(mesh.fast_launch),
+			             static_cast<uint32_t>(group.primitive_group_size), static_cast<uint32_t>(group.vertex_group_size),
+			             static_cast<unsigned long long>(regs.gs_regs.data_addr));
+			std::fflush(stderr);
+		}
+	}
 	return params;
 }
 

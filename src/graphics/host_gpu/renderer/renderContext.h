@@ -42,6 +42,8 @@ public:
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
 	void                                    ShutdownGpu();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
+	// [diag] KYTY_DIAG_MESH_COUNT=1: logs mesh shader output every 30 guest flips.
+	void                                    DiagMeshCountersOnFlip();
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
 	Common::Mutex&      GetMutex() { return m_mutex; }
@@ -98,6 +100,7 @@ private:
 	bool                      m_fault_process_pending = false;
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
+	std::unique_ptr<Buffer>     m_diag_mesh_counters;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

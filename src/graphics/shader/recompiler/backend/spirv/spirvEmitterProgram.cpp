@@ -307,7 +307,8 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			if (half == 0 || (inst.GetOpcode() != IR::ValueOpcode::Barrier &&
 			                  inst.GetOpcode() != IR::ValueOpcode::StoreCompletion &&
 			                  inst.GetOpcode() != IR::ValueOpcode::DataCacheInvalidate &&
-			                  inst.GetOpcode() != IR::ValueOpcode::MeshAllocate)) {
+			                  inst.GetOpcode() != IR::ValueOpcode::MeshAllocate &&
+			                  inst.GetOpcode() != IR::ValueOpcode::DiagProbe)) {
 				emit_instruction(lane, inst);
 			}
 		}
@@ -471,13 +472,12 @@ uint32_t ValueEmitContext::HalfArg(const IR::Inst& inst, size_t index, uint32_t 
 uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 	const auto ballot_type = TypeU32Vector(state, 4);
 	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
+	if (other_half == nullptr) {
+		return EmitGuestBallot(state, Def(predicate));
+	}
 	const auto low         = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, ballot_type, low, scope,
-	                          other_half == nullptr || half == 0 ? Def(predicate)
-	                                                             : other_half->Def(predicate));
-	if (other_half == nullptr) {
-		return low;
-	}
+	                          half == 0 ? Def(predicate) : other_half->Def(predicate));
 	const auto high      = state.builder.AllocateId();
 	const auto low_word  = state.builder.AllocateId();
 	const auto high_word = state.builder.AllocateId();
@@ -518,7 +518,7 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 	const auto low   = state.builder.AllocateId();
 	if (other_half == nullptr) {
 		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope, Arg(inst, index),
-		                          lane);
+		                          EmitGuestLaneToHost(state, lane));
 		return low;
 	}
 	const auto physical_lane =

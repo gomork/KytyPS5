@@ -3,12 +3,22 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <fmt/format.h>
+#include <cstring>
 
 namespace Libs::Graphics {
+
+// [diag] Host view of the mesh counters, also read when the device is lost.
+static volatile uint32_t* g_diag_mesh_words = nullptr;
 
 RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
     : m_graphics(graphics), m_render_executor(*this), m_command_scheduler(*this, graphics),
@@ -22,6 +32,56 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
+	if (const char* value = std::getenv("KYTY_DIAG_MESH_COUNT"); value != nullptr && value[0] == '1') {
+		// [diag] Counters mesh shaders add their output to; DiagMeshCountersOnFlip reads them.
+		m_diag_mesh_counters = std::make_unique<Buffer>(
+		    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress, 256);
+		std::memset(m_diag_mesh_counters->Mapped().data(), 0, 256);
+		g_diag_mesh_words = reinterpret_cast<volatile uint32_t*>(m_diag_mesh_counters->Mapped().data());
+		ShaderRecompiler::SetDiagMeshCounterAddress(m_diag_mesh_counters->BufferDeviceAddress());
+		std::fprintf(stderr, "[diag] mesh counters at device address 0x%llx\n",
+		             static_cast<unsigned long long>(m_diag_mesh_counters->BufferDeviceAddress()));
+	}
+}
+
+static void DiagMeshCountersReport(volatile uint32_t* words, const char* window) {
+	const uint32_t primitives = words[0], groups = words[1], empty = words[2], vertices = words[3];
+	const uint32_t allocations = words[4], allocation_or = words[5], allocation_max = words[6];
+	std::string probes;
+	for (uint32_t i = 0; i < 16; i++) {
+		if (words[16 + i] != 0 || words[32 + i] != 0)
+			probes += fmt::format(" p{}={}(v|=0x{:x})", i, words[16 + i], words[32 + i]);
+		words[16 + i] = words[32 + i] = 0;
+	}
+	if (!probes.empty()) std::fprintf(stderr, "[diag] mesh probes %s:%s\n", window, probes.c_str());
+	const uint32_t hash_max = words[7], hash_or = words[8], hash_count = words[9];
+	for (const auto [base, kind]: {std::pair {48u, "task"}, std::pair {52u, "direct"}}) {
+		if (words[base] != 0) {
+			std::fprintf(stderr, "[diag] mesh positions %s (%s draws): %u vertices, %u NaN/Inf, %u w<=0, %u beyond 16w\n",
+			             window, kind, words[base], words[base + 1], words[base + 2], words[base + 3]);
+		}
+		for (uint32_t i = 0; i < 4; i++) words[base + i] = 0;
+	}
+	for (uint32_t i = 0; i < 10; i++) words[i] = 0;
+	std::fprintf(stderr,
+	             "[diag] mesh output %s: %u workgroups (%u without output), %u primitives, %u vertices; "
+	             "%u allocations, m0 OR 0x%x, max 0x%x; alloc-hash shader: %u allocations, OR 0x%x, max 0x%x\n",
+	             window, groups, empty, primitives, vertices, allocations, allocation_or, allocation_max,
+	             hash_count, hash_or, hash_max);
+	std::fflush(stderr);
+}
+
+void DiagMeshCountersOnDeviceLost() {
+	if (g_diag_mesh_words != nullptr) DiagMeshCountersReport(g_diag_mesh_words, "before device lost");
+}
+
+void RenderContext::DiagMeshCountersOnFlip() {
+	if (!m_diag_mesh_counters) return;
+	static uint32_t flips = 0;
+	if (++flips % 30u != 0u) return;
+	// Approximate: work still in flight adds to the next window.
+	DiagMeshCountersReport(g_diag_mesh_words, "over 30 flips");
 }
 
 RenderContext::~RenderContext() {

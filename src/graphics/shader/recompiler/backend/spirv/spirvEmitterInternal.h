@@ -112,6 +112,9 @@ struct EmitterState {
 	uint32_t                                         tess_inner_variable = 0;
 
 	uint32_t                                         lane_count              = 1;
+	// A 32-lane guest wave shares a 64-lane host subgroup with the next guest wave: wave-level
+	// operations (ballots, votes, shuffles, reductions) stay within each 32-lane cluster.
+	bool                                             wave32_clusters         = false;
 	uint32_t                                         lane_half               = 0;
 	// Nonzero while emitting descriptor accesses whose index is the same on every lane, which
 	// therefore need no NonUniform decoration (see UniformDescriptorScope).
@@ -346,6 +349,13 @@ uint32_t MrtOutputType(EmitterState& state, uint32_t index);
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
+// The host subgroup lane, without the guest-wave adjustment of EmitSubgroupLocalInvocationId.
+uint32_t EmitHostSubgroupLane(EmitterState& state);
+// OpGroupNonUniformBallot over the caller's guest wave: with wave32 clusters, word 0 holds the
+// caller's cluster and the other words are zero.
+uint32_t EmitGuestBallot(EmitterState& state, uint32_t predicate);
+// The host lane of guest lane `lane` in the caller's guest wave (for shuffles).
+uint32_t EmitGuestLaneToHost(EmitterState& state, uint32_t lane);
 
 [[noreturn]] void ExitDescriptorBindingFailure(const EmitterState&       state,
                                                IR::DescriptorBindingKind kind, uint32_t resource,

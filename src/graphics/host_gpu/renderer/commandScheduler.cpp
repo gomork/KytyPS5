@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 
 namespace Libs::Graphics {
@@ -336,8 +337,17 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorDeviceLost) DiagMeshCountersOnDeviceLost();
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
+
+	// [diag] KYTY_DIAG_SYNC_SUBMIT=1: the CPU waits for each submission to finish on the GPU, so no
+	// memory can be reused while the GPU still reads it.
+	static const bool sync_submit = [] {
+		const char* value = std::getenv("KYTY_DIAG_SYNC_SUBMIT");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (sync_submit) m_master.Wait(tick);
 
 	m_command.m_buffer = nullptr;
 	return tick;

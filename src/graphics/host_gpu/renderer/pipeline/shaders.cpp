@@ -232,11 +232,24 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
 	uint32_t                          shader_stage_count = 0;
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo mesh_subgroup_size {};
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo pixel_subgroup_size {};
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
 			shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
 			                                       .module = stage->module,
 			                                       .pName  = "main"};
+			if (stage->info.stage == ShaderType::Mesh && graphics.mesh_required_subgroup_size != 0) {
+				// The emitter maps guest waves onto host subgroups of this size.
+				mesh_subgroup_size.requiredSubgroupSize = graphics.mesh_required_subgroup_size;
+				shader_stages[shader_stage_count - 1].pNext = &mesh_subgroup_size;
+			}
+			if (stage->info.stage == ShaderType::Pixel && stage->info.wave_size == 32u &&
+			    graphics.pixel_wave32_enabled) {
+				// One guest wave per host subgroup, so its votes and ballots see only its lanes.
+				pixel_subgroup_size.requiredSubgroupSize = 32;
+				shader_stages[shader_stage_count - 1].pNext = &pixel_subgroup_size;
+			}
 		}
 	}
 	if (task_module) {
