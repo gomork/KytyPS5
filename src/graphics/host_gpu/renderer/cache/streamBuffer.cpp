@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <cinttypes>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
@@ -293,10 +294,15 @@ StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignme
 	return {owner.get(), owner->Mapped().data(), 0, std::move(owner)};
 }
 
-uint64_t StreamBuffer::Copy(const void* source, uint64_t size, uint64_t alignment) {
+uint64_t StreamBuffer::Copy(const void* source, uint64_t size, uint64_t alignment,
+                           std::source_location caller) {
 	EXIT_IF(source == nullptr);
 	const auto [data, offset] = Map(size, alignment);
-	EXIT_IF(data == nullptr);
+	if (data == nullptr) {
+		EXIT("StreamBuffer::Copy of 0x%" PRIx64 " bytes (alignment %" PRIu64 ") does not fit a 0x%" PRIx64
+		     "-byte stream buffer; called from %s:%u\n",
+		     size, alignment, Size(), caller.file_name(), static_cast<unsigned>(caller.line()));
+	}
 	std::memcpy(data, source, static_cast<size_t>(size));
 	Commit();
 	return offset;

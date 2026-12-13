@@ -1,5 +1,7 @@
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 
+#include <cstdio>
+
 #include "common/assert.h"
 
 #include <algorithm>
@@ -1426,8 +1428,16 @@ Graph BuildGraph(const Decoder::Program& program) {
 	const auto first_pc = program.instructions.front().pc;
 	const auto end_pc   = ProgramEndPc(program);
 
-	for (const auto& inst: program.instructions) {
+	for (size_t index = 0; index < program.instructions.size(); ++index) {
+		const auto& inst = program.instructions[index];
 		if (inst.opcode == Opcode::UNSUPPORTED) {
+			// [diag] The instructions before it, to tell a decoder gap from misaligned decoding.
+			for (size_t prior = index >= 16u ? index - 16u : 0u; prior < index; ++prior) {
+				const auto& before = program.instructions[prior];
+				std::fprintf(stderr, "[diag] before unsupported: %s (words %u)\n",
+				             Decoder::InstructionToString(before).c_str(), before.word_count);
+			}
+			std::fflush(stderr);
 			ExitBuildFailure(
 			    graph, FailureKind::UnsupportedInstruction, UINT32_MAX,
 			    fmt::format("unsupported decoded instruction in CFG at pc 0x{:08x}: {}", inst.pc,

@@ -5,6 +5,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
+#include <cstdio>
+
 namespace Libs::Graphics {
 namespace {
 
@@ -71,10 +73,17 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 
 	m_pending_pools.emplace_back(m_current_pool, m_master_semaphore.CurrentTick());
 	m_master_semaphore.Refresh();
-	if (const auto& [pool, tick] = m_pending_pools.front(); m_master_semaphore.IsFree(tick)) {
-		m_current_pool = pool;
+	if (const auto [pool, tick] = m_pending_pools.front(); m_master_semaphore.IsFree(tick)) {
 		m_pending_pools.pop_front();
-		EXIT_IF(m_graphics.device.resetDescriptorPool(m_current_pool, {}) != vk::Result::eSuccess);
+		if (m_pool_scales[pool] == m_pool_scale) {
+			m_current_pool = pool;
+			EXIT_IF(m_graphics.device.resetDescriptorPool(m_current_pool, {}) != vk::Result::eSuccess);
+		} else {
+			// Smaller than pools are now: retire it.
+			m_graphics.device.destroyDescriptorPool(pool, nullptr);
+			m_pool_scales.erase(pool);
+			CreateDescriptorPool();
+		}
 	} else {
 		CreateDescriptorPool();
 	}
@@ -82,17 +91,29 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	m_sets.clear();
 	auto& fresh_batch       = m_sets[layout];
 	allocate.descriptorPool = m_current_pool;
-	EXIT_IF(!fill(fresh_batch));
+	while (!fill(fresh_batch)) {
+		// One set of this layout needs more descriptors than a whole pool holds: grow the pools.
+		EXIT_IF(m_pool_scale >= 64u);
+		m_pending_pools.emplace_back(m_current_pool, m_master_semaphore.CurrentTick());
+		m_pool_scale *= 2u;
+		std::fprintf(stderr, "descriptor heap: one set does not fit a pool; pools are now %ux larger\n",
+		             m_pool_scale);
+		CreateDescriptorPool();
+		allocate.descriptorPool = m_current_pool;
+	}
 	return fresh_batch.sets[--fresh_batch.size];
 }
 
 void DescriptorHeap::CreateDescriptorPool() {
+	auto sizes = DescriptorPoolSizes;
+	for (auto& size: sizes) size.descriptorCount *= m_pool_scale;
 	vk::DescriptorPoolCreateInfo create {};
 	create.maxSets       = DescriptorHeapCount;
-	create.poolSizeCount = static_cast<uint32_t>(DescriptorPoolSizes.size());
-	create.pPoolSizes    = DescriptorPoolSizes.data();
+	create.poolSizeCount = static_cast<uint32_t>(sizes.size());
+	create.pPoolSizes    = sizes.data();
 	EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &m_current_pool) !=
 	        vk::Result::eSuccess);
+	m_pool_scales[m_current_pool] = m_pool_scale;
 }
 
 } // namespace Libs::Graphics

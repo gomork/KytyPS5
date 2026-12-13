@@ -220,6 +220,7 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 	using namespace IR;
 	EXIT_NOT_IMPLEMENTED(options.stage != ShaderType::Compute);
 	source.wave_size = options.wave_size;
+	source.stage     = options.stage;
 	for (uint32_t i = 0; i < source.decoded.instructions.size(); ++i) {
 		if (source.decoded.instructions[i].opcode != Decoder::Opcode::S_SWAPPC_B64) continue;
 		source.calls.push_back({.instruction = i});
@@ -517,11 +518,19 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			for (;;) {
 				if (!read_code(address + uint64_t {index} * sizeof(uint32_t), std::span(words).first(count)))
 					return fmt::format("cannot read code at +0x{:x}", index * sizeof(uint32_t));
+				// A table entry may point to data: leave it out instead of failing to decode (here, or
+				// at an instruction the decoder does not support).
+				if (Decoder::GetInstructionFamily(words[0]) == Decoder::Family::Unknown)
+					return fmt::format("no instruction at +0x{:x} (0x{:08x})", index * sizeof(uint32_t), words[0]);
 				inst = {};
 				Decoder::DecodeInstruction(words, 0u, inst);
 				if (inst.word_count <= count) break;
 				count = inst.word_count;
 			}
+			// Checked once all of the instruction's words are read.
+			if (inst.opcode == Decoder::Opcode::UNSUPPORTED)
+				return fmt::format("unsupported instruction at +0x{:x} (0x{:08x})", index * sizeof(uint32_t),
+				                   words[0]);
 			inst.pc = index * sizeof(uint32_t);
 			if (Decoder::IsDirectBranch(inst.opcode)) inst.branch_target += inst.pc;
 			index += inst.word_count;
@@ -553,6 +562,12 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		if (auto error = try_decode_function(address, function); !error.empty()) return error;
 		const uint32_t function_size = function.back().pc + function.back().word_count * sizeof(uint32_t);
 		for (const auto& inst: function) {
+			// Stale table rows can point into other shaders' code: a compute function never exports
+			// or interpolates.
+			if (source.stage == ShaderType::Compute &&
+			    (inst.family == Decoder::Family::EXP || inst.family == Decoder::Family::VINTRP))
+				return fmt::format("{} at +0x{:x} cannot run in a compute shader",
+				                   Decoder::InstructionToString(inst), inst.pc);
 			if (CFG::MayWriteScalarRegister(inst, call.dst.reg, source.wave_size) ||
 			    CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u, source.wave_size))
 				return fmt::format("writes the target registers at +0x{:x}", inst.pc);

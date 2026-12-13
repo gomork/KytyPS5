@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
+#include <memory>
 #include <iterator>
 #include <xxhash.h>
 
@@ -591,10 +593,24 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		if (view->dirty_begin == view->dirty_end) continue;
 		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
 		                                                   view->dirty_end - view->dirty_begin);
-		auto&      stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-		const auto offset = stream.Copy(slots.data(), slots.size_bytes(), sizeof(uint32_t));
-		view->buffer->CopyFrom(buffer, stream, offset, view->dirty_begin * sizeof(uint32_t),
-		                       slots.size_bytes());
+		auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+		if (slots.size_bytes() > stream.Size() / 2u) {
+			// A view of a large table (one slot per table dword) can exceed the stream buffer on its
+			// first upload: stage it in its own buffer, released once this submission completes.
+			auto& scheduler = m_context.GetCommandScheduler();
+			auto  staging   = std::make_unique<Buffer>(m_context.GetGraphics(), scheduler, MemoryUsage::Upload, 0,
+			                                           vk::BufferUsageFlagBits::eTransferSrc, slots.size_bytes());
+			EXIT_IF(staging->Mapped().size() < slots.size_bytes());
+			std::memcpy(staging->Mapped().data(), slots.data(), slots.size_bytes());
+			staging->Flush(0, slots.size_bytes());
+			view->buffer->CopyFrom(buffer, *staging, 0, view->dirty_begin * sizeof(uint32_t),
+			                       slots.size_bytes());
+			scheduler.DeferOperation([staging = std::move(staging)] {});
+		} else {
+			const auto offset = stream.Copy(slots.data(), slots.size_bytes(), sizeof(uint32_t));
+			view->buffer->CopyFrom(buffer, stream, offset, view->dirty_begin * sizeof(uint32_t),
+			                       slots.size_bytes());
+		}
 		view->dirty_begin = view->dirty_end = 0;
 	}
 	m_active.clear();

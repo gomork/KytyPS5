@@ -86,6 +86,7 @@ struct ShaderSource {
 	std::vector<Call> calls;
 	uint32_t unsupported_call_pc = UINT32_MAX;
 	uint32_t wave_size = 64;
+	ShaderType stage = ShaderType::Compute;
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
