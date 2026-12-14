@@ -486,6 +486,60 @@ uint32_t NormalizeFormatComponent(EmitterState& state, const Format::BufferForma
 	}
 }
 
+// NormalizeFormatComponent for a component type and width known only at run time: every
+// conversion is computed and the type selects one, so the result has no branches.
+uint32_t NormalizeFormatComponentDynamic(EmitterState& state, uint32_t type, uint32_t bits,
+                                         uint32_t unsigned_value, uint32_t signed_value) {
+	using Format::ComponentType;
+	const auto u32 = TypeU32(state);
+	const auto f32 = TypeF32(state);
+	const auto is  = [&](ComponentType kind) {
+		return EmitCompareU32Constant(state, spv::OpIEqual, type, static_cast<uint32_t>(kind));
+	};
+	const auto to_float = [&](spv::Op opcode, uint32_t value) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(opcode, f32, result, value);
+		return result;
+	};
+	const auto signed_i32 = EmitTBufferBitcastU32ToI32(state, signed_value);
+	const auto unsigned_f = to_float(spv::OpConvertUToF, unsigned_value);
+	const auto signed_f   = to_float(spv::OpConvertSToF, signed_i32);
+	// Widths of 1..31 keep the shifts defined; the norm types are at most 16 bits wide.
+	const auto width = Select(state, u32, EmitCompareU32Constant(state, spv::OpUGreaterThan, bits, 31u),
+	                          ConstantU32(state, 31u),
+	                          Select(state, u32, EmitCompareU32Constant(state, spv::OpIEqual, bits, 0u),
+	                                 ConstantU32(state, 1u), bits));
+	const auto max_of = [&](uint32_t magnitude_bits) {
+		const auto max_value = EmitBinaryU32(
+		    state, spv::OpISub,
+		    EmitBinaryU32(state, spv::OpShiftLeftLogical, ConstantU32(state, 1u), magnitude_bits),
+		    ConstantU32(state, 1u));
+		return to_float(spv::OpConvertUToF, max_value);
+	};
+	const auto unorm = Binary(state, spv::OpFDiv, f32, unsigned_f, max_of(width));
+	const auto snorm_quotient =
+	    Binary(state, spv::OpFDiv, f32, signed_f,
+	           max_of(EmitBinaryU32(state, spv::OpISub, width, ConstantU32(state, 1u))));
+	const auto snorm = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpExtInst, f32, snorm, GlslStd450(state), GLSLstd450FMax,
+	                          snorm_quotient, ConstantF32Value(state, -1.0f));
+	const auto half  = EmitBitcastF32ToU32(state, EmitF16BitsToF32(state, unsigned_value));
+	const auto float_bits = Select(
+	    state, u32, EmitCompareU32Constant(state, spv::OpIEqual, bits, 32u), unsigned_value,
+	    Select(state, u32, EmitCompareU32Constant(state, spv::OpIEqual, bits, 16u), half,
+	           Select(state, u32, EmitCompareU32Constant(state, spv::OpIEqual, bits, 11u),
+	                  EmitUFloatToF32Bits(state, unsigned_value, 11u),
+	                  EmitUFloatToF32Bits(state, unsigned_value, 10u))));
+	auto result = unsigned_value; // Uint (and Unknown, which the caller replaces)
+	result = Select(state, u32, is(ComponentType::Sint), signed_value, result);
+	result = Select(state, u32, is(ComponentType::Uscaled), EmitBitcastF32ToU32(state, unsigned_f), result);
+	result = Select(state, u32, is(ComponentType::Sscaled), EmitBitcastF32ToU32(state, signed_f), result);
+	result = Select(state, u32, is(ComponentType::Unorm), EmitBitcastF32ToU32(state, unorm), result);
+	result = Select(state, u32, is(ComponentType::Snorm), EmitBitcastF32ToU32(state, snorm), result);
+	result = Select(state, u32, is(ComponentType::Float), float_bits, result);
+	return result;
+}
+
 uint32_t EncodeFormattedStoreComponent(EmitterState& state, const Format::BufferFormatInfo& info,
                                        uint32_t component, uint32_t data, uint32_t data_bits,
                                        UnormRounding rounding) {

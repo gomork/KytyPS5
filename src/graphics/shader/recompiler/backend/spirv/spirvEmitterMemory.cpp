@@ -4,6 +4,8 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 
 #include <algorithm>
+#include <span>
+#include <vector>
 #include <bit>
 #include <utility>
 
@@ -1279,41 +1281,89 @@ void StoreWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compo
 	});
 }
 
+// Indirect buffers take their format from a V# read at run time, so its geometry and the
+// conversion of each component come from two constant tables indexed by format, instead of a
+// switch over every format: inlined at each load, that switch dominated the driver's compile
+// time (Wolverine's material passes: about 35 s each).
 void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 	auto& state = ctx.state;
 	const auto type = TypeU32(state);
+	const auto uvec4 = TypeU32Composite(state, 4);
 	constexpr auto format_count =
 	    static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
+	const auto vec4 = [&](uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+		return state.builder.Constant(spv::OpConstantComposite, uvec4, ConstantU32(state, x),
+		                              ConstantU32(state, y), ConstantU32(state, z), ConstantU32(state, w));
+	};
+	std::vector<uint32_t> geometry_rows, layout_rows;
+	for (uint32_t format = 0; format < format_count; ++format) {
+		const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
+		geometry_rows.push_back(vec4(info.byte_size, std::max(1u, info.component_count),
+		                             info.packed_bitfield ? 0u : info.component_bits[0] / 8u,
+		                             info.byte_size == 0u ? 0u : std::min(4u, info.byte_size) - 1u));
+		uint32_t bits = 0, offsets = 0;
+		for (uint32_t c = 0; c < 4u; ++c) {
+			bits |= info.component_bits[c] << (c * 8u);
+			offsets |= info.component_bit_offset[c] << (c * 8u);
+		}
+		layout_rows.push_back(vec4(static_cast<uint32_t>(info.type) | (info.component_count << 4u) |
+		                               (info.packed_bitfield ? 1u << 8u : 0u),
+		                           bits, offsets, 0u));
+	}
+	const auto array_type  = state.builder.Type(spv::OpTypeArray, uvec4, ConstantU32(state, format_count));
+	const auto pointer     = TypePointer(state, spv::StorageClassPrivate, array_type);
+	const auto row_pointer = TypePointer(state, spv::StorageClassPrivate, uvec4);
+	const auto table = [&](const std::vector<uint32_t>& rows, const char* name) {
+		const auto initializer = state.builder.Constant(spv::OpConstantComposite, array_type,
+		                                                std::span<const uint32_t>(rows));
+		const auto variable = state.builder.DefineGlobalVariable(pointer, spv::StorageClassPrivate, initializer);
+		state.builder.AddName(variable, name);
+		return variable;
+	};
+	const auto geometry_table = table(geometry_rows, "indirect_buffer_format_geometry_table");
+	const auto layout_table   = table(layout_rows, "indirect_buffer_format_layout_table");
+	// A format past the table reads row 0 (invalid), as the switch's default case did.
+	const auto row = [&](uint32_t variable, uint32_t format) {
+		const auto in_range =
+		    Binary(state, spv::OpULessThan, TypeBool(state), format, ConstantU32(state, format_count));
+		const auto index   = Select(state, type, in_range, format, ConstantU32(state, 0));
+		const auto element = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, row_pointer, element, variable, index);
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, uvec4, value, element);
+		return value;
+	};
+	const auto extract = [&](uint32_t vector, uint32_t index) {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, type, value, vector, index);
+		return value;
+	};
+	const auto field = [&](uint32_t word, uint32_t first, uint32_t count) {
+		return EmitBitFieldUExtract(state, word, ConstantU32(state, first), ConstantU32(state, count));
+	};
+	const auto equals = [&](uint32_t value, uint32_t constant) {
+		return Binary(state, spv::OpIEqual, TypeBool(state), value, ConstantU32(state, constant));
+	};
 	{
-		const auto result_type = TypeU32Composite(state, 4);
-		const auto function_type = state.builder.Type(spv::OpTypeFunction, result_type, type);
+		const auto function_type = state.builder.Type(spv::OpTypeFunction, uvec4, type);
 		state.indirect_format_geometry_function = state.builder.AllocateId();
 		const auto format = state.builder.AllocateId();
 		state.builder.AddName(state.indirect_format_geometry_function,
 		                      "indirect_buffer_format_geometry");
-		state.builder.AddFunction(spv::OpFunction, result_type,
+		state.builder.AddFunction(spv::OpFunction, uvec4,
 		                          state.indirect_format_geometry_function,
 		                          spv::FunctionControlMaskNone, function_type);
 		state.builder.AddFunction(spv::OpFunctionParameter, type, format);
 		EmitLabel(state, state.builder.AllocateId());
-		const auto result = EmitIndexSwitch(
-		    state, format, format_count, result_type, [&](uint32_t format) {
-			    const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
-			    return state.builder.Constant(
-			        spv::OpConstantComposite, result_type, ConstantU32(state, info.byte_size),
-			        ConstantU32(state, std::max(1u, info.component_count)),
-			        ConstantU32(state, info.packed_bitfield ? 0u : info.component_bits[0] / 8u),
-			        ConstantU32(state, info.byte_size == 0u ? 0u : std::min(4u, info.byte_size) - 1u));
-		    });
-		state.builder.AddFunction(spv::OpReturnValue, result);
+		state.builder.AddFunction(spv::OpReturnValue, row(geometry_table, format));
 		state.builder.AddFunction(spv::OpFunctionEnd);
 	}
 	const auto function_type = state.builder.Type(spv::OpTypeFunction, type, type, type, type, type);
 	state.indirect_format_function = state.builder.AllocateId();
-	const auto format = state.builder.AllocateId();
-	const auto selector = state.builder.AllocateId();
+	const auto format    = state.builder.AllocateId();
+	const auto selector  = state.builder.AllocateId();
 	const auto component = state.builder.AllocateId();
-	const auto raw = state.builder.AllocateId();
+	const auto raw       = state.builder.AllocateId();
 	state.builder.AddName(state.indirect_format_function, "convert_indirect_buffer_format");
 	state.builder.AddFunction(spv::OpFunction, type, state.indirect_format_function,
 	                          spv::FunctionControlMaskNone, function_type);
@@ -1322,32 +1372,47 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 	state.builder.AddFunction(spv::OpFunctionParameter, type, component);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, raw);
 	EmitLabel(state, state.builder.AllocateId());
-	const auto result = EmitIndexSwitch(
-	    state, format, format_count, TypeU32(state), [&](uint32_t format) {
-		    const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
-		    if (info.type == Format::ComponentType::Unknown) return ConstantU32(state, 0);
-		    const auto constant = Select(
-		        state, TypeU32(state),
-		        Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1)),
-		        FormattedConstant(ctx, info, FormattedSourceKind::One), ConstantU32(state, 0));
-		    return EmitValueOrDefaultIfCondition(
-		        state, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), selector,
-		                      ConstantU32(state, 4)),
-		        TypeU32(state), constant, [&]() {
-			        const auto emit_component = [&](uint32_t component) {
-				        return LoadFormattedComponent(
-				            ctx, info, {FormattedSourceKind::Memory, component},
-				            [&](uint32_t) { return raw; },
-				            [&](uint32_t, uint32_t bits) {
-					            return Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw,
-					                          ConstantU32(state, bits == 8u ? 0xffu : 0xffffu));
-				            });
-			        };
-			        if (!info.packed_bitfield) return emit_component(0u);
-			        return EmitIndexSwitch(state, component, info.component_count, TypeU32(state),
-			                               emit_component);
-		        });
-	    });
+	const auto layout         = row(layout_table, format);
+	const auto header         = extract(layout, 0);
+	const auto component_type = field(header, 0, 4);
+	const auto count          = field(header, 4, 4);
+	const auto packed = Binary(state, spv::OpINotEqual, TypeBool(state), field(header, 8, 1),
+	                           ConstantU32(state, 0));
+	// Packed formats select their component (one past the count reads component 0, as the
+	// switch's default case did); the others arrive shifted to their component already.
+	const auto selected = Select(
+	    state, type,
+	    AndCondition(state, packed, Binary(state, spv::OpULessThan, TypeBool(state), component, count)),
+	    component, ConstantU32(state, 0));
+	const auto shift  = Binary(state, spv::OpShiftLeftLogical, type, selected, ConstantU32(state, 3));
+	const auto bits   = Binary(state, spv::OpBitwiseAnd, type,
+	                           Binary(state, spv::OpShiftRightLogical, type, extract(layout, 1), shift),
+	                           ConstantU32(state, 0xffu));
+	const auto offset = Binary(state, spv::OpBitwiseAnd, type,
+	                           Binary(state, spv::OpShiftRightLogical, type, extract(layout, 2), shift),
+	                           ConstantU32(state, 0xffu));
+	// A 32-bit field is the whole word: a 32-bit extract may become an undefined shift.
+	const auto whole  = equals(bits, 32u);
+	const auto narrow = Select(state, type, whole, ConstantU32(state, 1u), bits);
+	const auto unsigned_value =
+	    Select(state, type, whole, raw, EmitBitFieldUExtract(state, raw, offset, narrow));
+	const auto signed_value =
+	    Select(state, type, whole, raw, EmitBitFieldSExtract(state, raw, offset, narrow));
+	const auto memory =
+	    NormalizeFormatComponentDynamic(state, component_type, bits, unsigned_value, signed_value);
+	const auto integer = Binary(state, spv::OpLogicalOr, TypeBool(state),
+	                            equals(component_type, static_cast<uint32_t>(Format::ComponentType::Uint)),
+	                            equals(component_type, static_cast<uint32_t>(Format::ComponentType::Sint)));
+	const auto one = Select(state, type, integer, ConstantU32(state, 1u), ConstantU32(state, 0x3f800000u));
+	const auto constant = Select(state, type, equals(selector, 1u), one, ConstantU32(state, 0));
+	const auto value    = Select(
+	       state, type,
+	       Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), selector, ConstantU32(state, 4)), memory,
+	       constant);
+	// An unknown format reads zero whatever the selector.
+	const auto result = Select(state, type,
+	                           equals(component_type, static_cast<uint32_t>(Format::ComponentType::Unknown)),
+	                           ConstantU32(state, 0), value);
 	state.builder.AddFunction(spv::OpReturnValue, result);
 	state.builder.AddFunction(spv::OpFunctionEnd);
 }

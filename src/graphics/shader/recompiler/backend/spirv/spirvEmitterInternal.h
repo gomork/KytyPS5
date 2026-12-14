@@ -489,6 +489,8 @@ bool IsSignedFormatComponent(Format::ComponentType type);
 
 uint32_t NormalizeFormatComponent(EmitterState& state, const Format::BufferFormatInfo& info,
                                   uint32_t component, uint32_t raw);
+uint32_t NormalizeFormatComponentDynamic(EmitterState& state, uint32_t type, uint32_t bits,
+                                         uint32_t unsigned_value, uint32_t signed_value);
 
 enum class UnormRounding { RoundEven, HalfUp, Truncate };
 
