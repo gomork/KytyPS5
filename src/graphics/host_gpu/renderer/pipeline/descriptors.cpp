@@ -288,10 +288,11 @@ static bool IsSupportedStorageTextureDescriptor(const ShaderRecompiler::IR::Imag
 	const bool supported_swizzle =
 	    IsValidImageSwizzle(swizzle) &&
 	    (swizzle == DstSel(4, 5, 6, 7) || !resource.read || resource.atomic);
-	// A 4.8 fixed-point MIN_LOD at or below BASE_LEVEL clamps no level of the view.
+	// A 4.8 fixed-point MIN_LOD at or below BASE_LEVEL clamps no level of the view. MIN_LOD only
+	// clamps reads, so a write-only storage texture may carry any.
 	return (is_1d || is_1d_array || is_2d || is_2d_array || is_3d || is_2d_msaa) &&
 	       supported_tile && descriptor.BaseLevel() <= descriptor.LastLevel() &&
-	       descriptor.MinLod() <= descriptor.BaseLevel() * 256u && supported_swizzle &&
+	       (!resource.read || descriptor.MinLod() <= descriptor.BaseLevel() * 256u) && supported_swizzle &&
 	       descriptor.BCSwizzle() == 0 && !descriptor.MsaaDepth();
 }
 
@@ -375,7 +376,8 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 		     descriptor.MinLod(), descriptor.LastLevel());
 	}
 	const auto base_lod = view.base_level * 256u;
-	if (descriptor.MinLod() > base_lod) {
+	// MIN_LOD clamps sampling; on a Vulkan storage view it would also clamp loads and stores.
+	if (!storage && descriptor.MinLod() > base_lod) {
 		view.min_lod = descriptor.MinLod() - base_lod;
 	}
 	view.usage = storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled;
