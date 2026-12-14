@@ -13,6 +13,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <ranges>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -212,6 +213,31 @@ bool RecognizeTableCall(const IR::ResourcePlan& plan, const std::array<IR::Value
 	site.table        = true;
 	site.table_stride = stride;
 	return true;
+}
+
+// KYTY_SPLIT_GROUP=N links N consecutive functions (by address) per pass: fewer passes, larger
+// programs. A pass is named by its group's first function.
+size_t SplitGroup() {
+	static const size_t group = [] {
+		const char* value = std::getenv("KYTY_SPLIT_GROUP");
+		const auto  size  = value != nullptr ? std::strtoul(value, nullptr, 10) : 1ul;
+		return static_cast<size_t>(std::clamp<unsigned long>(size, 1ul, 64ul));
+	}();
+	return group;
+}
+
+// Whether call site i still has the table entries it was linked with. A split pass after the
+// first links only its own function (the other targets' lanes die), so only that function's
+// rows matter once it is linked; its code is compared separately.
+bool SameLinkedEntries(const ShaderSource& source, const ShaderSource::Linked& linked, size_t i) {
+	const auto& now    = source.calls[i].table_entries;
+	const auto& then   = linked.table_entries[i];
+	const auto  target = source.split_target;
+	if (!source.calls[i].table || target == UINT64_MAX || target == 0u || SplitGroup() != 1u ||
+	    std::ranges::find(linked.functions, target, &ShaderSource::Linked::Function::address) == linked.functions.end())
+		return now == then;
+	const auto own = [&](const ShaderSource::Call::TableEntry& entry) { return entry.address == target; };
+	return std::ranges::equal(now | std::views::filter(own), then | std::views::filter(own));
 }
 
 } // namespace
@@ -480,8 +506,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		bool  unchanged = linked.table_entries.size() == source.calls.size() &&
 		                 linked.call_addresses.size() == source.calls.size();
 		for (size_t i = 0; unchanged && i < source.calls.size(); ++i) {
-			unchanged = source.calls[i].table_entries == linked.table_entries[i] &&
-			            source.calls[i].address == linked.call_addresses[i];
+			unchanged = SameLinkedEntries(source, linked, i) && source.calls[i].address == linked.call_addresses[i];
 		}
 		for (size_t i = 0; unchanged && i < linked.functions.size(); ++i) {
 			const auto& function  = linked.functions[i];
@@ -727,13 +752,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		bool                kill_others = false; // the chain's no-match path kills
 		if (source.split_target != UINT64_MAX) {
 			EXIT_NOT_IMPLEMENTED(std::ranges::count_if(source.calls, &ShaderSource::Call::table) != 1);
-			// KYTY_SPLIT_GROUP=N links N consecutive functions (by address) per pass: fewer passes,
-			// larger programs. A pass is named by its group's first function.
-			static const size_t group = [] {
-				const char* value = std::getenv("KYTY_SPLIT_GROUP");
-				const auto  size  = value != nullptr ? std::strtoul(value, nullptr, 10) : 1ul;
-				return static_cast<size_t>(std::clamp<unsigned long>(size, 1ul, 64ul));
-			}();
+			const size_t group = SplitGroup();
 			std::vector<uint64_t> functions;
 			for (const auto e: usable) functions.push_back(site.table_entries[e].address);
 			std::ranges::sort(functions);

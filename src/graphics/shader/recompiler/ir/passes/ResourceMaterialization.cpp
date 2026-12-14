@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <unordered_map>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -349,6 +350,13 @@ thread_local uint32_t g_diag_selector_fallbacks = 0;
 // Counts MaterializeResources calls, so data read once per pass can be shared by its resources.
 thread_local uint64_t g_materialize_pass = 0;
 
+// The running MaterializeResources' captured reads, or null when it does not capture them.
+thread_local std::vector<std::pair<uint64_t, uint64_t>>* t_capture_ranges = nullptr;
+
+std::optional<ShaderBufferResource> FindBufferedTableVsharp(
+    std::span<const uint64_t> pointers, const DescriptorSource::IndirectDescriptor::PointerTable& p,
+    const SrtRuntime& runtime, std::vector<std::pair<uint64_t, uint64_t>>& ranges);
+
 // The V# that a linked table-call function's rows lead to: rows of the call table whose target
 // is the function hold a pointer D, and the V# is read at D + buffer_offset. The most common V#
 // wins (they normally agree); nullopt when no row of the function has a readable one.
@@ -356,30 +364,108 @@ std::optional<ShaderBufferResource> BufferedTableVsharp(uint64_t table_base, uin
                                                         uint32_t row_stride, uint32_t pointer_offset,
                                                         const DescriptorSource::IndirectDescriptor::PointerTable& p,
                                                         const SrtRuntime& runtime) {
+	// The call table and the V#s its rows lead to are shared by the passes of one split dispatch
+	// (call_table_generation), otherwise by the resources of one pass. Reuse replays the ranges
+	// the reads captured, so each pass's specialization reads are what reading would record.
+	struct Lookup {
+		uint64_t                                   function = 0;
+		uint32_t                                   row_stride = 0, pointer_offset = 0, target_offset = 0,
+		                                           buffer_offset = 0;
+		std::optional<ShaderBufferResource>        result;
+		std::vector<std::pair<uint64_t, uint64_t>> ranges;
+		uint64_t                                   recorded_pass = 0;
+	};
 	struct TableCache {
-		uint64_t              pass = 0, base = 0, size = 0;
+		bool                  shared = false;
+		uint64_t              scope = 0, base = 0, size = 0, recorded_pass = 0;
 		std::vector<uint32_t> words;
 		bool                  valid = false;
+		std::vector<Lookup>   lookups;
+		// Per row layout: each target function's distinct nonzero pointers, sorted.
+		struct Index {
+			uint32_t row_stride = 0, target_offset = 0, pointer_offset = 0;
+			std::unordered_map<uint64_t, std::vector<uint64_t>> pointers;
+		};
+		std::vector<Index> indexes;
 	};
 	thread_local TableCache cache;
-	if (cache.pass != g_materialize_pass || cache.base != table_base || cache.size != table_size) {
-		cache = {.pass = g_materialize_pass, .base = table_base, .size = table_size};
+	const bool shared = runtime.call_table_generation != 0u;
+	const auto scope  = shared ? runtime.call_table_generation : g_materialize_pass;
+	if (cache.shared != shared || cache.scope != scope || cache.base != table_base || cache.size != table_size) {
+		cache = {.shared = shared, .scope = scope, .base = table_base, .size = table_size,
+		         .recorded_pass = g_materialize_pass};
 		cache.words.resize(table_size / sizeof(uint32_t));
 		cache.valid = ReadScalarTable(table_base, table_size, 0u, runtime, cache.words);
+	} else if (cache.recorded_pass != g_materialize_pass) {
+		cache.recorded_pass = g_materialize_pass;
+		if (cache.valid && t_capture_ranges != nullptr && !cache.words.empty())
+			t_capture_ranges->emplace_back(table_base & AddressMask & ~uint64_t {3},
+			                               cache.words.size() * sizeof(uint32_t));
 	}
 	if (!cache.valid || row_stride == 0u || (row_stride & 3u) != 0u) return std::nullopt;
-	const auto row_words = row_stride / sizeof(uint32_t);
-	std::vector<uint64_t> pointers;
-	for (size_t row = 0; (row + 1u) * row_words <= cache.words.size(); ++row) {
-		const auto* words  = cache.words.data() + row * row_words;
-		const auto  target = ((uint64_t {words[(p.target_offset + 4u) / 4u]} << 32u) | words[p.target_offset / 4u]) &
-		                    ~uint64_t {3};
-		if (target != p.function_address) continue;
-		const auto d = (uint64_t {words[(pointer_offset + 4u) / 4u]} << 32u) | words[pointer_offset / 4u];
-		if (d != 0u) pointers.push_back(d);
+	for (auto& lookup: cache.lookups) {
+		if (lookup.function != p.function_address || lookup.row_stride != row_stride ||
+		    lookup.pointer_offset != pointer_offset || lookup.target_offset != p.target_offset ||
+		    lookup.buffer_offset != p.buffer_offset) continue;
+		if (lookup.recorded_pass != g_materialize_pass) {
+			lookup.recorded_pass = g_materialize_pass;
+			if (t_capture_ranges != nullptr)
+				t_capture_ranges->insert(t_capture_ranges->end(), lookup.ranges.begin(), lookup.ranges.end());
+		}
+		return lookup.result;
 	}
-	std::ranges::sort(pointers);
-	pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
+	auto& lookup = cache.lookups.emplace_back(Lookup {.function = p.function_address, .row_stride = row_stride,
+	    .pointer_offset = pointer_offset, .target_offset = p.target_offset, .buffer_offset = p.buffer_offset,
+	    .recorded_pass = g_materialize_pass});
+	auto index = std::ranges::find_if(cache.indexes, [&](const auto& candidate) {
+		return candidate.row_stride == row_stride && candidate.target_offset == p.target_offset &&
+		       candidate.pointer_offset == pointer_offset;
+	});
+	if (index == cache.indexes.end()) {
+		auto& built = cache.indexes.emplace_back();
+		built.row_stride     = row_stride;
+		built.target_offset  = p.target_offset;
+		built.pointer_offset = pointer_offset;
+		const auto row_words = row_stride / sizeof(uint32_t);
+		const auto last      = std::max(p.target_offset, pointer_offset) / 4u + 1u;
+		for (size_t row = 0; (row + 1u) * row_words <= cache.words.size(); ++row) {
+			if (row * row_words + last >= cache.words.size()) break;
+			const auto* words = cache.words.data() + row * row_words;
+			const auto target = ((uint64_t {words[p.target_offset / 4u + 1u]} << 32u) | words[p.target_offset / 4u]) &
+			                    ~uint64_t {3};
+			const auto d = (uint64_t {words[pointer_offset / 4u + 1u]} << 32u) | words[pointer_offset / 4u];
+			if (d != 0u) built.pointers[target].push_back(d);
+		}
+		for (auto& [target, pointers]: built.pointers) {
+			std::ranges::sort(pointers);
+			pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
+		}
+		index = std::prev(cache.indexes.end());
+	}
+	const auto found = index->pointers.find(p.function_address);
+	lookup.result = FindBufferedTableVsharp(
+	    found != index->pointers.end() ? std::span<const uint64_t>(found->second) : std::span<const uint64_t> {}, p,
+	    runtime, lookup.ranges);
+	return lookup.result;
+}
+
+// BufferedTableVsharp's search over the call table's words; ranges receives the V# reads.
+std::optional<ShaderBufferResource> FindBufferedTableVsharp(
+    std::span<const uint64_t> pointers, const DescriptorSource::IndirectDescriptor::PointerTable& p,
+    const SrtRuntime& source, std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	struct Recorder {
+		const SrtRuntime*                           inner;
+		std::vector<std::pair<uint64_t, uint64_t>>* ranges;
+		static bool Read(void* userdata, uint64_t address, std::span<uint32_t> values) {
+			auto& self = *static_cast<Recorder*>(userdata);
+			if (!self.inner->read_specialization_memory(self.inner->userdata, address, values)) return false;
+			self.ranges->emplace_back(address, values.size_bytes());
+			return true;
+		}
+	} recorder {&source, &ranges};
+	auto runtime = source;
+	runtime.userdata = &recorder;
+	runtime.read_specialization_memory = source.read_specialization_memory != nullptr ? Recorder::Read : nullptr;
 	std::vector<std::pair<uint64_t, uint64_t>> found; // (base, size) per readable V#
 	for (const auto d: pointers) {
 		std::array<uint32_t, 4> v {};
@@ -1935,7 +2021,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
-	++g_materialize_pass; // Buffered pointer tables read each call table once per pass.
+	++g_materialize_pass; // Buffered pointer tables record their reads once per pass.
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
@@ -1946,6 +2032,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
+	struct CaptureScope {
+		std::vector<std::pair<uint64_t, uint64_t>>* saved;
+		~CaptureScope() { t_capture_ranges = saved; }
+	} capture_scope {t_capture_ranges};
+	t_capture_ranges = capture_reads ? &reads : nullptr;
 	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
@@ -2167,7 +2258,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	return BuildResourceSpecialization(program, snapshot, specialization);
+	const bool built = BuildResourceSpecialization(program, snapshot, specialization);
+	return built;
 }
 
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
