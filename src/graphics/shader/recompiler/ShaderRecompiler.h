@@ -103,10 +103,27 @@ struct ShaderSource {
 [[nodiscard]] ShaderSource PrepareShaderSource(std::span<const uint32_t> code,
 	                                           const CompileOptions& options);
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);
+// Material functions that failed resource tracking this run: table calls leave them out (their
+// lanes die like unlinkable ones) and a linked program containing one relinks.
+void MarkFunctionUnlinkable(uint64_t address);
+bool IsFunctionUnlinkable(uint64_t address);
 
 // [diag] KYTY_DIAG_MESH_COUNT: device address of four counters that mesh shaders add to from
 // their epilogue (primitives, workgroups, workgroups without output, vertices); 0 disables it.
 void     SetDiagMeshCounterAddress(uint64_t address);
+// Split-pass workgroup fingerprints: 8 bytes per workgroup for up to SplitFingerprintWorkgroups
+// workgroups at this device address (0: off). KYTY_SPLIT_FINGERPRINT=0 disables linking them.
+inline constexpr uint32_t SplitFingerprintWorkgroups = 1u << 17u;
+void     SetSplitFingerprintAddress(uint64_t address);
+uint64_t SplitFingerprintAddress();
+bool     SplitFingerprintEnabled();
+
+// Write tracking: a shader that may write a large storage buffer sets one bit per 4 KB guest page
+// it really writes, in a device-local bitmap over the first WriteTrackCoverage bytes of guest
+// memory. A CPU read of a page the GPU only might have written then needs no download.
+inline constexpr uint64_t WriteTrackCoverage = uint64_t {1} << 40u; // 2^28 pages, 32 MB bitmap
+inline constexpr uint64_t WriteTrackMinBytes = uint64_t {16} << 20u;
+bool WriteTrackingEnabled(); // KYTY_WRITE_TRACK=0 compiles without it
 uint64_t DiagMeshCounterAddress();
 [[nodiscard]] TranslateResult TranslateProgram(const Decoder::Program& decoded,
 	                                           const CompileOptions& options);

@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
+#include <memory>
 #include <array>
 #include <map>
 #include <mutex>
@@ -19,6 +20,7 @@
 #include <vector>
 
 namespace Libs::Graphics {
+inline uint64_t g_diag_marking_program = 0; // [diag] program whose bindings are being obtained
 
 struct GraphicContext;
 class CommandScheduler;
@@ -59,10 +61,16 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// tracked: the binding's shader records the pages it writes (WriteTrackActive).
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
-	                                                        BufferId id              = {});
+	                                                        BufferId id              = {},
+	                                                        bool     tracked         = false);
+	// Write tracking (ShaderRecompiler::WriteTrackCoverage): a written binding over this range can
+	// have its shader record the pages it writes; 0 = no bitmap.
+	[[nodiscard]] bool     WriteTrackActive(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t WriteTrackAddress() const;
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -147,6 +155,7 @@ private:
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	void DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick); // [diag]
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;
@@ -159,6 +168,10 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	// GPU-modified bytes whose every writer since their last download recorded its pages in
+	// m_write_track: a page without its bit holds no GPU data newer than guest memory.
+	RangeSet                                          m_tracked_ranges;
+	std::unique_ptr<Buffer>                           m_write_track;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

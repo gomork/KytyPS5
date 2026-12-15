@@ -161,7 +161,11 @@ void ImageInfo::UpdateSize() {
 		                                          IsVolume() ? extent.depth : 1u,
 		                                          resources.levels,
 		                                          resources.layers};
-		EXIT_NOT_IMPLEMENTED(!TileGetTiledTextureLayout(description, surface, mip_layout.data()));
+		if (!TileGetTiledTextureLayout(description, surface, mip_layout.data())) {
+			EXIT("no tiled layout for format=%u tile_mode=%u volume=%d %ux%ux%u levels=%u layers=%u",
+			     static_cast<uint32_t>(guest_format), static_cast<uint32_t>(tile_mode), IsVolume() ? 1 : 0,
+			     extent.width, extent.height, extent.depth, resources.levels, resources.layers);
+		}
 		tiling             = surface.texture;
 		first_tail_level   = surface.first_tail_level;
 		tiled_slice_stride = surface.block_slice_size;

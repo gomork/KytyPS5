@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
@@ -934,13 +935,50 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto mapping_offset = snapshot.flattened_srt.size();
 			snapshot.flattened_srt.resize(mapping_offset + 1u + words, 0u);
 			snapshot.flattened_srt[mapping_offset] = static_cast<uint32_t>(words);
+			// The slots are read in one piece (one recorded range) and interned through a hash map:
+			// tables reach tens of thousands of slots, and per-slot reads and a linear search made
+			// this the largest cost of a material dispatch. Unreadable spans fall back to per-slot
+			// reads, which skip only the slots they cannot read.
+			const auto first_offset = uint64_t {p.offset} & ~uint64_t {3};
+			const auto span_words =
+			    ((uint64_t {p.offset} + (children - 1u) * p.stride) & ~uint64_t {3}) / sizeof(uint32_t) -
+			    first_offset / sizeof(uint32_t) + read_dwords;
+			thread_local std::vector<uint32_t> span;
+			span.assign(span_words, 0u);
+			const bool bulk = ReadScalarTable(base, size, first_offset, runtime, span);
+			struct CandidateHash {
+				size_t operator()(const DescriptorValue& value) const {
+					uint64_t hash = 0xcbf29ce484222325ull ^ value.dword_count;
+					for (uint32_t i = 0; i < value.dword_count; ++i) hash = (hash ^ value.dwords[i]) * 0x100000001b3ull;
+					return static_cast<size_t>(hash);
+				}
+			};
+			std::unordered_map<DescriptorValue, uint32_t, CandidateHash> ordinals;
+			for (auto i = children_begin; i < descriptors.size(); ++i)
+				ordinals.emplace(descriptors[i], static_cast<uint32_t>(i - children_begin + 1u));
+			const auto intern = [&](const DescriptorValue& candidate) {
+				if (candidate == descriptors[resource_index]) return 0u;
+				const auto [found, inserted] =
+				    ordinals.try_emplace(candidate, static_cast<uint32_t>(descriptors.size() - children_begin + 1u));
+				if (inserted) {
+					descriptors.push_back(candidate);
+					auto child          = root_resource;
+					child.indirect_root = resource_index;
+					specializations.push_back(child);
+				}
+				return found->second;
+			};
 			for (uint64_t child = 0; child < children; ++child) {
 				const auto      offset = uint64_t {p.offset} + child * p.stride;
 				DescriptorValue candidate {.dword_count = dword_count};
-				if (!ReadScalarTable(base, size, offset, runtime, std::span(candidate.dwords).first(read_dwords)) ||
-				    !normalize(candidate))
+				if (bulk) {
+					const auto first = ((offset & ~uint64_t {3}) - first_offset) / sizeof(uint32_t);
+					std::copy_n(span.begin() + static_cast<ptrdiff_t>(first), read_dwords, candidate.dwords.begin());
+				} else if (!ReadScalarTable(base, size, offset, runtime, std::span(candidate.dwords).first(read_dwords))) {
 					continue;
-				const auto ordinal = intern_candidate(candidate);
+				}
+				if (!normalize(candidate)) continue;
+				const auto ordinal = intern(candidate);
 				if (ordinal != 0u) snapshot.flattened_srt[mapping_offset + 1u + offset / sizeof(uint32_t)] = ordinal;
 			}
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Sampler>) {
@@ -2143,6 +2181,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		buffer.descriptor_swizzle = base.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7);
 		buffer.zero_stride_oob    = descriptor.OutOfBounds() == 0u && stride == 0u;
 		buffer.scalar_empty       = base.scalar && descriptor.GetSize() == 0u;
+		// Indirect groups pick their buffer at run time: they keep whole-range marking.
+		buffer.track_writes = base.written && !base.scalar && base.indirect_root == BufferResource::NoIndirectBuffer &&
+		                      buffer.indirect_root == BufferResource::NoIndirectBuffer && i < program.info.buffers.size() &&
+		                      WriteTrackingEnabled() && descriptor.GetSize() >= WriteTrackMinBytes &&
+		                      descriptor.Base48() + descriptor.GetSize() <= WriteTrackCoverage;
 		if (descriptor.GetSize() == 0u && !base.scalar && i < previous_buffers.size() &&
 		    previous_buffers[i].indirect_root == buffer.indirect_root) {
 			// Every access to an empty buffer is out of bounds whatever its stride or format, so it
@@ -2319,6 +2362,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		buffer.packed_stride              = source.packed_stride;
 		buffer.descriptor_format          = source.descriptor_format;
 		buffer.descriptor_swizzle         = source.descriptor_swizzle;
+		buffer.track_writes               = source.track_writes;
 		buffer.indirect_root              = source.indirect_root;
 		buffer.indirect_mapping_offset    = source.indirect_mapping_offset;
 		buffer.indirect_search_iterations = source.indirect_search_iterations;

@@ -455,7 +455,12 @@ struct MemoryResourceAccess {
 	uint32_t              element_bits     = 32;
 	bool                  non_uniform      = false;
 	spv::MemoryAccessMask memory_access    = spv::MemoryAccessMaskNone;
+	uint32_t              track_base       = 0; // U64 guest address of the binding's first byte
 };
+
+// Write tracking (WriteTrackCoverage): marks the 4 KB guest page of a written element.
+void RecordTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, uint32_t index);
+void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte);
 
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
                                    uint32_t search_iterations, uint32_t default_resource);

@@ -82,7 +82,8 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	auto& [id, handle, info, specialization, function_code, diag_spirv_hash, diag_split_target, rect_parameters,
+	       mesh_task] = stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 

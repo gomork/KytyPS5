@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -389,6 +390,8 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    .info           = std::move(info),
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
+	    .diag_spirv_hash = XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t)),
+	    .diag_split_target = key.split_target,
 	});
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// Guest geometry shaders are compiled through the host mesh stage.
@@ -470,6 +473,20 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		linked_user_data.assign(user_data.begin(), user_data.end());
 		linked_user_data.insert(linked_user_data.end(), source->linked->link_constants.begin(),
 		                        source->linked->link_constants.end());
+		if (const auto& decoded = source->linked->decoded; decoded.split_fingerprint != 0u) {
+			// [diag] A/B at run time: the file C:\Dev\kyty_fingerprint_off turns the skipping off.
+			static int64_t diag_checked = 0;
+			static bool    diag_off     = false;
+			if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+			    now - diag_checked > 2'000'000'000ll) {
+				diag_checked = now;
+				diag_off     = std::filesystem::exists("C:/Dev/kyty_fingerprint_off");
+			}
+			const auto address = diag_off ? 0u : ShaderRecompiler::SplitFingerprintAddress();
+			const auto slot    = user_data.size() + decoded.split_fingerprint_address;
+			linked_user_data[slot]      = static_cast<uint32_t>(address);
+			linked_user_data[slot + 1u] = static_cast<uint32_t>(address >> 32u);
+		}
 		runtime.user_data = linked_user_data;
 	};
 	bool source_changed = false;
@@ -516,7 +533,21 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
+		ShaderRecompiler::Decoder::TakeDecodeFailure();
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
+		if (auto failure = ShaderRecompiler::Decoder::TakeDecodeFailure(); !failure.empty()) {
+			// A dispatch whose program address holds no shader (seen in Wolverine's level loads):
+			// skip it rather than exit. Other stages cannot be skipped yet.
+			if (options.stage != ShaderType::Compute) EXIT("%s", failure.c_str());
+			std::string words;
+			for (size_t i = 0; i < std::min<size_t>(params.code.size(), 6u); ++i)
+				words += fmt::format(" {:08x}", params.code[i]);
+			std::fprintf(stderr, "[diag] skipping dispatches of CS addr=0x%016llx hash=0x%016llx: %s; code:%s\n",
+			             static_cast<unsigned long long>(params.Base()), static_cast<unsigned long long>(params.hash),
+			             failure.c_str(), words.c_str());
+			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			return nullptr;
+		}
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
@@ -536,7 +567,40 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (!current->calls.empty()) {
 			if (entry == m_program_cache.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
 			use_link_constants(current);
-			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+			// A material function that resource tracking cannot handle is left out and the program
+			// relinked; a failure in this pass's own function or in the caller skips the dispatch.
+			for (uint32_t attempt = 0;; ++attempt) {
+				try {
+					ShaderRecompiler::IR::RecoverableResourceTracking recoverable;
+					translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+					break;
+				} catch (const ShaderRecompiler::IR::ResourceTrackingFailure& failure) {
+					const auto& functions = current->linked->decoded.linked_functions;
+					const auto  blamed    = std::ranges::find_if(functions, [&](const auto& function) {
+                        return failure.pc >= function.begin_pc && failure.pc < function.end_pc;
+                    });
+					const bool own_pass = blamed != functions.end() && current->split_target != UINT64_MAX &&
+					                      current->split_target != 0u && blamed->address == current->split_target;
+					std::fprintf(stderr, "[diag] %s; %s\n", failure.message.c_str(),
+					             blamed == functions.end()
+					                 ? "not in a material function: dispatch skipped"
+					                 : (own_pass ? "in this pass's function: pass skipped"
+					                             : fmt::format("leaving out material function 0x{:x} and relinking",
+					                                           blamed->address).c_str()));
+					std::fflush(stderr);
+					if (blamed == functions.end() || attempt >= 16u) return nullptr;
+					ShaderRecompiler::MarkFunctionUnlinkable(blamed->address);
+					if (own_pass) {
+						if (entry == m_program_cache.end())
+							m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+						else
+							entry->second.skip_dispatch = true;
+						return nullptr;
+					}
+					ShaderRecompiler::RefreshShaderSource(*current, runtime);
+					use_link_constants(current);
+				}
+			}
 			translated.program.source_reads = current->reads;
 		} else {
 			translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
@@ -1429,6 +1493,30 @@ void PipelineCache::PrefetchComputePipeline(const ShaderComputeInputInfo& input_
 		slots.release();
 		return pipeline;
 	}));
+}
+
+bool PipelineCache::ComputePipelineReadyOrStart(const ShaderComputeInputInfo& input_info) {
+	static const bool async = [] {
+		const char* value = std::getenv("KYTY_ASYNC_PASS_COMPILE");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) std::fprintf(stderr, "[diag] KYTY_ASYNC_PASS_COMPILE=1: material passes build in the background and are "
+		                             "skipped until ready. Rendering is incomplete and nondeterministic and skipped "
+		                             "passes leave their outputs unwritten. For test runs only.\n");
+		return on;
+	}();
+	const auto& module = *input_info.stage.module;
+	if (!async || module.function_code.empty() || m_compute_pipelines.contains(module.id)) return true;
+	static uint64_t skipped = 0;
+	if (const auto pending = m_pending_compute.find(module.id); pending == m_pending_compute.end()) {
+		PrefetchComputePipeline(input_info);
+	} else if (pending->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+		return true;
+	}
+	if (++skipped % 100u == 1u) {
+		std::fprintf(stderr, "[diag] async pass compile: %llu dispatches skipped so far, %zu builds pending\n",
+		             static_cast<unsigned long long>(skipped), m_pending_compute.size());
+	}
+	return false;
 }
 
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {

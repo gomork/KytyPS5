@@ -280,6 +280,7 @@ void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<cons
 	const auto       local_program = Decoder::DecodeFrontProgram(local);
 	Decoder::Program control_program;
 	Decoder::DecodeProgram(control, control_program);
+	Decoder::ExitOnDecodeFailure();
 	ReflectTessellationLayout(local_program, true, info);
 	ReflectTessellationLayout(control_program, false, info);
 	LOGF("Tessellation interface: input_cp=%u output_cp=%u ls_stride=%u hs_stride=%u "

@@ -146,6 +146,8 @@ public:
 	std::vector<CachedImageView> views;
 	ImageUsage       usage;
 	ImageBinding     binding;
+	// TextureCache::m_bind_epoch when binding was last set by a draw; flags from older draws are stale.
+	uint64_t         bind_epoch     = 0;
 	bool             registered     = false;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;

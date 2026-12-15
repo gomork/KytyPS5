@@ -11,6 +11,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 
+#include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -355,6 +356,30 @@ static void AjmWriteCodecInfo(AjmDecoder* decoder, void* result, size_t result_s
 static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideband_output_size,
                              AjmDecoder* decoder, const AjmGaplessState* gapless,
                              const AjmDecodeResult& decode_result) {
+	// [diag] Every 2 s: decode jobs, their results, bytes consumed/produced.
+	{
+		static std::mutex                             diag_mutex;
+		static uint64_t                               jobs = 0, consumed = 0, produced = 0, failed = 0;
+		static int32_t                                last_failure = 0, last_internal = 0;
+		static std::chrono::steady_clock::time_point  last = std::chrono::steady_clock::now();
+		std::scoped_lock                              lock {diag_mutex};
+		++jobs;
+		consumed += decode_result.input_consumed;
+		produced += decode_result.output_written;
+		if (decode_result.result != 0 || decode_result.internal_result != 0) {
+			++failed;
+			last_failure  = decode_result.result;
+			last_internal = decode_result.internal_result;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (now - last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] ajm 2s: jobs=%llu consumed=%lluKB produced=%lluKB failed=%llu (last result=0x%x internal=0x%x)\n",
+			             (unsigned long long)jobs, (unsigned long long)consumed / 1024,
+			             (unsigned long long)produced / 1024, (unsigned long long)failed, last_failure, last_internal);
+			jobs = consumed = produced = failed = 0;
+			last = now;
+		}
+	}
 	if (sideband_output == nullptr || sideband_output_size == 0) {
 		return;
 	}

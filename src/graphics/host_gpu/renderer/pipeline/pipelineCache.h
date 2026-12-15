@@ -123,6 +123,8 @@ struct ShaderModule {
 	ShaderRecompiler::IR::CompiledShaderInfo     info;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
 	std::vector<uint32_t>                        function_code;
+	uint64_t                                     diag_spirv_hash = 0; // [diag]
+	uint64_t                                     diag_split_target = UINT64_MAX; // [diag]
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
@@ -226,6 +228,15 @@ public:
 	struct SplitDiag {
 		double program = 0, refresh = 0, find = 0, prepare = 0, get_program = 0, restore = 0, materialize = 0;
 	} m_split_diag;
+	// KYTY_ASYNC_PASS_COMPILE=1 (off by default; for faster test runs only): a linked material program
+	// whose pipeline is not built yet starts building on a worker and its dispatch is skipped until
+	// the build finishes. False means skip this dispatch.
+	// Consequences: rendering is incomplete and nondeterministic while builds are pending, so never
+	// use it to judge rendering, and skipped passes leave their outputs unwritten for the game. It
+	// also changes pacing: without compile stalls Wolverine's first cinematic plays further and
+	// reaches a draw that binds ~14000 images and runs video memory out (synchronous runs reach it
+	// too once they get that far). Prefer it for title-screen runs; it still warms the driver cache.
+	[[nodiscard]] bool ComputePipelineReadyOrStart(const ShaderComputeInputInfo& input_info);
 	// Whether this program's module has no pipeline yet, built or being built.
 	[[nodiscard]] bool NeedsComputePipeline(const ShaderComputeInputInfo& input_info) const {
 		const auto id = input_info.stage.module->id;

@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <unordered_map>
 #include <memory>
@@ -246,6 +247,34 @@ void CommandProcessor::WaitForRewind(bool valid) {
 	}
 }
 
+namespace {
+// [diag] Slots of waits that stalled, and GPU packets writing them.
+std::mutex                                  g_diag_slot_mutex;
+std::vector<uint64_t>                       g_diag_slots;
+const std::chrono::steady_clock::time_point g_diag_t0 = std::chrono::steady_clock::now();
+
+double DiagMs() {
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_diag_t0).count();
+}
+
+void DiagNoteSlot(uint64_t address) {
+	std::scoped_lock lock {g_diag_slot_mutex};
+	if (std::ranges::find(g_diag_slots, address) == g_diag_slots.end() && g_diag_slots.size() < 64)
+		g_diag_slots.push_back(address);
+}
+} // namespace
+
+void DiagCheckSlotWrite(const char* op, uint64_t dst, uint64_t size, uint64_t value, int queue) {
+	std::scoped_lock lock {g_diag_slot_mutex};
+	for (const auto slot: g_diag_slots) {
+		if (slot >= dst && slot < dst + size) {
+			std::fprintf(stderr, "[diag] t=%.0f ms queue 0x%x %s writes wait slot 0x%llx (dst 0x%llx size %llu value 0x%llx)\n",
+			             DiagMs(), queue, op, (unsigned long long)slot, (unsigned long long)dst,
+			             (unsigned long long)size, (unsigned long long)value);
+		}
+	}
+}
+
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
 	switch (func) {
 		case 0: return true;
@@ -268,18 +297,28 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
-		// [diag] Report a wait that keeps failing: the queue stops here until the value arrives.
-		// Tracked per address: queues sharing the GPU thread may each wait on their own value.
-		// Blocked queues are retried about every 100 ms, so a gap of over a second means the
-		// earlier wait at this address was satisfied and this is a new one.
-		struct DiagWait {
-			uint64_t                              ref = 0;
-			std::chrono::steady_clock::time_point since;
-			std::chrono::steady_clock::time_point last_seen;
-			std::chrono::steady_clock::time_point reported;
-		};
-		thread_local std::unordered_map<const void*, DiagWait> diag_waits;
+	// [diag] Report a wait that keeps failing: the queue stops here until the value arrives.
+	// Tracked per address: queues sharing the GPU thread may each wait on their own value.
+	// Blocked queues are retried about every 100 ms, so a gap of over a second means the
+	// earlier wait at this address was satisfied and this is a new one.
+	struct DiagWait {
+		uint64_t                              ref = 0;
+		std::chrono::steady_clock::time_point since;
+		std::chrono::steady_clock::time_point last_seen;
+		std::chrono::steady_clock::time_point reported;
+	};
+	thread_local std::unordered_map<const void*, DiagWait> diag_waits;
+	if (TestWaitRegMemValue(*addr, ref, mask, func)) {
+		if (const auto found = diag_waits.find(addr); found != diag_waits.end()) {
+			const auto waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - found->second.since).count();
+			if (waited > 0.5) {
+				std::fprintf(stderr, "[diag] t=%.0f ms queue 0x%x wait_reg_mem released after %.2f s: addr=%p value=0x%llx\n",
+				             DiagMs(), m_interrupt_event_id, waited, static_cast<const void*>(addr),
+				             static_cast<unsigned long long>(*addr));
+			}
+			diag_waits.erase(found);
+		}
+	} else {
 		const auto now = std::chrono::steady_clock::now();
 		auto [entry, inserted] = diag_waits.try_emplace(addr);
 		auto& diag             = entry->second;
@@ -288,6 +327,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			diag = {.ref = static_cast<uint64_t>(ref), .since = now, .last_seen = now, .reported = {}};
 		}
 		diag.last_seen = now;
+		if (now - diag.since > std::chrono::milliseconds(500)) DiagNoteSlot(reinterpret_cast<uint64_t>(addr));
 		if (now - diag.since > std::chrono::seconds(2) &&
 		    now - diag.reported > std::chrono::seconds(5)) {
 			diag.reported = now;
@@ -295,11 +335,18 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			    std::chrono::duration_cast<std::chrono::milliseconds>(now - diag.since).count() / 1000.0;
 			std::fprintf(stderr,
 			             "[diag] wait_reg_mem stuck %.1f s: addr=%p value=0x%llx ref=0x%llx mask=0x%llx "
-			             "func=%u size=%u thread=%zx\n",
+			             "func=%u size=%u thread=%zx queue=0x%x backing=%s\n",
 			             seconds, static_cast<const void*>(addr),
 			             static_cast<unsigned long long>(*addr), static_cast<unsigned long long>(ref),
 			             static_cast<unsigned long long>(mask), func, static_cast<unsigned>(sizeof(T) * 8u),
-			             std::hash<std::thread::id> {}(std::this_thread::get_id()));
+			             std::hash<std::thread::id> {}(std::this_thread::get_id()), m_interrupt_event_id,
+			             [&] {
+				             T    backing {};
+				             if (!LibKernel::Memory::TryReadBacking(reinterpret_cast<uint64_t>(addr), &backing, sizeof(T)))
+					             return std::string("unreadable");
+				             return fmt::format("0x{:x}{}", static_cast<uint64_t>(backing),
+				                                backing == *addr ? "" : " DIFFERS");
+			             }().c_str());
 			std::fflush(stderr);
 		}
 		SuspendPm4();
@@ -323,6 +370,9 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 
 void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
+	DiagCheckSlotWrite("write_data", dst, ((write_control >> 16u) & 0x1u) != 0 ? 4u : dw_num * 4ull,
+	                   dw_num > 0 ? src[0] | (dw_num > 1 ? static_cast<uint64_t>(src[1]) << 32u : 0u) : 0u,
+	                   m_interrupt_event_id);
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
 	const bool     write_one_address = ((write_control >> 16u) & 0x1u) != 0;
 
@@ -344,6 +394,25 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	}
 
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
+	// Memory the GPU wrote: a CPU store would fault and wait for the GPU to download the region.
+	// Write it on the GPU timeline in command order instead; a later CPU read downloads it.
+	auto&      buffers = m_renderer.GetBufferCache();
+	const auto span    = write_one_address ? uint64_t {4} : uint64_t {dw_num} * 4u;
+	// [diag] A/B switch at run time: the file C:\Dev\kyty_writedata_cpu disables the GPU-side write.
+	static std::atomic<int64_t> diag_checked {0};
+	static std::atomic<bool>    diag_cpu_write {false};
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	    now - diag_checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
+		diag_checked = now;
+		diag_cpu_write = std::filesystem::exists("C:/Dev/kyty_writedata_cpu");
+	}
+	if (!diag_cpu_write && dw_num != 0 && (dst & 3u) == 0 && buffers.IsRegionGpuModified(dst, span)) {
+		for (uint32_t i = 0; i < dw_num; i++) {
+			buffers.FillBuffer(dst + (write_one_address ? 0u : uint64_t {i} * 4u), 4u, src[i], false);
+		}
+		return;
+	}
+
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
 		*output = src[i];
@@ -390,6 +459,8 @@ void CommandProcessor::GetLodStats(volatile uint32_t* dst, uint32_t size, bool r
 
 void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, uint8_t src_sel,
                                uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes) {
+	DiagCheckSlotWrite(src_sel == 2 ? "dma_data(immediate)" : "dma_data", dst_address_or_offset, num_bytes,
+	                   src_address_or_offset_or_immediate, m_interrupt_event_id);
 	if (num_bytes == 0) {
 		return;
 	}
@@ -1000,6 +1071,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		     interrupt_context_id);
 	}
 
+	DiagCheckSlotWrite("release_mem", reinterpret_cast<uint64_t>(address), data_sel == 1 ? 4u : 8u, data,
+	                   m_interrupt_event_id);
 	// QueuedInterrupt: kNone, kOnly, kAfterWriteConfirm, kDataAfterWriteConfirm, kSendIntCtx.
 	EXIT_NOT_IMPLEMENTED(interrupt_selector > 4);
 	const bool interrupt = (interrupt_selector != 0 && interrupt_selector != 3);
@@ -1029,6 +1102,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
+		} else {
+			DiagCheckSlotWrite("release_mem(label to backing store only)", vaddr, size, 0, m_interrupt_event_id);
 		}
 	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.

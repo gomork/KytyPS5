@@ -27,6 +27,10 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
+#include <cstdio>
+#include <string>
+#include <fmt/format.h>
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -307,12 +311,112 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	RunSplitPasses([&] { DispatchIndirectPass(buffer, args_addr, mode, async_compute); });
 }
 
+namespace {
+// [diag] GPU time of compute dispatches by kind (0 = linked material pass, 1 = other compute), from
+// timestamp queries around each dispatch; reported every 2 s as GPU milliseconds per second.
+struct DiagGpuTimer {
+	vk::Device                              device;
+	vk::QueryPool                           pool;
+	double                                  period_ns = 1.0;
+	static constexpr uint32_t               Pairs     = 2048;
+	uint32_t                                next      = 0;
+	std::array<int8_t, Pairs>               kinds {};
+	std::array<double, 2>                   ms {};
+	std::array<uint64_t, 2>                 count {};
+	// Material passes by GPU time: < 0.02, 0.05, 0.1, 0.2, 0.5, 1 ms, and longer.
+	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
+	std::array<uint64_t, 7>                 bucket_count {};
+	std::array<double, 7>                   bucket_ms {};
+	std::chrono::steady_clock::time_point   last = std::chrono::steady_clock::now();
+};
+DiagGpuTimer* g_gpu_timer = nullptr;
+// [diag] Split dispatch number and pass of the dispatch being recorded; every 200th split dispatch
+// logs the GPU time of each of its passes.
+uint32_t g_diag_split_id   = 0;
+uint32_t g_diag_multi_pass = 0; // multi-pass split dispatches so far
+uint32_t g_diag_split_pass = 0;
+std::array<std::pair<uint32_t, uint32_t>, DiagGpuTimer::Pairs> g_diag_pair_pass {};
+
+void DiagCollect(DiagGpuTimer& t, uint32_t pair) {
+	if (t.kinds[pair] < 0) return;
+	std::array<uint64_t, 4> data {}; // begin, availability, end, availability
+	const auto result = t.device.getQueryPoolResults(t.pool, pair * 2u, 2u, sizeof(data), data.data(),
+	                                                 2u * sizeof(uint64_t),
+	                                                 vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+	if ((result == vk::Result::eSuccess || result == vk::Result::eNotReady) && data[1] != 0u && data[3] != 0u &&
+	    data[2] >= data[0]) {
+		const double ms = static_cast<double>(data[2] - data[0]) * t.period_ns / 1e6;
+		t.ms[t.kinds[pair]] += ms;
+		t.count[t.kinds[pair]]++;
+		if (t.kinds[pair] == 0 && g_diag_pair_pass[pair].first % 50u == 0u && g_diag_pair_pass[pair].first != 0u) {
+			std::fprintf(stderr, "[diag] split %u pass %u: %.3f ms\n", g_diag_pair_pass[pair].first,
+			             g_diag_pair_pass[pair].second, ms);
+		}
+		if (t.kinds[pair] == 0) {
+			size_t b = 0;
+			while (b < DiagGpuTimer::Edges.size() && ms >= DiagGpuTimer::Edges[b]) ++b;
+			t.bucket_count[b]++;
+			t.bucket_ms[b] += ms;
+		}
+	}
+	t.kinds[pair] = -1;
+}
+
+int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind) {
+	if (g_gpu_timer == nullptr) {
+		auto* t   = new DiagGpuTimer;
+		auto& g   = context.GetGraphics();
+		t->device = g.device;
+		t->period_ns = g.GetPhysicalDeviceProperties().limits.timestampPeriod;
+		vk::QueryPoolCreateInfo info {};
+		info.queryType  = vk::QueryType::eTimestamp;
+		info.queryCount = DiagGpuTimer::Pairs * 2u;
+		if (t->device.createQueryPool(&info, nullptr, &t->pool) != vk::Result::eSuccess) return -1;
+		t->kinds.fill(-1);
+		g_gpu_timer = t;
+	}
+	auto&      t    = *g_gpu_timer;
+	const auto pair = t.next++ % DiagGpuTimer::Pairs;
+	DiagCollect(t, pair);
+	buffer.resetQueryPool(t.pool, pair * 2u, 2u);
+	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t.pool, pair * 2u);
+	t.kinds[pair] = static_cast<int8_t>(kind);
+	g_diag_pair_pass[pair] = {g_diag_split_id, g_diag_split_pass};
+	const auto now = std::chrono::steady_clock::now();
+	if (now - t.last > std::chrono::seconds(2)) {
+		const double seconds = std::chrono::duration<double>(now - t.last).count();
+		std::fprintf(stderr, "[diag] gpu compute time: material passes %.0f ms/s (%llu), other compute %.0f ms/s (%llu)\n",
+		             t.ms[0] / seconds, static_cast<unsigned long long>(t.count[0]), t.ms[1] / seconds,
+		             static_cast<unsigned long long>(t.count[1]));
+		std::string buckets;
+		const char* names[] = {"<0.02", "<0.05", "<0.1", "<0.2", "<0.5", "<1", ">=1"};
+		for (size_t b = 0; b < t.bucket_count.size(); ++b)
+			buckets += fmt::format(" {}ms:{}/{:.0f}ms", names[b], t.bucket_count[b], t.bucket_ms[b]);
+		std::fprintf(stderr, "[diag] material pass times (count/total over %.1f s):%s\n", seconds, buckets.c_str());
+		t.ms    = {};
+		t.count = {};
+		t.bucket_count = {};
+		t.bucket_ms    = {};
+		t.last  = now;
+	}
+	return static_cast<int>(pair);
+}
+
+void DiagGpuTimerEnd(vk::CommandBuffer buffer, int pair) {
+	if (pair < 0 || g_gpu_timer == nullptr) return;
+	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, g_gpu_timer->pool, static_cast<uint32_t>(pair) * 2u + 1u);
+}
+} // namespace
+
 void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) {
 	auto& cache = m_context.GetPipelineCache();
 	cache.m_split_diag = {};
 	const auto diag_start = std::chrono::steady_clock::now();
 	uint32_t   diag_passes = 1;
 	cache.BeginSplitDispatch();
+	// Numbered by multi-pass dispatches only; single-pass ones share the next number (pass 0).
+	g_diag_split_id   = g_diag_multi_pass + 1u;
+	g_diag_split_pass = 0;
 	dispatch_pass();
 	struct DiagReport {
 		PipelineCache&                         cache;
@@ -335,6 +439,7 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 		}
 	} diag_report {cache, diag_start, diag_passes};
 	diag_passes = cache.SplitPassCount();
+	if (diag_passes > 1u) ++g_diag_multi_pass;
 	// Looks up the programs of the passes from `first` on and starts their missing pipeline
 	// builds in parallel, before any of them dispatches.
 	const auto prefetch_from = [&](uint32_t first) {
@@ -348,6 +453,7 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 	if (cache.SplitPassCount() > 1u && cache.SplitPrefetchNeeded()) prefetch_from(1u);
 	for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
 		cache.SetSplitPass(pass);
+		g_diag_split_pass = pass;
 		// A pass whose module has no pipeline yet (a new specialization of a pass seen before)
 		// stops here, so it and the passes after it build in parallel instead of one by one.
 		m_split_check_stall = true;
@@ -433,6 +539,10 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 		m_split_stalled = true;
 		return;
 	}
+	if (!m_context.GetPipelineCache().ComputePipelineReadyOrStart(input_info)) {
+		ResetBindings();
+		return;
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -456,6 +566,10 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	}
 
 	buffer.EndRendering();
+	if (input_info.stage.module->info.split_fingerprint == 1u) {
+		// Pass 0 of a split dispatch records each workgroup's call targets from a clear buffer.
+		if (auto* fingerprints = m_context.GetSplitFingerprints()) fingerprints->Fill(0, fingerprints->Size(), 0);
+	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -567,7 +681,9 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 			}
 		}
 	} else {
+		const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0);
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+		DiagGpuTimerEnd(vk_buffer, diag_timer);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
@@ -604,7 +720,15 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		m_split_stalled = true;
 		return;
 	}
+	if (!m_context.GetPipelineCache().ComputePipelineReadyOrStart(input_info)) {
+		ResetBindings();
+		return;
+	}
 	buffer.EndRendering();
+	if (input_info.stage.module->info.split_fingerprint == 1u) {
+		// Pass 0 of a split dispatch records each workgroup's call targets from a clear buffer.
+		if (auto* fingerprints = m_context.GetSplitFingerprints()) fingerprints->Fill(0, fingerprints->Size(), 0);
+	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -633,7 +757,9 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	DiagGpuTimerEnd(vk_buffer, diag_timer);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();

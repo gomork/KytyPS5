@@ -32,6 +32,14 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
+	if (ShaderRecompiler::SplitFingerprintEnabled()) {
+		m_split_fingerprints = std::make_unique<Buffer>(
+		    graphics, m_command_scheduler, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress |
+		        vk::BufferUsageFlagBits::eTransferDst,
+		    uint64_t {ShaderRecompiler::SplitFingerprintWorkgroups} * 8u);
+		ShaderRecompiler::SetSplitFingerprintAddress(m_split_fingerprints->BufferDeviceAddress());
+	}
 	if (const char* value = std::getenv("KYTY_DIAG_MESH_COUNT"); value != nullptr && value[0] == '1') {
 		// [diag] Counters mesh shaders add their output to; DiagMeshCountersOnFlip reads them.
 		m_diag_mesh_counters = std::make_unique<Buffer>(

@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 
+#include <string>
 #include <magic_enum.hpp>
 #include <span>
 #include <string_view>
@@ -926,6 +927,14 @@ struct Program {
 	};
 	std::vector<LinkOperand> link_operands;
 	uint32_t                 link_constant_count = 0;
+	// Split table calls, per-workgroup target fingerprint (ShaderCalls): 1 = pass 0 ORs the call
+	// target tested at split_fingerprint_pc into its workgroup's 64-bit word; 2 = a later pass
+	// returns at entry when its workgroup's word lacks the bit of its own target. The target's
+	// low word and the fingerprint buffer address (low, high) are link constants.
+	uint8_t  split_fingerprint         = 0;
+	uint32_t split_fingerprint_pc      = UINT32_MAX;
+	uint32_t split_fingerprint_target  = 0;
+	uint32_t split_fingerprint_address = 0;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.
@@ -934,6 +943,12 @@ Family GetInstructionFamily(uint32_t word);
 void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Instruction& inst);
 Program DecodeFrontProgram(std::span<const uint32_t> front);
 void DecodeProgram(std::span<const uint32_t> code, Program& program);
+// Decoding code that is not a shader (an operand, family or end it does not know) records the
+// first failure on this thread instead of exiting; each caller takes it after decoding.
+void        RecordDecodeFailure(std::string message);
+bool        HasDecodeFailure();
+std::string TakeDecodeFailure();
+void        ExitOnDecodeFailure();
 bool IsConditionalBranch(Opcode opcode);
 bool IsDirectBranch(Opcode opcode);
 bool IsDsWriteOpcode(Opcode opcode);

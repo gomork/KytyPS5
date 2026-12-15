@@ -51,6 +51,8 @@ public:
 	PipelineCache&      GetPipelineCache() { return m_pipeline_cache; }
 	DescriptorHeap&     GetDescriptorHeap() { return m_descriptor_heap; }
 	ImageHeap&          GetImageHeap() { return m_image_heap; }
+	// Split-pass workgroup fingerprints (ShaderRecompiler::SplitFingerprintAddress); null when off.
+	Buffer*             GetSplitFingerprints() { return m_split_fingerprints.get(); }
 	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
@@ -101,6 +103,7 @@ private:
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
 	std::unique_ptr<Buffer>     m_diag_mesh_counters;
+	std::unique_ptr<Buffer>     m_split_fingerprints;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

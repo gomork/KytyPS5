@@ -7,9 +7,13 @@
 #include "graphics/shader/recompiler/frontend/decode/ScalarAluOps.h"
 #include "graphics/shader/recompiler/frontend/decode/VectorAluOps.h"
 
+#include <cstdio>
+#include <atomic>
 #include <algorithm>
 #include <bit>
 #include <fmt/format.h>
+#include <string>
+#include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Decoder {
 namespace {
@@ -248,7 +252,18 @@ void DecodeScalarSource(uint32_t code, uint32_t pc, Operand& operand) {
 		case 252u: operand.kind = OperandKind::ExecZ; return;
 		case 253u: operand.kind = OperandKind::Scc; return;
 		case 255u: operand.kind = OperandKind::LiteralConstant; return;
-		default: EXIT("unsupported scalar source operand 0x%08x at pc 0x%08x", code, pc);
+		default:
+			// TTMP0-15: trap handler temporaries, which no trap handler here ever sets; read as zero.
+			if (code >= 108u && code <= 123u) {
+				static std::atomic<uint32_t> reported {0};
+				if (reported.fetch_add(1) < 8u)
+					std::fprintf(stderr, "[diag] ttmp%u read as zero at pc 0x%08x\n", code - 108u, pc);
+				operand.kind = OperandKind::Null;
+				return;
+			}
+			RecordDecodeFailure(fmt::format("unsupported scalar source operand 0x{:08x} at pc 0x{:08x}", code, pc));
+			operand.kind = OperandKind::Null;
+			return;
 	}
 }
 
@@ -268,7 +283,10 @@ void DecodeScalarDestination(uint32_t code, uint32_t pc, Operand& operand) {
 		case 125u: operand.kind = OperandKind::Null; return;
 		case 126u: operand.kind = OperandKind::ExecLo; return;
 		case 127u: operand.kind = OperandKind::ExecHi; return;
-		default: EXIT("unsupported scalar destination operand 0x%08x at pc 0x%08x", code, pc);
+		default:
+			RecordDecodeFailure(fmt::format("unsupported scalar destination operand 0x{:08x} at pc 0x{:08x}", code, pc));
+			operand.kind = OperandKind::Null;
+			return;
 	}
 }
 
@@ -362,7 +380,11 @@ void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Inst
 		case Family::MIMG: DecodeMimg(pc, code, word_index, inst); return;
 		case Family::EXP: DecodeExp(pc, code, word_index, inst); return;
 		default:
-			EXIT("unknown RDNA2 instruction family at pc 0x%08x, raw=0x%08x", pc, code[word_index]);
+			RecordDecodeFailure(
+			    fmt::format("unknown RDNA2 instruction family at pc 0x{:08x}, raw=0x{:08x}", pc, code[word_index]));
+			inst.word_count = 1;
+			inst.opcode     = Opcode::UNSUPPORTED;
+			return;
 	}
 }
 
@@ -396,6 +418,7 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 	for (uint32_t word_index = 0; word_index < code.size();) {
 		program.instructions.emplace_back();
 		DecodeInstruction(code, word_index, program.instructions.back());
+		if (HasDecodeFailure()) return; // Not code: the caller reports it.
 
 		const auto& inst = program.instructions.back();
 		program.has_swap_pc |= inst.opcode == Opcode::S_SWAPPC_B64;
@@ -414,7 +437,27 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 		}
 	}
 
-	EXIT("shader decode reached the code boundary before S_ENDPGM");
+	RecordDecodeFailure("shader decode reached the code boundary before S_ENDPGM");
+}
+
+namespace {
+thread_local std::string t_decode_failure;
+} // namespace
+
+void RecordDecodeFailure(std::string message) {
+	if (t_decode_failure.empty()) t_decode_failure = std::move(message);
+}
+
+bool HasDecodeFailure() {
+	return !t_decode_failure.empty();
+}
+
+std::string TakeDecodeFailure() {
+	return std::exchange(t_decode_failure, {});
+}
+
+void ExitOnDecodeFailure() {
+	if (!t_decode_failure.empty()) EXIT("%s", TakeDecodeFailure().c_str());
 }
 
 std::string OperandToString(const Operand& operand) {

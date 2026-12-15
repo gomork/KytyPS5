@@ -9,6 +9,10 @@
 #include "libs/libs.h"
 #include "libs/spatialRenderer.h"
 
+#include <string>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -256,13 +260,25 @@ static AudioOut2Submission& audioout2_submission(const AudioOut2ContextState& co
 }
 
 // Ticks of a sixth of a microsecond: one 48 kHz sample lasts exactly 125 of them.
+// [diag] KYTY_AUDIO_SPEED (0 < speed <= 1) slows the emulated output clock, so audio-synced game
+// logic keeps pace with a slow frame rate. Output to the host device is then not paced by it.
+static double audioout2_speed() {
+	static const double speed = [] {
+		const char* value = std::getenv("KYTY_AUDIO_SPEED");
+		const double parsed = value != nullptr ? std::atof(value) : 1.0;
+		return parsed > 0.0 && parsed < 1.0 ? parsed : 1.0;
+	}();
+	return speed;
+}
+
 static uint64_t audioout2_clock() {
-	return LibKernel::KernelGetProcessTime() * 6;
+	const auto ticks = LibKernel::KernelGetProcessTime() * 6;
+	return audioout2_speed() < 1.0 ? static_cast<uint64_t>(static_cast<double>(ticks) * audioout2_speed()) : ticks;
 }
 
 static uint32_t audioout2_grain_micros(uint32_t grains) {
 	const auto sample_count = (grains == 0 ? 512u : grains);
-	return std::max<uint32_t>((sample_count * 1000000u) / 48000u, 1000u);
+	return std::max<uint32_t>(static_cast<uint32_t>((sample_count * 1000000u) / 48000u / audioout2_speed()), 1000u);
 }
 
 static uint8_t audioout2_data_format_channels(uint32_t data_format) {
@@ -385,6 +401,11 @@ static bool audioout2_context_has_queueable_device(const AudioOut2ContextState& 
 	return false;
 }
 
+// [diag] AudioOut2 call counters, printed with the audio2 line.
+static std::atomic<uint64_t> g_diag_set_calls {0}, g_diag_set_pcm {0}, g_diag_set_null_pcm {0},
+    g_diag_set_errors {0}, g_diag_advance {0}, g_diag_advance_not_ready {0};
+static std::atomic<int> g_diag_set_last_error {0};
+
 static int audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2Submission& out,
                                          bool blocking) {
 	Common::LockGuard submit_lock(out.mutex);
@@ -400,6 +421,54 @@ static int audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2Su
 	uint32_t                                                                count = 0;
 	// A port's PCM covers one grain: the push consumes it, so a port the game stops feeding
 	// falls silent.
+	// [diag] Every 2 s: pushes, PCM bytes and non-zero bytes per port (silence vs. no audio).
+	{
+		struct PortDiag {
+			uint64_t bytes = 0, nonzero = 0;
+		};
+		static std::array<PortDiag, 32>               diag_ports {};
+		static PortDiag                               diag_objects {};
+		static uint64_t                               diag_object_ports_fed = 0;
+		static uint64_t                               diag_pushes = 0;
+		static std::chrono::steady_clock::time_point  diag_last   = std::chrono::steady_clock::now();
+		++diag_pushes;
+		for (size_t i = 0; i < context->ports.size(); ++i) {
+			const auto& pcm  = context->ports[i].pcm_data;
+			auto&       diag = i >= context->max_ports || i >= diag_ports.size() ? diag_objects : diag_ports[i];
+			if (i >= context->max_ports && !pcm.empty()) ++diag_object_ports_fed;
+			diag.bytes += pcm.size();
+			for (const auto byte: pcm) diag.nonzero += byte != 0 ? 1u : 0u;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (now - diag_last > std::chrono::seconds(2)) {
+			std::string text;
+			for (size_t i = 0; i < diag_ports.size(); ++i) {
+				if (diag_ports[i].bytes == 0) continue;
+				text += fmt::format(" p{}={}KB/{:.0f}%", i, diag_ports[i].bytes / 1024,
+				                    100.0 * diag_ports[i].nonzero / diag_ports[i].bytes);
+			}
+			if (diag_objects.bytes != 0) {
+				text += fmt::format(" objects={}KB/{:.0f}% fed={:.1f}/push", diag_objects.bytes / 1024,
+				                    100.0 * diag_objects.nonzero / diag_objects.bytes,
+				                    static_cast<double>(diag_object_ports_fed) / diag_pushes);
+			}
+			std::fprintf(stderr, "[diag] audio2 2s: pushes=%llu ports=%zu (beds %u) grains=%u%s | set=%llu pcm=%llu "
+			             "null_pcm=%llu errors=%llu (last 0x%x) advance=%llu not_ready=%llu\n",
+			             static_cast<unsigned long long>(diag_pushes), context->ports.size(),
+			             static_cast<unsigned>(context->max_ports), context->num_grains,
+			             text.empty() ? " (no PCM)" : text.c_str(),
+			             (unsigned long long)g_diag_set_calls.exchange(0), (unsigned long long)g_diag_set_pcm.exchange(0),
+			             (unsigned long long)g_diag_set_null_pcm.exchange(0),
+			             (unsigned long long)g_diag_set_errors.exchange(0), g_diag_set_last_error.load(),
+			             (unsigned long long)g_diag_advance.exchange(0),
+			             (unsigned long long)g_diag_advance_not_ready.exchange(0));
+			diag_ports            = {};
+			diag_objects          = {};
+			diag_object_ports_fed = 0;
+			diag_pushes = 0;
+			diag_last   = now;
+		}
+	}
 	for (size_t i = 0; i < context->ports.size(); ++i) {
 		auto& state = context->ports[i];
 		if (i >= context->max_ports) {
@@ -564,6 +633,7 @@ int KYTY_SYSV_ABI AudioOut2ContextSetAttributes(AudioOut2ContextHandle    ctx,
 
 // Advance reserves a grain. A full queue changes nothing and keeps the port attributes locked.
 int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
+	g_diag_advance.fetch_add(1, std::memory_order_relaxed);
 	Common::LockGuard lock(g_audioout2_state_mutex);
 	auto*             state = audioout2_find_context_locked(ctx);
 	if (state == nullptr) {
@@ -571,6 +641,7 @@ int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 	}
 	audioout2_update_context_locked(state);
 	if (state->queued + state->reserved >= state->queue_depth) {
+		g_diag_advance_not_ready.fetch_add(1, std::memory_order_relaxed);
 		return AUDIO_OUT2_ERROR_NOT_READY;
 	}
 	state->reserved++;
@@ -596,7 +667,8 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 	// one carrying PCM to a real device, so the model keeps an entry free for it.
 	const auto reserved = std::exchange(state->reserved, 0u);
 	if (reserved != 0) {
-		const bool device_paced = blocking != 0 && audioout2_context_has_queueable_device(*state);
+		const bool device_paced =
+		    blocking != 0 && audioout2_speed() >= 1.0 && audioout2_context_has_queueable_device(*state);
 		state->queued =
 		    std::min(state->queued + reserved, state->queue_depth - (device_paced ? 1u : 0u));
 	}
@@ -604,7 +676,7 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 	const auto sleep_micros = audioout2_grain_micros(state->num_grains);
 	g_audioout2_state_mutex.Unlock();
 	if (reserved != 0) {
-		const int result = audioout2_queue_context_audio(ctx, submission, blocking != 0);
+		const int result = audioout2_queue_context_audio(ctx, submission, blocking != 0 && audioout2_speed() >= 1.0);
 		if (result != OK) return result;
 	}
 
@@ -758,8 +830,31 @@ int KYTY_SYSV_ABI AudioOut2PortDestroy(AudioOut2PortHandle port) {
 	return OK;
 }
 
+static int AudioOut2PortSetAttributesImpl(AudioOut2PortHandle port, const AudioOut2Attribute* attributes,
+                                          uint32_t num);
+
 int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
                                              const AudioOut2Attribute* attributes, uint32_t num) {
+	g_diag_set_calls.fetch_add(1, std::memory_order_relaxed);
+	for (uint32_t i = 0; attributes != nullptr && i < num; ++i) {
+		if (attributes[i].attribute_id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM) continue;
+		g_diag_set_pcm.fetch_add(1, std::memory_order_relaxed);
+		AudioOut2Pcm pcm {};
+		if (attributes[i].value != nullptr && attributes[i].value_size >= sizeof(pcm)) {
+			std::memcpy(&pcm, attributes[i].value, sizeof(pcm));
+			if (pcm.data == nullptr) g_diag_set_null_pcm.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	const int result = AudioOut2PortSetAttributesImpl(port, attributes, num);
+	if (result != OK) {
+		g_diag_set_errors.fetch_add(1, std::memory_order_relaxed);
+		g_diag_set_last_error.store(result, std::memory_order_relaxed);
+	}
+	return result;
+}
+
+static int AudioOut2PortSetAttributesImpl(AudioOut2PortHandle port, const AudioOut2Attribute* attributes,
+                                          uint32_t num) {
 	if (num != 0 && attributes == nullptr) {
 		return AUDIO_OUT2_ERROR_INVALID_PARAM;
 	}

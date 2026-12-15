@@ -93,8 +93,9 @@ private:
 		std::unique_ptr<Buffer>      buffer;
 		size_t                       dirty_begin   = 0; // Slots to upload.
 		size_t                       dirty_end     = 0;
-		size_t                       changed_begin = 0; // Table bytes changed since it was probed.
-		size_t                       changed_end   = 0;
+		// Table byte ranges changed since it was probed. Writes land scattered over a large table,
+		// so one span over them would re-probe the whole table.
+		std::vector<std::pair<size_t, size_t>> changed;
 	};
 
 	struct Memory {

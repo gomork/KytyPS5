@@ -1,3 +1,5 @@
+#include <atomic>
+#include <cstdio>
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #if defined(__clang__)
@@ -60,10 +62,17 @@ void GraphicContext::DestroyAllocator() {
 	allocator = nullptr;
 }
 
+// [diag] Images alive and their bytes, for the periodic memory report.
+static std::atomic<int64_t> g_diag_live_images {0};
+static std::atomic<int64_t> g_diag_live_image_bytes {0};
+
 void GraphicContext::LogMemoryBudget() const {
 	if (allocator == nullptr || physical_device == nullptr) {
 		return;
 	}
+	std::fprintf(stderr, "[diag] memory: %lld images alive, %.2f GB\n",
+	             static_cast<long long>(g_diag_live_images.load()),
+	             static_cast<double>(g_diag_live_image_bytes.load()) / (1024.0 * 1024.0 * 1024.0));
 
 	const auto& properties = physical_device_memory_properties;
 	VmaBudget   budgets[VK_MAX_MEMORY_HEAPS] {};
@@ -74,6 +83,10 @@ void GraphicContext::LogMemoryBudget() const {
 		     i, static_cast<uint64_t>(budgets[i].usage), static_cast<uint64_t>(budgets[i].budget),
 		     static_cast<uint64_t>(budgets[i].statistics.allocationBytes),
 		     static_cast<uint64_t>(budgets[i].statistics.blockBytes));
+		std::fprintf(stderr, "[diag] VMA heap %u: usage %.2f GB, budget %.2f GB, allocations %.2f GB, blocks %.2f GB\n",
+		             i, budgets[i].usage / 1073741824.0, budgets[i].budget / 1073741824.0,
+		             budgets[i].statistics.allocationBytes / 1073741824.0,
+		             budgets[i].statistics.blockBytes / 1073741824.0);
 	}
 }
 
@@ -160,8 +173,30 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
+		std::fprintf(stderr, "[diag] image allocation failed within the budget: %s\n", vk::to_string(result).c_str());
 		LogMemoryBudget();
-		return false;
+		// The budget is the driver's estimate and drops while other programs use video memory;
+		// past it Windows pages memory instead of failing. Retry without the limit.
+		alloc_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		native_image = VK_NULL_HANDLE;
+		image.allocation = nullptr;
+		const auto retry = static_cast<vk::Result>(
+		    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+		                   &alloc_info, &native_image, &image.allocation, nullptr));
+		image.image = native_image;
+		if (retry != vk::Result::eSuccess) {
+			std::fprintf(stderr, "[diag] image allocation failed past the budget too: %s\n", vk::to_string(retry).c_str());
+			image.image = nullptr;
+			image.allocation = nullptr;
+			return false;
+		}
+	}
+	{
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &info);
+		g_diag_live_image_bytes += static_cast<int64_t>(info.size);
+		static std::atomic<uint32_t> created {0};
+		if ((++g_diag_live_images, created.fetch_add(1) % 256u == 255u)) LogMemoryBudget();
 	}
 
 	image.format     = image_info.format;
@@ -182,6 +217,12 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
+	{
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &info);
+		g_diag_live_image_bytes -= static_cast<int64_t>(info.size);
+		--g_diag_live_images;
+	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;

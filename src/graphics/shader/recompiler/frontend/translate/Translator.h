@@ -44,6 +44,9 @@ public:
 	// S_CMP_EQ_U32 src0 against the user-data dword `value_reg` (a link constant) in place of
 	// its literal.
 	void TranslateLinkCompare(const Decoder::Instruction& inst, IR::ScalarReg value_reg);
+	// Split pass 0: ORs the bit of the call target tested by `inst` (its src0) into the workgroup
+	// fingerprint at the buffer address held in user data `address_reg` (low) and the next.
+	void EmitSplitFingerprintRecord(const Decoder::Instruction& inst, IR::ScalarReg address_reg);
 	// [diag] Execution probe `index`, recording register `reg`: an SGPR number, or 1000 vcc_lo,
 	// 1001 scc, 1002 m0, 1003 exec_lo.
 	void EmitDiagProbe(uint32_t index, uint32_t reg = 3u);

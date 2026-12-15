@@ -19,6 +19,12 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <functional>
+#include <fmt/format.h>
+#include <map>
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_map>
 #include <array>
 #include <bit>
 #include <cinttypes>
@@ -214,9 +220,169 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
+// [diag] image creation sites and superseded-eviction outcomes.
+static std::array<uint64_t, 8> g_diag_insert_sites {};
+static std::array<uint64_t, 8> g_diag_supersede {}; // calls, below pressure, same-address, freed, heap, bound, gpu, depth
+
+void TextureCache::FreeSupersededImages(uint64_t address, ImageId id) {
+	++g_diag_supersede[0];
+	if (m_total_used_memory < m_pressure_gc_memory) ++g_diag_supersede[1];
+	// Under memory pressure, older images at the same address whose contents are already dead
+	// leave at once: dynamic resolution and transient render-target pools recreate targets at
+	// one address in many sizes, and during a load the garbage collector's age rule never frees
+	// them. An image a heap selects, a bound one, or one holding GPU writes not yet overwritten
+	// stays; deletion itself waits for the GPU (DeleteImage defers the destruction).
+	if (m_total_used_memory < m_pressure_gc_memory) return;
+	{
+		std::vector<ImageId> superseded;
+		ForEachPage(address, 1, [&](uint64_t page) {
+			for (const auto& entry: m_image_page_table[page].entries) {
+				if (entry.id == id || entry.address != address) continue;
+				const auto& old = m_slot_images[entry.id];
+				++g_diag_supersede[2];
+				if (old.heap_refs.load(std::memory_order_relaxed) != 0u) ++g_diag_supersede[4];
+				else if (IsBoundNow(old)) ++g_diag_supersede[5];
+				else if (old.IsGpuModified() && !old.IsDefinitelyCpuDirty()) ++g_diag_supersede[6];
+				else if (old.depth_id || !old.stencil_ids.empty()) ++g_diag_supersede[7];
+				if (!old.registered || old.depth_id || !old.stencil_ids.empty() ||
+				    old.heap_refs.load(std::memory_order_relaxed) != 0u || IsBoundNow(old) ||
+				    (old.IsGpuModified() && !old.IsDefinitelyCpuDirty()))
+					continue;
+				if (std::ranges::find(superseded, entry.id) == superseded.end()) superseded.push_back(entry.id);
+			}
+		});
+		// No dead image at this address: during a load every image carries the current GC tick, so
+		// the age rule frees nothing. Free the least recently used images that can be recreated
+		// from guest memory (no GPU writes pending, not selected by a heap, not bound, not found
+		// just now), a few per new image, until memory is below the pressure line again.
+		if (superseded.empty()) {
+			constexpr size_t PerInsert = 16;
+			uint64_t         freed     = 0;
+			m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId candidate) {
+				if (candidate == id) return false;
+				const auto* old = m_slot_images.try_get(candidate);
+				if (old == nullptr || !old->registered || old->depth_id || !old->stencil_ids.empty() ||
+				    old->heap_refs.load(std::memory_order_relaxed) != 0u || IsBoundNow(*old) ||
+				    old->IsGpuModified() || old->IsBufferModified() ||
+				    std::ranges::find(m_recent_serials, old->serial) != m_recent_serials.end())
+					return false;
+				superseded.push_back(candidate);
+				freed += old->AccountedSize();
+				return superseded.size() >= PerInsert ||
+				       m_total_used_memory - std::min(freed, m_total_used_memory) < m_pressure_gc_memory;
+			});
+		}
+		static uint64_t diag_evicted = 0;
+		for (const auto old: superseded) {
+			++g_diag_supersede[3];
+			FreeImage(old);
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+			if (++diag_evicted % 256u == 1u) {
+				std::fprintf(stderr, "[diag] texture cache: %llu superseded images freed under pressure\n",
+				             static_cast<unsigned long long>(diag_evicted));
+			}
+		}
+	}
+}
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
+	// [diag] Every 1024 insertions: what the live images are.
+	static uint64_t diag_inserts = 0;
+	if (++diag_inserts % 1024u == 0u) {
+		size_t   live = 0, registered = 0, heap_pinned = 0, young = 0;
+		uint64_t bytes = 0, unregistered_bytes = 0;
+		std::unordered_map<uint64_t, uint32_t> per_address;
+		m_slot_images.ForEach([&](ImageId, const Image& image) {
+			++live;
+			bytes += image.AccountedSize();
+			if (image.registered) {
+				++registered;
+				++per_address[image.info.data.address];
+			} else {
+				unregistered_bytes += image.AccountedSize();
+			}
+			if (image.heap_refs.load(std::memory_order_relaxed) != 0u) ++heap_pinned;
+			if (m_gc_tick - image.tick_accessed_last < 160u) ++young;
+		});
+		// [diag] Live image memory by tile mode, heap pinning and format (top 8 by bytes).
+		{
+			std::map<uint32_t, std::pair<uint64_t, uint64_t>> by_tile, by_format;
+			uint64_t pinned_bytes = 0, bound_bytes = 0, stale_flag_bytes = 0;
+			m_slot_images.ForEach([&](ImageId, const Image& image) {
+				if (!image.registered) return;
+				const auto bytes = image.AccountedSize();
+				auto& t = by_tile[static_cast<uint32_t>(image.info.tile_mode)];
+				t.first++; t.second += bytes;
+				auto& f = by_format[static_cast<uint32_t>(image.info.pixel_format)];
+				f.first++; f.second += bytes;
+				if (image.heap_refs.load(std::memory_order_relaxed) != 0u) pinned_bytes += bytes;
+				if (IsBoundNow(image)) bound_bytes += bytes;
+				else if (image.binding.is_bound || image.binding.is_target) stale_flag_bytes += bytes;
+			});
+			std::string tiles, formats;
+			for (const auto& [mode, v]: by_tile) tiles += fmt::format(" tile{}={}/{:.2f}GB", mode, v.first, v.second / 1073741824.0);
+			std::vector<std::pair<uint64_t, uint32_t>> order;
+			for (const auto& [format, v]: by_format) order.emplace_back(v.second, format);
+			std::ranges::sort(order, std::greater {});
+			for (size_t i = 0; i < std::min<size_t>(order.size(), 8u); ++i)
+				formats += fmt::format(" fmt{}={}/{:.2f}GB", order[i].second, by_format[order[i].second].first,
+				                       order[i].first / 1073741824.0);
+			std::fprintf(stderr, "[diag] texture cache memory: heap-pinned %.2f GB, bound %.2f GB, stale bound flag %.2f GB |%s |%s\n",
+			             pinned_bytes / 1073741824.0, bound_bytes / 1073741824.0, stale_flag_bytes / 1073741824.0,
+			             tiles.c_str(), formats.c_str());
+		}
+		size_t   shared_addresses = 0, shared_images = 0;
+		uint64_t worst_address = 0;
+		uint32_t worst_count   = 0;
+		for (const auto& [address, count]: per_address) {
+			if (count > 1u) {
+				++shared_addresses;
+				shared_images += count;
+			}
+			if (count > worst_count) {
+				worst_count   = count;
+				worst_address = address;
+			}
+		}
+		if (worst_count >= 4u) {
+			std::fprintf(stderr, "[diag] texture cache: %u images at 0x%llx:\n", worst_count,
+			             static_cast<unsigned long long>(worst_address));
+			uint32_t shown = 0;
+			m_slot_images.ForEach([&](ImageId, const Image& image) {
+				if (!image.registered || image.info.data.address != worst_address || shown++ >= 16u) return;
+				std::fprintf(stderr,
+				             "[diag]   %ux%ux%u layers=%u levels=%u format=%d tiled=%d size=0x%llx heap_refs=%u "
+				             "last used tick %llu cpu_dirty=%d gpu_modified=%d\n",
+				             image.info.extent.width, image.info.extent.height, image.info.extent.depth,
+				             image.info.resources.layers, image.info.resources.levels,
+				             static_cast<int>(image.info.pixel_format), image.info.IsTiled() ? 1 : 0,
+				             static_cast<unsigned long long>(image.info.data.size),
+				             image.heap_refs.load(std::memory_order_relaxed),
+				             static_cast<unsigned long long>(image.tick_accessed_last),
+				             image.IsDefinitelyCpuDirty() ? 1 : 0, image.IsGpuModified() ? 1 : 0);
+			});
+		}
+		std::fprintf(stderr,
+		             "[diag] texture cache: inserts by site replace=%llu expand=%llu association=%llu find=%llu | "
+		             "supersede checks=%llu below_pressure=%llu same_address=%llu freed=%llu kept: heap=%llu bound=%llu "
+		             "gpu=%llu depth=%llu | pressure at %.2f GB\n",
+		             (unsigned long long)g_diag_insert_sites[0], (unsigned long long)g_diag_insert_sites[1],
+		             (unsigned long long)g_diag_insert_sites[2], (unsigned long long)g_diag_insert_sites[3],
+		             (unsigned long long)g_diag_supersede[0], (unsigned long long)g_diag_supersede[1],
+		             (unsigned long long)g_diag_supersede[2], (unsigned long long)g_diag_supersede[3],
+		             (unsigned long long)g_diag_supersede[4], (unsigned long long)g_diag_supersede[5],
+		             (unsigned long long)g_diag_supersede[6], (unsigned long long)g_diag_supersede[7],
+		             m_pressure_gc_memory / 1073741824.0);
+		std::fprintf(stderr,
+		             "[diag] texture cache: %zu images (%.2f GB), registered %zu, unregistered %.2f GB, "
+		             "heap-pinned %zu, used in last 160 ticks %zu, gc tick %llu, addresses with >1 image %zu "
+		             "(%zu images), tracked %.2f GB\n",
+		             live, bytes / 1073741824.0, registered, unregistered_bytes / 1073741824.0, heap_pinned, young,
+		             static_cast<unsigned long long>(m_gc_tick), shared_addresses, shared_images,
+		             m_total_used_memory / 1073741824.0);
+	}
 	return id;
 }
 
@@ -236,6 +402,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	});
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+	NoteRecent(image);
 	m_resolve_cache.Invalidate();
 	m_total_used_memory += image.AccountedSize();
 }
@@ -297,6 +464,7 @@ void TextureCache::FreeImage(ImageId id) {
 }
 
 void TextureCache::TouchImage(Image& image) {
+	NoteRecent(image);
 	if (image.registered) {
 		m_lru_cache.Touch(image.lru_id, m_gc_tick);
 	}
@@ -416,9 +584,24 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	const auto& info   = image.info;
 	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
 	                     info.extent.depth * info.resources.layers;
-	if (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
+	// [diag] KYTY_TILED_READBACK_TEXELS overrides the size limit; skipped kinds are logged once.
+	static const uint64_t tiled_limit = [] {
+		const char* value = std::getenv("KYTY_TILED_READBACK_TEXELS");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : SmallTiledReadbackTexels;
+	}();
+	if (info.IsTiled() ? m_readback_tiled_images && texels <= tiled_limit
 	                   : m_readback_linear_images) {
 		m_download_images.insert(id);
+	} else if (info.IsTiled() && m_readback_tiled_images) {
+		static std::unordered_map<uint64_t, uint32_t> skipped;
+		const uint64_t key = (uint64_t {info.extent.width} << 40) ^ (uint64_t {info.extent.height} << 20) ^
+		                     (static_cast<uint64_t>(info.pixel_format) << 4) ^ info.resources.layers;
+		if (++skipped[key] == 1u && skipped.size() <= 200u) {
+			std::fprintf(stderr, "[diag] tiled GPU-written image not read back: %ux%ux%u layers=%u levels=%u format=%d addr=0x%llx\n",
+			             info.extent.width, info.extent.height, info.extent.depth, info.resources.layers,
+			             info.resources.levels, static_cast<int>(info.pixel_format),
+			             static_cast<unsigned long long>(info.data.address));
+		}
 	}
 }
 
@@ -688,6 +871,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	}
 	info.htile_initial_clear  = false;
 	const auto replacement_id = InsertImage(info);
+	++g_diag_insert_sites[0];
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
 	if (cached.binding.is_bound || cached.binding.is_target) {
@@ -915,6 +1099,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
 		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
+		if (IsBoundNow(cached)) m_slot_images[merged_id].bind_epoch = m_bind_epoch;
 		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(view.mip),
 		             static_cast<uint32_t>(view.layer));
 		FreeImage(cached_id);
@@ -929,6 +1114,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	RefreshCopySource(source_id);
 	const auto expanded_id = InsertImage(info);
+	++g_diag_insert_sites[1];
 	auto&      source      = m_slot_images[source_id];
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
@@ -1273,6 +1459,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		info.data   = stencil;
 		info.extent = depth.info.extent;
 		association = InsertImage(info);
+		++g_diag_insert_sites[2];
 	}
 	auto& record = m_slot_images[association];
 	TouchImage(record);
@@ -1413,6 +1600,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		if (!result) {
 			result         = InsertImage(desc.info);
+			++g_diag_insert_sites[3];
+			FreeSupersededImages(desc.info.data.address, result);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {

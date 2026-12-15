@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include "common/logging/log.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include <algorithm>
 #include <atomic>
@@ -762,6 +763,78 @@ uint32_t EmitGetUserData(EmitterState& state, IR::ScalarReg reg) {
 	} else {
 		return EmitShaderDataDwordLoad(state, dword);
 	}
+}
+
+// The workgroup's fingerprint word holding the bit of `target`, as a physical pointer, the bit's mask, and
+// whether the buffer is set and the workgroup has a word (larger dispatches are never skipped).
+struct SplitFingerprintWord {
+	uint32_t pointer = 0, mask = 0, valid = 0;
+};
+
+static SplitFingerprintWord EmitSplitFingerprintWord(EmitterState& state, uint32_t address_low,
+                                                     uint32_t address_high, uint32_t target) {
+	const auto group_x = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
+	const auto group_y = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 1);
+	const auto group_z = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 2);
+	const auto count_x = EmitInputComponentU32(state, IR::StageInputKind::NumWorkgroups, 0);
+	const auto count_y = EmitInputComponentU32(state, IR::StageInputKind::NumWorkgroups, 1);
+	const auto row     = EmitAddU32(state, group_y, EmitBinaryU32(state, spv::OpIMul, group_z, count_y));
+	const auto linear  = EmitAddU32(state, group_x, EmitBinaryU32(state, spv::OpIMul, row, count_x));
+	// Functions are 256-byte aligned: bits 8..13 of the low word spread them over the 64 bits.
+	const auto bit  = EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                                EmitBinaryU32(state, spv::OpShiftRightLogical, target, ConstantU32(state, 8)),
+	                                ConstantU32(state, 63));
+	const auto word = EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, linear, ConstantU32(state, 1)),
+	                             EmitBinaryU32(state, spv::OpShiftRightLogical, bit, ConstantU32(state, 5)));
+	SplitFingerprintWord result;
+	result.mask = EmitBinaryU32(state, spv::OpShiftLeftLogical, ConstantU32(state, 1),
+	                            EmitBinaryU32(state, spv::OpBitwiseAnd, bit, ConstantU32(state, 31)));
+	const auto base    = PackU64(state, address_low, address_high);
+	const auto offset  = Unary(state, spv::OpUConvert, TypeU64(state),
+	                           EmitBinaryU32(state, spv::OpShiftLeftLogical, word, ConstantU32(state, 2)));
+	const auto address = Binary(state, spv::OpIAdd, TypeU64(state), base, offset);
+	result.pointer     = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
+	const auto set     = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                            EmitBinaryU32(state, spv::OpBitwiseOr, address_low, address_high), ConstantU32(state, 0));
+	const auto fits    = Binary(state, spv::OpULessThan, TypeBool(state), linear,
+	                            ConstantU32(state, SplitFingerprintWorkgroups));
+	result.valid       = Binary(state, spv::OpLogicalAnd, TypeBool(state), set, fits);
+	return result;
+}
+
+void EmitSplitFingerprintRecord(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	static std::atomic<uint32_t> diag_fp {0};
+	if (diag_fp.fetch_add(1) < 4u) std::fprintf(stderr, "[diag] fingerprint record atomic emitted\n");
+	const auto word  = EmitSplitFingerprintWord(state, ctx.Arg(inst, 1), ctx.Arg(inst, 2), ctx.Arg(inst, 0));
+	EmitIfCondition(state, word.valid, [&] {
+		state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(), word.pointer,
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0), word.mask);
+	});
+}
+
+void EmitSplitFingerprintCheck(EmitterState& state) {
+	const auto& program  = state.program;
+	const auto  high_reg = static_cast<IR::ScalarReg>(static_cast<uint32_t>(program.split_fingerprint_address) + 1u);
+	const auto  word     = EmitSplitFingerprintWord(state, EmitGetUserData(state, program.split_fingerprint_address),
+	                                                EmitGetUserData(state, high_reg),
+	                                                EmitGetUserData(state, program.split_fingerprint_target));
+	// An unset buffer or an oversized dispatch reads as "every target present".
+	const auto bits = EmitValueOrDefaultIfCondition(state, word.valid, TypeU32(state), ConstantU32(state, ~0u), [&] {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, word.pointer,
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0));
+		return value;
+	});
+	const auto skip = Binary(state, spv::OpIEqual, TypeBool(state),
+	                         EmitBinaryU32(state, spv::OpBitwiseAnd, bits, word.mask), ConstantU32(state, 0));
+	const auto return_label = state.builder.AllocateId();
+	const auto body_label   = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, body_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, skip, return_label, body_label);
+	EmitLabel(state, return_label);
+	state.builder.AddFunction(spv::OpReturn);
+	EmitLabel(state, body_label);
 }
 
 uint32_t EmitGetBuiltin(ValueEmitContext& ctx, IR::Value kind, IR::Value index) {

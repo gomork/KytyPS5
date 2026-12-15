@@ -442,6 +442,7 @@ Frontend::EmbeddedFetchPlan DetectEmbeddedVertexFetch(
 Decoder::Program DecodeFusedProgram(std::span<const uint32_t> front, std::span<const uint32_t> back,
                                     std::vector<uint32_t>& joined_code) {
 	EXIT_IF(back.empty());
+	Decoder::ExitOnDecodeFailure();
 	auto       result      = Decoder::DecodeFrontProgram(front);
 	const auto front_words = static_cast<uint32_t>(result.code.size());
 	joined_code.assign(result.code.begin(), result.code.end());
@@ -453,6 +454,7 @@ Decoder::Program DecodeFusedProgram(std::span<const uint32_t> front, std::span<c
 	Decoder::DecodeInstruction(joined_code, front_words - 1u, result.instructions.back());
 	Decoder::Program back_program;
 	Decoder::DecodeProgram(back, back_program);
+	Decoder::ExitOnDecodeFailure();
 	result.has_swap_pc |= back_program.has_swap_pc;
 	const auto back_pc = front_words * sizeof(uint32_t);
 	for (auto& inst: back_program.instructions) {
@@ -488,11 +490,14 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 		source.decoded = DecodeFusedProgram(code, options.back_code, source.code);
 	} else if (options.stage == ShaderType::Local) {
 		source.decoded = Decoder::DecodeFrontProgram(code);
+		Decoder::ExitOnDecodeFailure();
 		auto& handoff = source.decoded.instructions.back();
 		handoff.opcode = Decoder::Opcode::S_ENDPGM;
 		handoff.src_count = 0;
 	} else {
 		Decoder::DecodeProgram(code, source.decoded);
+		// Code that is not a shader: the pipeline cache skips a compute dispatch on it.
+		if (Decoder::HasDecodeFailure()) return source;
 	}
 	if (source.decoded.has_swap_pc) {
 		PrepareCallTargets(source, options);
@@ -504,6 +509,7 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 
 TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOptions& options) {
 	auto source = PrepareShaderSource(code, options);
+	Decoder::ExitOnDecodeFailure();
 	return TranslateProgram(source.decoded, options);
 }
 

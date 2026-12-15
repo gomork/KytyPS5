@@ -222,6 +222,10 @@ uint32_t              EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Ins
 uint32_t              EmitGetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitGetUserData(EmitterState& state, IR::ScalarReg reg);
+void                  EmitSplitFingerprintRecord(ValueEmitContext& ctx, const IR::Inst& inst);
+// Split pass > 0 (Program::split_fingerprint == 2): returns from the entry point when the
+// workgroup's fingerprint lacks this pass's target. Emitted before the function body.
+void                  EmitSplitFingerprintCheck(EmitterState& state);
 uint32_t              EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitGetBuiltin(ValueEmitContext& ctx, IR::Value kind, IR::Value index);
 uint32_t              EmitUndefU1(EmitterState& state, const IR::Inst& inst);

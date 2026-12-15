@@ -18,11 +18,22 @@
 #include <memory>
 #include <iterator>
 #include <xxhash.h>
+#include <chrono>
+#include <cstdio>
 
 namespace Libs::Graphics {
 namespace {
 
 namespace IR = ShaderRecompiler::IR;
+
+// [diag] image heap counters, printed every 2 s.
+struct HeapDiag {
+	uint64_t acquires = 0, new_views = 0, new_view_probes = 0, change_probes = 0, resizes = 0,
+	         moves = 0, refreshes = 0, gpu_dirty = 0, refresh_words = 0, changed_words = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+thread_local HeapDiag g_heap_diag;
+thread_local bool     g_heap_diag_new_view = false;
 
 // Smaller tables leave after one idle frame, larger ones after LargeTableIdleFrames.
 constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
@@ -147,6 +158,29 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	    ((request.base | request.first | request.step) & 3u) != 0u) {
 		return false;
 	}
+	{
+		auto& d = g_heap_diag;
+		++d.acquires;
+		const auto now = std::chrono::steady_clock::now();
+		if (now - d.last > std::chrono::seconds(2)) {
+			size_t views = 0, bytes = 0;
+			for (const auto& m: m_memories) {
+				views += m->views.size();
+				bytes += m->size;
+			}
+			std::fprintf(stderr,
+			             "[diag] image heap 2s: acquires=%llu new views=%llu (probes %llu) change probes=%llu "
+			             "resizes=%llu moves=%llu refreshes=%llu gpu_dirty=%llu reread words=%llu changed words=%llu | "
+			             "tables=%zu views=%zu table bytes=%zu elements=%zu\n",
+			             (unsigned long long)d.acquires, (unsigned long long)d.new_views,
+			             (unsigned long long)d.new_view_probes, (unsigned long long)d.change_probes,
+			             (unsigned long long)d.resizes, (unsigned long long)d.moves, (unsigned long long)d.refreshes,
+			             (unsigned long long)d.gpu_dirty, (unsigned long long)d.refresh_words,
+			             (unsigned long long)d.changed_words, m_memories.size(), views, bytes, m_elements.size());
+			d      = {};
+			d.last = now;
+		}
+	}
 	auto memory = std::ranges::find_if(
 	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
 	// A table follows its descriptor's size, as the first program of a draw acquires it.
@@ -159,7 +193,9 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 				return candidate->size == size && candidate->idle != 0u &&
 				       candidate->draw <= m_suspend_draw && candidate->dead.empty();
 			});
+			if (memory != m_memories.end()) ++g_heap_diag.moves;
 		}
+		++g_heap_diag.resizes;
 		if (memory == m_memories.end()) {
 			std::scoped_lock lock {m_mutex};
 			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
@@ -169,6 +205,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	// A draw refreshes a table and a view takes its changes once, so all programs of the draw see
 	// one snapshot and one set of kinds.
 	if ((*memory)->draw != m_draw) {
+		++g_heap_diag.refreshes;
 		if (!Refresh(**memory)) return false;
 		(*memory)->draw = m_draw;
 	}
@@ -193,15 +230,31 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		                                                  .root    = root});
 		created->slots.resize(bytes / 4u + 1u);
 		created->buffer = SlotBuffer(m_context, bytes);
+		++g_heap_diag.new_views;
+		g_heap_diag_new_view = true;
 		UpdateProbes(*created, 0u, bytes);
+		g_heap_diag_new_view = false;
 		// The first upload also clears the slots no probe selects.
 		created->dirty_begin = 0;
 		created->dirty_end   = created->slots.size();
 		view = views.insert(views.end(), std::move(created));
 	} else {
 		// Empty after the first acquire in a draw, since the table refreshes once per draw.
-		UpdateProbes(**view, (*view)->changed_begin, (*view)->changed_end);
-		(*view)->changed_begin = (*view)->changed_end = 0;
+		auto& changed = (*view)->changed;
+		if (!changed.empty()) {
+			std::ranges::sort(changed);
+			size_t begin = changed.front().first;
+			size_t end   = changed.front().second;
+			for (const auto& [first, last]: changed) {
+				if (first > end) {
+					UpdateProbes(**view, begin, end);
+					begin = first;
+				}
+				end = std::max(end, last);
+			}
+			UpdateProbes(**view, begin, end);
+			changed.clear();
+		}
 	}
 	if (std::ranges::find(m_active, view->get()) == m_active.end()) m_active.push_back(view->get());
 	const auto& selected = **view;
@@ -229,6 +282,7 @@ bool ImageHeap::Refresh(Memory& memory) {
 		    });
 	}
 	if (gpu_dirty) m_runs.assign(1u, {0u, pages});
+	g_heap_diag.gpu_dirty += gpu_dirty ? 1u : 0u;
 	for (size_t run = 0; run < m_runs.size(); ++run) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);
@@ -242,15 +296,34 @@ bool ImageHeap::Refresh(Memory& memory) {
 		}
 		const auto words = std::span(memory.words).subspan((address - memory.base) / 4u,
 		                                                   m_scratch.size());
-		size_t     first = 0;
-		size_t     last  = words.size();
-		while (first < last && words[first] == m_scratch[first]) ++first;
-		while (first < last && words[last - 1u] == m_scratch[last - 1u]) --last;
-		if (first == last) continue;
-		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
-		const auto offset = address - memory.base;
-		for (auto& view: memory.views) {
-			Widen(view->changed_begin, view->changed_end, offset + first * 4u, offset + last * 4u);
+		g_heap_diag.refresh_words += words.size();
+		// Each run of changed words, joined across short gaps, re-probes only its descriptors.
+		constexpr size_t MergeGap = 16;      // Words: two descriptors.
+		constexpr size_t MaxRanges = 4096;   // Per view; beyond it, one span.
+		const auto       offset = address - memory.base;
+		for (size_t first = 0; first < words.size();) {
+			if (words[first] == m_scratch[first]) {
+				++first;
+				continue;
+			}
+			size_t last = first + 1u;
+			for (size_t word = last; word < words.size() && word - last < MergeGap; ++word) {
+				if (words[word] != m_scratch[word]) last = word + 1u;
+			}
+			g_heap_diag.changed_words += last - first;
+			std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
+			for (auto& view: memory.views) {
+				auto& changed = view->changed;
+				if (changed.size() >= MaxRanges) {
+					size_t begin = offset + first * 4u;
+					size_t end   = offset + last * 4u;
+					for (const auto& [b, e]: changed) Widen(begin, end, b, e);
+					changed.assign(1u, {begin, end});
+				} else {
+					changed.emplace_back(offset + first * 4u, offset + last * 4u);
+				}
+			}
+			first = last;
 		}
 	}
 	return true;
@@ -302,6 +375,7 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 }
 
 void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
+	++(g_heap_diag_new_view ? g_heap_diag.new_view_probes : g_heap_diag.change_probes);
 	const auto& words   = view.memory.words;
 	const auto  offset  = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
 	Key         key {.value = {.dword_count = 8u}, .dimension = view.root.dimension, .r128 = view.root.r128};

@@ -496,11 +496,22 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		static std::atomic<uint32_t> diag_compute_pipelines {0};
 		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 		    std::chrono::steady_clock::now().time_since_epoch()).count();
-		std::fprintf(stderr, "[diag] cs #%u shader=0x%016llx wave=%u t=%lld ms %s driver=%lld ms\n",
+		uint64_t layout_hash = 0xcbf29ce484222325ull;
+		for (const auto& binding: descriptor_bindings) {
+			for (const uint64_t value: {uint64_t {binding.binding}, static_cast<uint64_t>(binding.descriptorType),
+			                            uint64_t {binding.descriptorCount}}) {
+				layout_hash = (layout_hash ^ value) * 0x100000001b3ull;
+			}
+		}
+		std::fprintf(stderr,
+		             "[diag] cs #%u shader=0x%016llx wave=%u t=%lld ms %s driver=%lld ms spirv=%016llx layout=%016llx "
+		             "pass=0x%llx\n",
 		             diag_compute_pipelines.fetch_add(1) + 1u,
 		             static_cast<unsigned long long>(module.info.shader_hash),
 		             static_cast<unsigned>(wave_size), static_cast<long long>(elapsed_ms),
-		             result == vk::Result::eSuccess ? "ok" : "FAILED", static_cast<long long>(diag_driver_ms));
+		             result == vk::Result::eSuccess ? "ok" : "FAILED", static_cast<long long>(diag_driver_ms),
+		             static_cast<unsigned long long>(module.diag_spirv_hash), static_cast<unsigned long long>(layout_hash),
+		             static_cast<unsigned long long>(module.diag_split_target));
 		std::fflush(stderr);
 	}
 	if (result != vk::Result::eSuccess) {

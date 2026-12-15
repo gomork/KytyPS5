@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
@@ -275,6 +276,11 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	} else {
 		access.byte_offset = state.memory_byte_offsets[static_index];
 		access.length      = state.memory_byte_sizes[static_index];
+		const auto track   = state.program.bindings.write_track_dword;
+		if (state.program.info.buffers.at(mem.resource).track_writes && track != IR::PushData::NoStart) {
+			access.track_base = PackU64(state, EmitShaderDataDwordLoad(state, track + 2u + 2u * static_index),
+			                            EmitShaderDataDwordLoad(state, track + 3u + 2u * static_index));
+		}
 	}
 	// storage_buffers[i] views the binding as 1 << i byte elements.
 	const auto shift = static_cast<uint32_t>(&buffer - state.storage_buffers.data());
@@ -349,6 +355,66 @@ uint32_t EmitStorageElementInBounds(EmitterState& state, const MemoryResourceAcc
 		return ConstantBool(state, true);
 	}
 	return EmitMemoryElementInBounds(state, access, index);
+}
+
+void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte) {
+	if (access.track_base == 0u) return;
+	const auto track   = state.program.bindings.write_track_dword;
+	const auto address = Binary(state, spv::OpIAdd, TypeU64(state), access.track_base,
+	                            Unary(state, spv::OpUConvert, TypeU64(state), byte));
+	const auto page    = Binary(state, spv::OpShiftRightLogical, TypeU64(state), address, ConstantU64(state, 12u));
+	// The host passes 0 for a binding it marks whole: its pages are downloaded anyway.
+	const auto valid = Binary(state, spv::OpLogicalAnd, TypeBool(state),
+	                          Binary(state, spv::OpINotEqual, TypeBool(state), access.track_base, ConstantU64(state, 0u)),
+	                          Binary(state, spv::OpULessThan, TypeBool(state), page,
+	                                 ConstantU64(state, ShaderRecompiler::WriteTrackCoverage >> 12u)));
+	EmitIfCondition(state, valid, [&] {
+		const auto page32 = Unary(state, spv::OpUConvert, TypeU32(state), page);
+		const auto word   = Binary(state, spv::OpShiftRightLogical, TypeU32(state), page32, ConstantU32(state, 5u));
+		const auto mask   = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), ConstantU32(state, 1u),
+		                           Binary(state, spv::OpBitwiseAnd, TypeU32(state), page32, ConstantU32(state, 31u)));
+		const auto bitmap = PackU64(state, EmitShaderDataDwordLoad(state, track), EmitShaderDataDwordLoad(state, track + 1u));
+		const auto target = Binary(state, spv::OpIAdd, TypeU64(state), bitmap,
+		                           Unary(state, spv::OpUConvert, TypeU64(state),
+		                                 Binary(state, spv::OpShiftLeftLogical, TypeU32(state), word, ConstantU32(state, 2u))));
+		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), target);
+		const auto record  = [&](uint32_t bits) {
+			// Pages are written many times between downloads: a read hit in the cache skips the
+			// atomic once the bits are set.
+			const auto current = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), current, pointer,
+			                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone));
+			const auto missing = Binary(state, spv::OpINotEqual, TypeBool(state),
+			                            Binary(state, spv::OpBitwiseAnd, TypeU32(state), current, bits), bits);
+			EmitIfCondition(state, missing, [&] {
+				state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(), pointer,
+				                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
+				                          bits);
+			});
+		};
+		// Lanes of a wave mostly write one bitmap word (128 KB): one atomic for all of them, not
+		// one per lane on the same address.
+		const auto same = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformAllEqual, TypeBool(state), same,
+		                          ConstantU32(state, spv::ScopeSubgroup), word);
+		EmitIfCondition(state, same, [&] {
+			const auto combined = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformBitwiseOr, TypeU32(state), combined,
+			                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce, mask);
+			const auto elect = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformElect, TypeBool(state), elect,
+			                          ConstantU32(state, spv::ScopeSubgroup));
+			EmitIfCondition(state, elect, [&] { record(combined); });
+		});
+		EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), same), [&] { record(mask); });
+	});
+}
+
+void RecordTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, uint32_t index) {
+	if (access.track_base == 0u) return;
+	const auto shift = static_cast<uint32_t>(std::countr_zero(std::max(access.element_bits / 8u, 1u)));
+	RecordTrackedWriteByte(state, access,
+	                       shift == 0u ? index : Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index, ConstantU32(state, shift)));
 }
 
 uint32_t EmitMemoryElementPointer(EmitterState& state, const MemoryResourceAccess& access,

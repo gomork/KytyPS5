@@ -651,6 +651,7 @@ private:
 		const auto message =
 		    fmt::format("shader resource tracking: hash=0x{:016x} stage={} pc=0x{:08x} {}",
 		                m_program.shader_hash, StageName(m_program.stage), pc, reason);
+		if (RecoverableResourceTracking::Active()) throw ResourceTrackingFailure {pc, message};
 		EXIT("%s", message.c_str());
 		std::abort();
 	}
@@ -4906,6 +4907,20 @@ UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& d
 }
 
 } // namespace
+
+namespace {
+thread_local bool t_recoverable_tracking = false;
+} // namespace
+
+RecoverableResourceTracking::RecoverableResourceTracking(): m_previous(t_recoverable_tracking) {
+	t_recoverable_tracking = true;
+}
+RecoverableResourceTracking::~RecoverableResourceTracking() {
+	t_recoverable_tracking = m_previous;
+}
+bool RecoverableResourceTracking::Active() {
+	return t_recoverable_tracking;
+}
 
 void TrackResources(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
                     ShaderStageInputInfo input) {

@@ -268,6 +268,12 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	if (std::ranges::any_of(info.buffers, [](const auto& buffer) {
+		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
+	    })) {
+		bindings.write_track_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u + 2u * counts[static_cast<size_t>(Kind::Buffers)];
+	}
 	bindings.push_data_start_dword =
 	    state.push_data.StartFor(bindings.ShaderDataDwords(), state.program.stage);
 	counts[static_cast<size_t>(Kind::ShaderData)] =
@@ -481,7 +487,8 @@ void DefineInputs(EmitterState& state) {
 			state.inputs.push_back({{kind, 0, components, name}});
 		}
 	};
-	if (state.program.info.uses_lds && state.lds_storage_class == spv::StorageClassStorageBuffer) {
+	if ((state.program.info.uses_lds && state.lds_storage_class == spv::StorageClassStorageBuffer) ||
+	    state.program.split_fingerprint != 0u) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
@@ -774,7 +781,18 @@ void DefineModule(EmitterState& state) {
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
 	    state.program.info.uses_device_address || state.program.info.ray_query ||
-	    (state.program.stage == ShaderType::Mesh && DiagMeshCounterAddress() != 0);
+	    (state.program.stage == ShaderType::Mesh && DiagMeshCounterAddress() != 0) ||
+	    std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
+		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
+	    });
+	if (std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
+		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
+	    })) {
+		// RecordTrackedWriteByte combines a wave's bits.
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
+	}
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);

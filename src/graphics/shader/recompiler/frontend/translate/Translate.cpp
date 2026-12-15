@@ -3,6 +3,8 @@
 #include "graphics/shader/shader.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <string_view>
 #include <tuple>
@@ -621,6 +623,14 @@ void Translator::EmitDiagProbe(uint32_t index, uint32_t reg) {
 	ir.Emit(IR::ValueOpcode::DiagProbe, {IR::Value(index), value});
 }
 
+void Translator::EmitSplitFingerprintRecord(const Decoder::Instruction& inst, IR::ScalarReg address_reg) {
+	const auto high_reg = static_cast<IR::ScalarReg>(static_cast<uint32_t>(address_reg) + 1u);
+	static std::atomic<uint32_t> diag_fp {0};
+	if (diag_fp.fetch_add(1) < 4u) std::fprintf(stderr, "[diag] fingerprint record op emitted at pc 0x%x\n", inst.pc);
+	ir.Emit(IR::ValueOpcode::SplitFingerprintRecord,
+	        {ReadU32(inst.src0), ir.GetUserData(address_reg), ir.GetUserData(high_reg)});
+}
+
 void Translator::TranslateLinkCompare(const Decoder::Instruction& inst, IR::ScalarReg value_reg) {
 	ir.SetScc(ir.IEqual(ReadU32(inst.src0), ir.GetUserData(value_reg)));
 }
@@ -1023,6 +1033,18 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	result.user_data_base      = options.user_data_base;
 	// Link constants follow the program's own user data (Decoder::Program::link_operands).
 	result.user_data_count     = options.user_data_count + decoded.link_constant_count;
+	if (options.stage == ShaderType::Compute && decoded.split_fingerprint != 0u) {
+		const auto link_reg = [&](uint32_t index) {
+			return static_cast<IR::ScalarReg>(options.user_data_base + options.user_data_count + index);
+		};
+		result.split_fingerprint         = decoded.split_fingerprint;
+		static std::atomic<uint32_t> diag_fp {0};
+		if (diag_fp.fetch_add(1) < 8u)
+			std::fprintf(stderr, "[diag] fingerprint translate: mode %u, record pc 0x%x\n",
+			             static_cast<unsigned>(decoded.split_fingerprint), decoded.split_fingerprint_pc);
+		result.split_fingerprint_target  = link_reg(decoded.split_fingerprint_target);
+		result.split_fingerprint_address = link_reg(decoded.split_fingerprint_address);
+	}
 	uint8_t float_mode;
 	switch (options.stage) {
 		case ShaderType::Vertex:
@@ -1155,6 +1177,15 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	{
 		entry.AddBranch(entry.terminator.true_block);
 		IR::IREmitter entry_ir(&entry);
+		if (result.split_fingerprint == 2u) {
+			// The entry check (Spirv::EmitSplitFingerprintCheck) reads these registers outside the IR:
+			// reference them so they are part of the program's user data.
+			const auto high_reg =
+			    static_cast<IR::ScalarReg>(static_cast<uint32_t>(result.split_fingerprint_address) + 1u);
+			for (const auto reg: {result.split_fingerprint_target, result.split_fingerprint_address, high_reg}) {
+				entry_ir.Emit(IR::ValueOpcode::ReferenceU32, {entry_ir.GetUserData(reg)});
+			}
+		}
 		const auto    builtin = [&](IR::StageInputKind kind, uint32_t component = 0u) {
 			return IR::U32(
 			    entry_ir.Emit(IR::ValueOpcode::GetBuiltin,
@@ -1540,6 +1571,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                                               &Decoder::Program::LinkOperand::pc);
 			    link != decoded.link_operands.end() && link->pc == instruction.pc) {
 				EXIT_NOT_IMPLEMENTED(instruction.opcode != Decoder::Opcode::S_CMP_EQ_U32);
+				if (result.split_fingerprint == 1u && instruction.pc == decoded.split_fingerprint_pc) {
+					// Pass 0: every waterfall iteration tests its call target here first.
+					translator.EmitSplitFingerprintRecord(instruction, result.split_fingerprint_address);
+				}
 				translator.TranslateLinkCompare(
 				    instruction, static_cast<IR::ScalarReg>(options.user_data_base + options.user_data_count +
 				                                            link->index));

@@ -123,6 +123,7 @@ struct BufferResource {
 	bool                   formatted          = false;
 	bool                   scalar             = false;
 	bool                   live               = false;
+	bool                   track_writes       = false; // see WriteTrackCoverage
 	uint32_t               indirect_root              = NoIndirectBuffer;
 	uint32_t               indirect_mapping_offset    = 0;
 	uint32_t               indirect_search_iterations = 0;
@@ -516,6 +517,9 @@ struct Bindings {
 	uint32_t push_data_start_dword = PushData::NoStart;
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
+	// Write-tracking bitmap address, then per buffer binding the guest address of its first byte
+	// (0 = untracked), each 2 dwords.
+	uint32_t write_track_dword     = PushData::NoStart;
 	uint32_t memory_offset_dword = 0;
 
 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
@@ -713,6 +717,7 @@ struct CompiledShaderInfo {
 	bool       has_address_writes = false;
 	ShaderInfo info;
 	Bindings   bindings;
+	uint8_t    split_fingerprint  = 0; // Program::split_fingerprint: 1 = this pass 0 records.
 };
 
 struct UniformFillPlan {
@@ -794,6 +799,11 @@ struct Program: ResourcePlan {
 	bool                          has_address_writes = false;
 	bool                          shader_info_complete = false;
 	Bindings                      bindings;
+	// Split table calls (Decoder::Program::split_fingerprint): the mode and the user-data registers
+	// of the pass's target low word and of the fingerprint buffer address (low; high is the next).
+	uint8_t                       split_fingerprint         = 0;
+	ScalarReg                     split_fingerprint_target  = {};
+	ScalarReg                     split_fingerprint_address = {};
 
 };
 

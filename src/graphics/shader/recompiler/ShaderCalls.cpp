@@ -16,6 +16,7 @@
 #include <ranges>
 #include <tuple>
 #include <unordered_map>
+#include <mutex>
 #include <unordered_set>
 #include <atomic>
 #include <array>
@@ -396,6 +397,49 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 	CompileSrtWalker(source.call_targets, targets);
 }
 
+namespace {
+std::mutex                   g_unlinkable_mutex;
+std::unordered_set<uint64_t> g_unlinkable_functions;
+} // namespace
+
+void MarkFunctionUnlinkable(uint64_t address) {
+	std::scoped_lock lock {g_unlinkable_mutex};
+	g_unlinkable_functions.insert(address);
+}
+
+bool IsFunctionUnlinkable(uint64_t address) {
+	std::scoped_lock lock {g_unlinkable_mutex};
+	return !g_unlinkable_functions.empty() && g_unlinkable_functions.contains(address);
+}
+
+namespace {
+std::atomic<uint64_t> g_split_fingerprint_address {0};
+} // namespace
+
+void SetSplitFingerprintAddress(uint64_t address) {
+	g_split_fingerprint_address = address;
+}
+
+uint64_t SplitFingerprintAddress() {
+	return g_split_fingerprint_address;
+}
+
+bool WriteTrackingEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_WRITE_TRACK");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+bool SplitFingerprintEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SPLIT_FINGERPRINT");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime) {
 	EXIT_IF(source.unsupported_call_pc != UINT32_MAX);
 	auto& reads = source.reads;
@@ -510,6 +554,10 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		}
 		for (size_t i = 0; unchanged && i < linked.functions.size(); ++i) {
 			const auto& function  = linked.functions[i];
+			if (IsFunctionUnlinkable(function.address)) {
+				unchanged = false;
+				break;
+			}
 			const auto  preceding = std::span(linked.functions).first(i);
 			if (std::ranges::find(preceding, function.address, &ShaderSource::Linked::Function::address) !=
 			    preceding.end())
@@ -530,9 +578,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	uint32_t function_pc = last.pc + last.word_count * sizeof(uint32_t);
 	std::map<uint64_t, std::vector<Decoder::Instruction>> functions;
 	// Decodes the leaf function at `address` up to its S_SETPC_B64, or returns why it cannot.
+	uint32_t   decoded_words = 0; // Words the last try_decode_function read.
 	const auto try_decode_function = [&](uint64_t address, std::vector<Decoder::Instruction>& function) -> std::string {
 		constexpr uint32_t MaxFunctionWords = 1u << 20u;
 		function.clear();
+		decoded_words = 0;
 		for (uint32_t index = 0;;) {
 			std::array<uint32_t, Decoder::MaxInstructionRawWords> words {};
 			if (index > MaxFunctionWords ||
@@ -543,12 +593,14 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			for (;;) {
 				if (!read_code(address + uint64_t {index} * sizeof(uint32_t), std::span(words).first(count)))
 					return fmt::format("cannot read code at +0x{:x}", index * sizeof(uint32_t));
+				decoded_words = std::max(decoded_words, index + count);
 				// A table entry may point to data: leave it out instead of failing to decode (here, or
 				// at an instruction the decoder does not support).
 				if (Decoder::GetInstructionFamily(words[0]) == Decoder::Family::Unknown)
 					return fmt::format("no instruction at +0x{:x} (0x{:08x})", index * sizeof(uint32_t), words[0]);
 				inst = {};
 				Decoder::DecodeInstruction(words, 0u, inst);
+				if (auto failure = Decoder::TakeDecodeFailure(); !failure.empty()) return failure;
 				if (inst.word_count <= count) break;
 				count = inst.word_count;
 			}
@@ -559,8 +611,23 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			inst.pc = index * sizeof(uint32_t);
 			if (Decoder::IsDirectBranch(inst.opcode)) inst.branch_target += inst.pc;
 			index += inst.word_count;
-			if (inst.opcode == Decoder::Opcode::S_SWAPPC_B64 || inst.opcode == Decoder::Opcode::S_ENDPGM)
+			if (inst.opcode == Decoder::Opcode::S_SWAPPC_B64 || inst.opcode == Decoder::Opcode::S_ENDPGM) {
+				// [diag] The code of the first functions left out this way, to see how they end.
+				static std::atomic<uint32_t> diag_dumps {0};
+				if (diag_dumps.fetch_add(1) < 4u) {
+					std::error_code ec;
+					std::filesystem::create_directories("_diag", ec);
+					if (auto* file = std::fopen(fmt::format("_diag/leftout_{:x}.txt", address).c_str(), "w")) {
+						for (const auto& decoded: function)
+							std::fprintf(file, "%08x: %s%s\n", decoded.pc, Decoder::InstructionToString(decoded).c_str(),
+							             Decoder::IsDirectBranch(decoded.opcode)
+							                 ? fmt::format("  -> {:08x}", decoded.branch_target).c_str() : "");
+						std::fprintf(file, "%08x: %s  <- stop\n", inst.pc, Decoder::InstructionToString(inst).c_str());
+						std::fclose(file);
+					}
+				}
 				return fmt::format("{} at +0x{:x} before the return", Decoder::InstructionToString(inst), inst.pc);
+			}
 			// S_GETPC_B64 is linked as a constant load of the function's real address (below).
 			if (inst.opcode == Decoder::Opcode::S_GETPC_B64 &&
 			    (inst.dst.kind != Decoder::OperandKind::Sgpr || inst.dst.reg + 1u >= 105u))
@@ -715,32 +782,56 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		// Entries whose code is not a linkable leaf function (a table still being filled, or
 		// data that is not code) are left out; the chain then skips the call for them.
 		std::vector<size_t> usable;
-		// Within one split dispatch every pass checks the same entries: check each function once.
-		struct CheckCache {
-			uint64_t                                  generation = 0;
-			std::unordered_map<uint64_t, std::string> errors;
+		// Checks are kept across dispatches: a pass 0 relinks whenever the table changes, and
+		// checking every entry again (decoding each function through guest memory) cost tens of
+		// ms per dispatch. A result is reused while the code it decoded is unchanged: within one
+		// dispatch without reading it, after that by reading those words again.
+		struct CheckKey {
+			uint64_t address, site;
+			bool     operator==(const CheckKey&) const = default;
 		};
-		thread_local CheckCache check_cache;
-		if (check_cache.generation != runtime.call_table_generation) {
-			check_cache.generation = runtime.call_table_generation;
-			check_cache.errors.clear();
+		struct CheckKeyHash {
+			size_t operator()(const CheckKey& key) const {
+				return std::hash<uint64_t> {}(key.address * 0x9E3779B97F4A7C15ull ^ key.site);
+			}
+		};
+		struct CheckResult {
+			std::vector<uint32_t> code;
+			std::string           error;
+			uint64_t              generation = 0;
+		};
+		thread_local std::unordered_map<CheckKey, CheckResult, CheckKeyHash> check_cache;
+		if (check_cache.size() > 16384u) check_cache.clear();
+		uint64_t site_key = (uint64_t {call.pc} << 32u) ^ (uint64_t {call.dst.reg} << 24u) ^
+		                    (uint64_t {source.wave_size} << 16u) ^ static_cast<uint64_t>(source.stage);
+		for (uint32_t code = 0; code < site.preserved_registers.size(); ++code) {
+			if (site.preserved_registers[code]) site_key ^= 0x9E3779B97F4A7C15ull * (code + 1u);
 		}
 		for (size_t e = 0; e < site.table_entries.size(); ++e) {
 			const auto address = site.table_entries[e].address;
-			std::string error;
-			if (runtime.call_table_generation != 0) {
-				const auto [cached, inserted] = check_cache.errors.try_emplace(address);
-				if (inserted) cached->second = check_function(site, call, address);
-				error = cached->second;
-			} else {
-				error = check_function(site, call, address);
+			const auto generation = runtime.call_table_generation;
+			auto&      cached     = check_cache[CheckKey {address, site_key}];
+			bool       valid      = !cached.code.empty() && generation != 0 && cached.generation == generation;
+			if (!valid && !cached.code.empty()) {
+				std::vector<uint32_t> current(cached.code.size());
+				valid = read_code(address, current) && current == cached.code;
 			}
+			const bool computed = !valid;
+			if (computed) {
+				cached.error = check_function(site, call, address);
+				cached.code.assign(decoded_words, 0u);
+				if (decoded_words == 0u || !read_code(address, cached.code)) cached.code.clear();
+			}
+			cached.generation  = generation;
+			const auto& error  = IsFunctionUnlinkable(address) ? std::string("resource tracking failed for it")
+			                                                   : cached.error;
 			if (error.empty()) {
 				usable.push_back(e);
 				continue;
 			}
-			std::fprintf(stderr, "[diag] table call at pc 0x%08x: entry %zu target 0x%016llx left out: %s\n", call.pc,
-			             e, static_cast<unsigned long long>(site.table_entries[e].address), error.c_str());
+			if (computed)
+				std::fprintf(stderr, "[diag] table call at pc 0x%08x: entry %zu target 0x%016llx left out: %s\n", call.pc,
+				             e, static_cast<unsigned long long>(site.table_entries[e].address), error.c_str());
 		}
 		// [diag] KYTY_DIAG_TABLE_FUNCTIONS=N links only the first N distinct functions (by address);
 		// calls to the others are skipped. Measures how the driver's compile time grows with N.
@@ -759,7 +850,16 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			functions.erase(std::ranges::unique(functions).begin(), functions.end());
 			size_t first = functions.size();
 			if (source.split_target == 0u) {
-				for (size_t e = 0; e < site.table_entries.size(); ++e)
+				// Unlinkable entries (whole shaders ending in S_ENDPGM, or not code) end the wave
+				// on hardware, so their lanes die like unmatched ones. Keeping them alive compared
+				// against their addresses as literals, which change between runs, so pass 0 never
+				// reached the driver cache; without them it equals its function's own pass.
+				// KYTY_SPLIT_KEEP_UNLINKABLE=1 restores the old behavior.
+				static const bool keep_unlinkable = [] {
+					const char* value = std::getenv("KYTY_SPLIT_KEEP_UNLINKABLE");
+					return value != nullptr && value[0] == '1';
+				}();
+				for (size_t e = 0; keep_unlinkable && e < site.table_entries.size(); ++e)
 					if (std::ranges::find(usable, e) == usable.end()) kept_alive.push_back(e);
 				first = 0;
 				source.split_functions.clear();
@@ -805,6 +905,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		};
 		std::vector<std::pair<size_t, size_t>> case_branches; // chain branch index, entry index
 		std::vector<size_t>                    next_entry;    // branches to the following entry's tests
+		uint32_t fingerprint_pc  = UINT32_MAX; // the chain's first target test (low word)
+		uint32_t fingerprint_low = UINT32_MAX; // its link constant
 		for (const auto e: usable) {
 			const auto& entry = site.table_entries[e];
 			for (const auto index: next_entry) linked.decoded.instructions[index].branch_target = function_pc;
@@ -817,6 +919,10 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				const std::array<uint32_t, 1> mismatch {CbranchScc0};
 				const auto compare_index = append_synthetic(compare, Decoder::Opcode::S_CMP_EQ_U32, UINT32_MAX);
 				if (t < 2u) link_compare(compare_index, value);
+				if (t == 0u && fingerprint_pc == UINT32_MAX && source.split_target != UINT64_MAX) {
+					fingerprint_pc  = linked.decoded.instructions[compare_index].pc;
+					fingerprint_low = linked.decoded.link_operands.back().index;
+				}
 				next_entry.push_back(append_synthetic(mismatch, Decoder::Opcode::S_CBRANCH_SCC0, 0u));
 			}
 			const std::array<uint32_t, 1> take {Branch};
@@ -900,6 +1006,23 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		}
 		for (const auto& [index, entry]: case_branches)
 			linked.decoded.instructions[index].branch_target = case_pcs[entry];
+		// Split passes: pass 0 records each workgroup's call targets, later passes skip workgroups
+		// without their own. The buffer address follows as two link constants, set per dispatch.
+		{
+			static std::atomic<uint32_t> diag_fp {0};
+			if (source.split_target != UINT64_MAX && diag_fp.fetch_add(1) < 8u)
+				std::fprintf(stderr, "[diag] fingerprint link: split target 0x%llx, first test pc 0x%x, enabled %d, usable %zu\n",
+				             static_cast<unsigned long long>(source.split_target), fingerprint_pc,
+				             SplitFingerprintEnabled() ? 1 : 0, usable.size());
+		}
+		if (fingerprint_pc != UINT32_MAX && SplitFingerprintEnabled()) {
+			linked.decoded.split_fingerprint         = source.split_target == 0u ? 1u : 2u;
+			linked.decoded.split_fingerprint_pc      = fingerprint_pc;
+			linked.decoded.split_fingerprint_target  = fingerprint_low;
+			linked.decoded.split_fingerprint_address = static_cast<uint32_t>(linked.link_constants.size());
+			linked.link_constants.push_back(0u);
+			linked.link_constants.push_back(0u);
+		}
 		std::fprintf(stderr,
 		             "[diag] table call at pc 0x%08x linked %zu of %zu entries (%zu data registers each), %zu kill, split target 0x%llx\n",
 		             call.pc, usable.size(), site.table_entries.size(), site.table_data.size(), killed.size(),

@@ -1,7 +1,8 @@
-#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
+﻿#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 
 #include "common/abi.h"
+#include <array>
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
@@ -211,6 +212,8 @@ private:
 	}
 
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
+	// Under memory pressure: frees dead images at `address` other than `id`.
+	void FreeSupersededImages(uint64_t address, ImageId id);
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
@@ -284,6 +287,18 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick                 = 0;
+public:
+	// Advanced by RenderExecutor::ResetBindings: an image is bound only if its bind_epoch matches.
+	uint64_t m_bind_epoch = 1;
+	[[nodiscard]] bool IsBoundNow(const Image& image) const {
+		return (image.binding.is_bound || image.binding.is_target) && image.bind_epoch == m_bind_epoch;
+	}
+private:
+	// Serials of the images found or created most recently: a draw may hold them before it binds
+	// them, so pressure eviction leaves them.
+	std::array<uint64_t, 64> m_recent_serials {};
+	size_t                   m_recent_next = 0;
+	void NoteRecent(const Image& image) { m_recent_serials[m_recent_next++ % m_recent_serials.size()] = image.serial; }
 	bool     m_readback_linear_images  = false;
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;

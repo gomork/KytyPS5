@@ -148,6 +148,7 @@ CompiledShaderInfo Program::TakeCompiledInfo() && {
 	    .has_address_writes = has_address_writes,
 	    .info               = std::move(info),
 	    .bindings           = std::move(bindings),
+	    .split_fingerprint  = split_fingerprint,
 	};
 	for (const auto& output: result.info.outputs) {
 		if (output.kind == StageOutputKind::Parameter && output.index < 32) {

@@ -3,6 +3,8 @@
 #include "common/assert.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <bit>
 #include <cstdlib>
 #include <functional>
@@ -308,7 +310,8 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			                  inst.GetOpcode() != IR::ValueOpcode::StoreCompletion &&
 			                  inst.GetOpcode() != IR::ValueOpcode::DataCacheInvalidate &&
 			                  inst.GetOpcode() != IR::ValueOpcode::MeshAllocate &&
-			                  inst.GetOpcode() != IR::ValueOpcode::DiagProbe)) {
+			                  inst.GetOpcode() != IR::ValueOpcode::DiagProbe &&
+			                  inst.GetOpcode() != IR::ValueOpcode::SplitFingerprintRecord)) {
 				emit_instruction(lane, inst);
 			}
 		}
@@ -742,6 +745,16 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	{
+		static std::atomic<uint32_t> diag_fp {0};
+		if (state.program.stage == ShaderType::Compute && state.program.user_data_count > 16u && diag_fp.fetch_add(1) < 8u)
+			std::fprintf(stderr, "[diag] fingerprint emit: shader 0x%016llx mode %u\n",
+			             static_cast<unsigned long long>(state.program.shader_hash),
+			             static_cast<unsigned>(state.program.split_fingerprint));
+	}
+	if (state.program.split_fingerprint == 2u && !program.blocks.empty()) {
+		EmitSplitFingerprintCheck(state);
+	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {

@@ -29,6 +29,13 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+#include <cstdio>
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -108,7 +115,8 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
-                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
+                    const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
+                    bool tracked = false) {
 	buffer_offset = 0;
 
 	const auto& [address, size, id] = source;
@@ -123,7 +131,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
 	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
+	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, tracked);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -680,6 +688,22 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 
+// [diag] last program that prepared bindings, for the reset report.
+static uint64_t g_diag_last_bind_program = 0;
+
+// [diag] A short native stack (offsets from the executable's base) once unreset binds pile up.
+static void DiagBindStack(size_t bound) {
+	if (bound != 1000u && bound != 2000u && bound != 4000u && bound != 8000u) return;
+	void*      frames[12] {};
+	const auto count = CaptureStackBackTrace(1, 12, frames, nullptr);
+	const auto base  = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+	std::string text;
+	for (USHORT i = 0; i < count; ++i) text += fmt::format(" +0x{:x}", reinterpret_cast<uint64_t>(frames[i]) - base);
+	std::fprintf(stderr, "[diag] %zu binds without a reset (program 0x%016llx); stack:%s\n", bound,
+	             static_cast<unsigned long long>(g_diag_last_bind_program), text.c_str());
+	std::fflush(stderr);
+}
+
 void RenderExecutor::BindImage(ImageId id, bool storage) {
 	if (!id) {
 		return;
@@ -690,16 +714,22 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	}
 	image.binding.is_bound = true;
 	image.binding.shader_write |= storage;
+	image.bind_epoch = m_context.GetTextureCache().m_bind_epoch;
 	m_bound_images.push_back(id);
+	DiagBindStack(m_bound_images.size());
 }
 
 void RenderExecutor::BindRenderTarget(ImageId id) {
 	auto& image             = m_context.GetTextureCache().GetImage(id);
 	image.binding.is_target = true;
+	image.bind_epoch        = m_context.GetTextureCache().m_bind_epoch;
 	m_bound_images.push_back(id);
+	DiagBindStack(m_bound_images.size());
 }
 
+
 void RenderExecutor::ResetBindings() {
+	++m_context.GetTextureCache().m_bind_epoch;
 	for (const auto id: m_bound_images) {
 		m_context.GetTextureCache().m_slot_images[id].binding = {};
 	}
@@ -713,6 +743,17 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	const auto& program  = runtime.module->info;
 	const auto& snapshot = *runtime.resources;
 	prepared.runtime = &runtime;
+	g_diag_last_bind_program = program.shader_hash;
+	if (program.info.images.size() >= 256u) {
+		// [diag] Before binding: a stage with this many image slots creates every image they name.
+		size_t heap = 0;
+		for (const auto& image: program.info.images) heap += image.heap ? 1u : 0u;
+		static uint32_t logged = 0;
+		if (logged++ < 20u)
+			std::fprintf(stderr, "[diag] program 0x%016llx stage %d binds %zu image slots (%zu on the heap)\n",
+			             static_cast<unsigned long long>(program.shader_hash), static_cast<int>(program.stage),
+			             program.info.images.size(), heap);
+	}
 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
 	prepared.flattened_srt = {};
 	prepared.shader_data_buffer = {};
@@ -740,6 +781,38 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			image = std::move(binding);
 		}
 		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
+	}
+	if (program.info.images.size() >= 64u) {
+		// [diag] Programs that bind many images: how much, how many render-target images, how many
+		// share an address (size variants), so the binding path behind a memory burst is known.
+		auto&    textures = m_context.GetTextureCache();
+		uint64_t bytes = 0, target_bytes = 0;
+		uint32_t bound = 0, targets = 0;
+		std::unordered_map<uint64_t, uint32_t> per_address;
+		for (const auto& image: prepared.images) {
+			if (!image.image_id) continue;
+			const auto& cached = textures.m_slot_images[image.image_id];
+			++bound;
+			bytes += cached.AccountedSize();
+			++per_address[cached.info.data.address];
+			if (cached.info.tile_mode == Prospero::TileMode::kRenderTarget) {
+				++targets;
+				target_bytes += cached.AccountedSize();
+			}
+		}
+		uint32_t shared = 0;
+		for (const auto& [address, count]: per_address)
+			if (count > 1u) shared += count;
+		static uint32_t diag_logged = 0;
+		if (diag_logged < 30u || bytes > (1ull << 30u)) {
+			++diag_logged;
+			std::fprintf(stderr,
+			             "[diag] program 0x%016llx binds %u images (%u slots): %.2f GB, render targets %u / %.2f GB, "
+			             "%u images on shared addresses, %zu addresses\n",
+			             static_cast<unsigned long long>(program.shader_hash), bound,
+			             static_cast<unsigned>(program.info.images.size()), bytes / 1073741824.0, targets,
+			             target_bytes / 1073741824.0, shared, per_address.size());
+		}
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
@@ -825,12 +898,31 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	const auto track = layout.write_track_dword;
+	if (track != ShaderRecompiler::IR::PushData::NoStart) {
+		const auto bitmap = m_context.GetBufferCache().WriteTrackAddress();
+		std::fill(prepared.shader_data.begin() + track, prepared.shader_data.begin() + layout.memory_offset_dword, 0);
+		prepared.shader_data[track]      = static_cast<uint32_t>(bitmap);
+		prepared.shader_data[track + 1u] = static_cast<uint32_t>(bitmap >> 32u);
+	}
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
-		uint32_t buffer_offset = 0;
+		uint32_t   buffer_offset = 0;
+		const auto& source       = prepared.buffer_sources[index];
+		const bool tracked = resource.written && resource.track_writes &&
+		                     track != ShaderRecompiler::IR::PushData::NoStart &&
+		                     m_context.GetBufferCache().WriteTrackAddress() != 0u &&
+		                     m_context.GetBufferCache().WriteTrackActive(source.address, source.size);
+		g_diag_marking_program = program.shader_hash;
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset);
+		                                              resource, buffer_offset, tracked);
+		if (tracked) {
+			// The binding's first byte: the shader adds its element offsets to this.
+			const auto base = source.address - buffer_offset;
+			prepared.shader_data[track + 2u + 2u * index] = static_cast<uint32_t>(base);
+			prepared.shader_data[track + 3u + 2u * index] = static_cast<uint32_t>(base >> 32u);
+		}
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =

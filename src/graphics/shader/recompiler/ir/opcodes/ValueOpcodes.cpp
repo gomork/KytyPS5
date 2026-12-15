@@ -96,6 +96,7 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::SetTessellationAttribute:
 		case ValueOpcode::MeshAllocate:
 		case ValueOpcode::DiagProbe:
+		case ValueOpcode::SplitFingerprintRecord:
 		case ValueOpcode::StoreCompletion:
 		case ValueOpcode::DataCacheInvalidate:
 		case ValueOpcode::RayQueryInitialize:
