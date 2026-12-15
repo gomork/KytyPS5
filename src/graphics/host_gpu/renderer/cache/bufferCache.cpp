@@ -166,6 +166,7 @@ void BufferCache::DeleteBuffer(BufferId id) {
 // still in the current one. Reported every 2 s with the time spent waiting.
 namespace {
 std::unordered_map<uint64_t, uint64_t> g_diag_page_tick;
+uint64_t                               g_page_tick_cleared = 0; // tick of the last clear of g_diag_page_tick
 struct DiagMarker { uint64_t program, vaddr, size; };
 std::unordered_map<uint64_t, DiagMarker> g_diag_page_marker; // page -> last written binding
 thread_local bool                      g_diag_download_write = false; // set by ReadMemory
@@ -250,9 +251,21 @@ bool WriteTrackOff() {
 	return off;
 }
 
+// Wide windows are opt-in: two runs with them on lost the device in a heavy scene (cause unknown).
+bool WideWindowOff() {
+	static int64_t checked = 0;
+	static bool    off     = true;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = !std::filesystem::exists("C:/Dev/kyty_widewindow_on"); // [diag] run-time A/B
+	}
+	return off;
+}
+
 struct DiagWriteTrack {
 	uint64_t filtered_pages = 0, kept_pages = 0, windows = 0, skipped_windows = 0, not_settled = 0;
 	uint64_t waits_done = 0; // newest tracked writer already finished
+	uint64_t wide = 0;       // faults that settled a TrackedWindowSize window
 	double   wait_ms = 0, fault_ms = 0;
 	uint64_t faults = 0;
 } g_diag_write_track;
@@ -272,7 +285,10 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 		NoteLargeMark(vaddr, vaddr + size, tick);
 		return;
 	}
-	if (g_diag_page_tick.size() > (1u << 20u)) g_diag_page_tick.clear();
+	if (g_diag_page_tick.size() > (1u << 20u)) {
+		g_diag_page_tick.clear();
+		g_page_tick_cleared = tick; // every dropped entry was written at or before this tick
+	}
 	if (g_diag_page_marker.size() > (1u << 20u)) g_diag_page_marker.clear();
 	if (g_diag_marking_program == 0xfb3ca6c727da6121ull || g_diag_marking_program == 0x0f28200e45df66dbull) {
 		static uint32_t logged = 0;
@@ -396,8 +412,9 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		side             = side && large < current;
 		for (uint64_t page = vaddr >> 12u; side && page <= (vaddr + size - 1u) >> 12u; ++page) {
 			const auto found = g_diag_page_tick.find(page);
-			// A page only a large mark covers has no entry of its own.
-			side = found != g_diag_page_tick.end() ? found->second < current : large != 0u;
+			// A page without an entry was last written (if ever) by a large mark, checked above, or
+			// before the map's last clear.
+			side = found != g_diag_page_tick.end() ? found->second < current : g_page_tick_cleared < current;
 		}
 		if (side) {
 			auto& graphics = m_scheduler.Graphics();
@@ -441,7 +458,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			const auto wait_start = std::chrono::steady_clock::now();
 			{
 				Common::LockGuard lock(graphics.queue_mutex);
-				EXIT_IF(graphics.queue.submit(1, &submit_info, side_copy.fence) != vk::Result::eSuccess);
+				if (const auto result = graphics.queue.submit(1, &submit_info, side_copy.fence); result != vk::Result::eSuccess) {
+					EXIT("side copy submit failed: %s, %zu copies, %llu bytes, window 0x%llx+0x%llx\n",
+					     vk::to_string(result).c_str(), copies.size(), (unsigned long long)total_size,
+					     (unsigned long long)vaddr, (unsigned long long)size);
+				}
 			}
 			EXIT_IF(side_copy.device.waitForFences(1, &side_copy.fence, VK_TRUE, UINT64_MAX) != vk::Result::eSuccess);
 			EXIT_IF(side_copy.device.resetFences(1, &side_copy.fence) != vk::Result::eSuccess);
@@ -570,11 +591,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			std::fprintf(stderr, "[diag] sync downloads by marking program:%s\n", programs.c_str());
 			auto& w = g_diag_write_track;
 			std::fprintf(stderr, "[diag] write track 2s: windows %llu (not settled %llu, all clean %llu), pages skipped %llu, kept %llu%s; "
-			             "writer wait %.0f ms (%llu already done); fault handling %llu faults %.0f ms\n",
+			             "writer wait %.0f ms (%llu already done); fault handling %llu faults %.0f ms, %llu wide\n",
 			             (unsigned long long)w.windows, (unsigned long long)w.not_settled,
 			             (unsigned long long)w.skipped_windows, (unsigned long long)w.filtered_pages,
 			             (unsigned long long)w.kept_pages, WriteTrackOff() ? " (OFF)" : "", w.wait_ms,
-			             (unsigned long long)w.waits_done, (unsigned long long)w.faults, w.fault_ms);
+			             (unsigned long long)w.waits_done, (unsigned long long)w.faults, w.fault_ms,
+			             (unsigned long long)w.wide);
 			w = {};
 			std::string faults;
 			for (const auto& [program, v]: d.fault_programs)
@@ -678,9 +700,25 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		}
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 		if (IsRegionGpuModified(vaddr, size)) {
+			// Tracked memory whose writers have all finished settles in one wide window: the
+			// bitmap says which few pages to download, the rest only needs unprotecting.
+			constexpr uint64_t TrackedWindowSize = uint64_t {32} << 20u;
+			uint64_t           window            = DownloadWindowSize;
+			if (m_write_track != nullptr && !WriteTrackOff() && !WideWindowOff() &&
+			    m_tracked_ranges.Intersects(vaddr, size)) {
+				const auto wide_start = std::max(Common::AlignDown(vaddr, TrackedWindowSize), buffer.CpuAddress());
+				const auto wide_end   = std::min(wide_start + TrackedWindowSize, buffer.CpuAddress() + buffer.Size());
+				const auto newest     = NewestLargeMark(Common::AlignDown(wide_start, uint64_t {32} << 12u),
+				                                        Common::AlignUp(wide_end, uint64_t {32} << 12u));
+				if (newest != 0u && newest < m_scheduler.CurrentTick() &&
+				    wide_end <= ShaderRecompiler::WriteTrackCoverage) {
+					window = TrackedWindowSize;
+					g_diag_write_track.wide++;
+				}
+			}
 			const auto start =
-			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
-			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
+			    std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
+			const auto end = std::min(std::max(start + window, vaddr + size),
 			                          buffer.CpuAddress() + buffer.Size());
 			g_diag_download_write = is_write;
 			if (!is_write) {
