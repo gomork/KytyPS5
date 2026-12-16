@@ -1,0 +1,59 @@
+#version 460
+// Write tracking, phase 3 (docs/readback-redesign.md): copies every 4 KiB guest page of one tracked
+// range whose bitmap bit is set to staging memory, lists it and clears its bit. One invocation per
+// bitmap word (32 pages). Pages that do not fit keep their bit for the next collection.
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+	uint word[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Pages {
+	uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer List {
+	uint count;
+	uint overflow;
+	uint page[];
+};
+
+layout(push_constant, std430) uniform Parameters {
+	Words bitmap;     // the whole write-tracking bitmap
+	Pages source;     // device address of guest page first_page in its GPU buffer
+	Pages staging;    // capacity pages
+	List  list;
+	uint  first_page; // guest page index (address >> 12)
+	uint  page_count;
+	uint  capacity;
+	uint  pad;
+} p;
+
+void main() {
+	const uint first_word = p.first_page >> 5u;
+	const uint last_word  = (p.first_page + p.page_count - 1u) >> 5u;
+	const uint word_index = first_word + gl_GlobalInvocationID.x;
+	if (word_index > last_word) return;
+	uint bits = p.bitmap.word[word_index];
+	if (bits == 0u) return;
+	uint cleared = 0u;
+	while (bits != 0u) {
+		const int bit = findLSB(bits);
+		bits &= bits - 1u;
+		const uint page = word_index * 32u + uint(bit);
+		if (page < p.first_page || page >= p.first_page + p.page_count) continue;
+		const uint slot = atomicAdd(p.list.count, 1u);
+		if (slot >= p.capacity) {
+			atomicAdd(p.list.overflow, 1u);
+			continue;
+		}
+		const uint source = (page - p.first_page) * 256u;
+		const uint target = slot * 256u;
+		for (uint i = 0u; i < 256u; ++i) {
+			p.staging.data[target + i] = p.source.data[source + i];
+		}
+		p.list.page[slot] = page;
+		cleared |= 1u << uint(bit);
+	}
+	if (cleared != 0u) atomicAnd(p.bitmap.word[word_index], ~cleared);
+}

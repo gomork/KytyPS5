@@ -1183,16 +1183,18 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			const uint64_t value  = data_sel == 1 ? static_cast<uint32_t>(data)
 			                        : data_sel == 2 ? data : Sync::ReadReferenceClock();
 			const auto     batch  = buffers.RecordReadback();
+			const auto     collect = BufferCache::TrackedReadbackEnabled() ? buffers.RecordTrackedCollect() : 0;
 			const auto     serial = ++g_queued_label_serial;
 			g_queued_labels[vaddr] = {value, size, serial};
 			GetScheduler().DeferPriorityOperation(
-			    [&renderer = m_renderer, batch, vaddr, size, value, data_sel, serial, interrupt,
+			    [&renderer = m_renderer, batch, collect, vaddr, size, value, data_sel, serial, interrupt,
 			     event_id = m_interrupt_event_id, interrupt_context_id] {
 				    auto& gpu = renderer.GetGpu();
 				    if (gpu.IsStopping()) return;
-				    gpu.SendCommand([&renderer, batch, vaddr, size, value, data_sel, serial, interrupt, event_id,
-				                     interrupt_context_id] {
+				    gpu.SendCommand([&renderer, batch, collect, vaddr, size, value, data_sel, serial, interrupt,
+				                     event_id, interrupt_context_id] {
 					    renderer.GetBufferCache().PublishReadback(batch);
+					    renderer.GetBufferCache().PublishTrackedCollect(collect);
 					    const uint64_t written = data_sel == 3 ? Sync::ReadReferenceClock() : value;
 					    std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
 					    if (const auto found = g_queued_labels.find(vaddr);

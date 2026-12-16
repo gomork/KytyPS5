@@ -13,6 +13,7 @@
 
 #include <memory>
 #include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <span>
@@ -83,6 +84,15 @@ public:
 	[[nodiscard]] static bool HonestLabelsEnabled(); // KYTY_HONEST_LABELS (on unless 0)
 	[[nodiscard]] uint64_t    RecordReadback();
 	void                      PublishReadback(uint64_t batch);
+	// Phase 3: tracked bindings stay readable (write-protected only); at each label a compute pass
+	// copies the pages their shaders wrote (bitmap) to staging, published at completion.
+	// Opt-in (copies every written page; overflows on Wolverine): KYTY_TRACKED_READBACK=1 or
+	// C:/Dev/kyty_trackedreadback_on. Needs honest labels.
+	[[nodiscard]] static bool TrackedReadbackEnabled();
+	[[nodiscard]] uint64_t    RecordTrackedCollect();
+	void                      PublishTrackedCollect(uint64_t id);
+	// Any thread: false only when no tracked binding ever covered the region (2 MiB granules).
+	[[nodiscard]] bool        MayBeTracked(uint64_t vaddr, uint64_t size) const;
 	// [diag] Describes the tracking state of a range and reads what the GPU buffer holds there
 	// (copy + wait), for comparing with what a CPU read returned.
 	void                   DiagDescribe(uint64_t vaddr, uint64_t size);
@@ -205,6 +215,23 @@ private:
 	uint64_t                                          m_readback_next = 0;
 	uint64_t                                          m_write_seq     = 0;
 	uint64_t                                          m_seq_floor     = 0; // batches below it never publish
+	struct CollectSlot {
+		std::unique_ptr<Buffer> staging;
+		std::unique_ptr<Buffer> list;
+		uint64_t                tick       = 0;
+		uint64_t                generation = 0;
+		bool                    busy       = false;
+	};
+	static constexpr uint32_t CollectSlots    = 16;
+	static constexpr uint32_t CollectCapacity = 1024; // pages per slot
+	std::array<CollectSlot, CollectSlots>             m_collect_slots;
+	uint32_t                                          m_collect_next = 0;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_collect_ranges; // tracked bindings since the last label
+	vk::PipelineLayout                                m_collect_layout   = nullptr;
+	vk::Pipeline                                      m_collect_pipeline = nullptr;
+	std::unique_ptr<std::atomic<uint8_t>[]>           m_tracked_coarse;
+	void DownloadTrackedNow(uint64_t vaddr, uint64_t size);
+	void PublishPendingCollects();
 	std::unique_ptr<Buffer>                           m_write_track;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
