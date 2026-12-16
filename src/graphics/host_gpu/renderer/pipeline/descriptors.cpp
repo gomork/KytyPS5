@@ -876,8 +876,21 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			} else if (size >= (uint64_t {1} << 30u)) {
 				//  PPSA18026
 				// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
-				// in pieces, so they end at their last committed range.
-				size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
+				// in pieces, so they end at their last committed range. A span across holes larger
+				// than any host buffer can be (Wolverine level load: 90 GB) ends at the first hole.
+				constexpr uint64_t MaximumSpan = uint64_t {8} << 30u;
+				const auto         spanned     = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
+				if (spanned <= MaximumSpan) {
+					size = spanned;
+				} else {
+					size = Libs::LibKernel::Memory::ClampRangeSize(address, size, false);
+					static uint32_t logged = 0;
+					if (logged++ < 10u)
+						std::fprintf(stderr, "[diag] buffer 0x%llx: descriptor span across holes 0x%llx too large, "
+						             "contiguous 0x%llx bound\n",
+						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(spanned),
+						             static_cast<unsigned long long>(size));
+				}
 			}
 			source = {address, size, cache.FindBuffer(address, size)};
 		}

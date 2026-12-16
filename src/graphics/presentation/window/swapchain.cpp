@@ -30,6 +30,13 @@
 
 namespace Libs::Graphics {
 
+// Frames presented since start; the audio clock follows the frame rate (libAudio2.cpp).
+std::atomic<uint64_t> g_presented_frames_total {0};
+
+uint64_t PresentedFramesTotal() {
+	return g_presented_frames_total.load(std::memory_order_relaxed);
+}
+
 struct Presenter::Frame {
 	VulkanImage   image;
 	vk::ImageView view         = nullptr;
@@ -1090,6 +1097,7 @@ void Presenter::Impl::Present() {
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		g_presented_frames_total.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");

@@ -19,6 +19,11 @@
 #include <cmath>
 #include <cstring>
 #include <span>
+#include <mutex>
+
+namespace Libs::Graphics {
+uint64_t PresentedFramesTotal(); // swapchain.cpp
+}
 #include <utility>
 #include <vector>
 
@@ -260,20 +265,67 @@ static AudioOut2Submission& audioout2_submission(const AudioOut2ContextState& co
 }
 
 // Ticks of a sixth of a microsecond: one 48 kHz sample lasts exactly 125 of them.
-// [diag] KYTY_AUDIO_SPEED (0 < speed <= 1) slows the emulated output clock, so audio-synced game
-// logic keeps pace with a slow frame rate. Output to the host device is then not paced by it.
-static double audioout2_speed() {
+// The emulated output clock follows the frame rate: below AudioPaceFps presented frames per second
+// it runs slower by fps / AudioPaceFps, so audio-synced game logic (cinematics wait for dialogue to
+// end) keeps pace with a slow emulated frame rate instead of running ahead of it forever. Output to
+// the host device is then not paced by it. KYTY_AUDIO_SPEED: a fixed speed (0 < speed <= 1, 1 = real
+// time, no pacing).
+static constexpr double AudioPaceFps = 30.0;
+
+static double audioout2_fixed_speed() {
 	static const double speed = [] {
 		const char* value = std::getenv("KYTY_AUDIO_SPEED");
-		const double parsed = value != nullptr ? std::atof(value) : 1.0;
-		return parsed > 0.0 && parsed < 1.0 ? parsed : 1.0;
+		const double parsed = value != nullptr ? std::atof(value) : 0.0;
+		return parsed > 0.0 && parsed <= 1.0 ? parsed : 0.0; // 0: follow the frame rate
 	}();
 	return speed;
 }
 
+static std::mutex g_audio_clock_mutex;
+static double     g_audio_speed       = 1.0;
+static uint64_t   g_audio_clock       = 0; // emulated ticks
+static uint64_t   g_audio_last_ticks  = 0; // real ticks at the last update
+static uint64_t   g_audio_rate_ticks  = 0; // real ticks of the last rate measurement
+static uint64_t   g_audio_rate_frames = 0;
+
+static double audioout2_speed() {
+	if (const auto fixed = audioout2_fixed_speed(); fixed > 0.0) return fixed;
+	std::scoped_lock lock(g_audio_clock_mutex);
+	return g_audio_speed;
+}
+
 static uint64_t audioout2_clock() {
 	const auto ticks = LibKernel::KernelGetProcessTime() * 6;
-	return audioout2_speed() < 1.0 ? static_cast<uint64_t>(static_cast<double>(ticks) * audioout2_speed()) : ticks;
+	if (const auto fixed = audioout2_fixed_speed(); fixed > 0.0) {
+		return fixed < 1.0 ? static_cast<uint64_t>(static_cast<double>(ticks) * fixed) : ticks;
+	}
+	std::scoped_lock lock(g_audio_clock_mutex);
+	if (g_audio_last_ticks == 0) {
+		g_audio_last_ticks  = ticks;
+		g_audio_clock       = ticks;
+		g_audio_rate_ticks  = ticks;
+		g_audio_rate_frames = Graphics::PresentedFramesTotal();
+		return g_audio_clock;
+	}
+	// Re-measure the frame rate every half second (ticks: 6 per microsecond).
+	if (ticks - g_audio_rate_ticks >= 3'000'000u) {
+		const auto frames  = Graphics::PresentedFramesTotal();
+		const auto seconds = static_cast<double>(ticks - g_audio_rate_ticks) / 6e6;
+		const auto fps     = static_cast<double>(frames - g_audio_rate_frames) / seconds;
+		const auto target  = std::clamp(fps / AudioPaceFps, 0.05, 1.0);
+		g_audio_speed       = frames == 0 ? 1.0 : 0.5 * g_audio_speed + 0.5 * target;
+		g_audio_rate_ticks  = ticks;
+		g_audio_rate_frames = frames;
+		static uint32_t logged = 0;
+		if ((logged++ % 20u) == 0u)
+			std::fprintf(stderr, "[diag] audio pacing: %.1f fps -> emulated audio clock at %.2f of real time\n", fps,
+			             g_audio_speed);
+	}
+	if (ticks > g_audio_last_ticks) {
+		g_audio_clock += static_cast<uint64_t>(static_cast<double>(ticks - g_audio_last_ticks) * g_audio_speed);
+		g_audio_last_ticks = ticks;
+	}
+	return g_audio_clock;
 }
 
 static uint32_t audioout2_grain_micros(uint32_t grains) {
