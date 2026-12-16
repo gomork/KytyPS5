@@ -35,6 +35,20 @@ void MasterSemaphore::Refresh() {
 	}
 }
 
+std::atomic<int> g_master_waiting {0}; // [diag] threads blocked in MasterSemaphore::Wait
+
+bool MasterSemaphoreWaiting() {
+	return g_master_waiting.load(std::memory_order_relaxed) != 0;
+}
+
+void (*g_wait_service)()         = nullptr;
+bool (*g_wait_service_applies)() = nullptr;
+
+void SetMasterWaitService(void (*service)(), bool (*applies)()) {
+	g_wait_service_applies = applies;
+	g_wait_service         = service;
+}
+
 void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
 		return;
@@ -51,7 +65,17 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	g_master_waiting.fetch_add(1, std::memory_order_relaxed);
+	auto result = vk::Result::eTimeout;
+	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) {
+		constexpr uint64_t Slice = 50'000; // ns
+		while ((result = m_graphics.device.waitSemaphores(&wait_info, Slice)) == vk::Result::eTimeout) {
+			g_wait_service();
+		}
+	} else {
+		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	}
+	g_master_waiting.fetch_sub(1, std::memory_order_relaxed);
 	if (result == vk::Result::eErrorDeviceLost) {
 		DiagReportDeviceFault(m_graphics);
 		EXIT("GPU wait failed: ErrorDeviceLost, tick=%llu\n", static_cast<unsigned long long>(tick));

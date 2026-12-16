@@ -201,7 +201,12 @@ size_t      g_dirty_words_offset = 0;
 uint8_t     g_walker_check_on    = 1;
 struct DiagWalkerCheck {
 	std::atomic<uint64_t> slow {0}, deferred {0}, synced {0};
+	// [diag] speculation viability: loads whose bytes were GPU-written and pending, and how often the
+	// guest's unsynchronized value equalled the synchronized one.
+	std::atomic<uint64_t> pending {0}, same {0}, differ {0};
+	std::atomic<uint64_t> differ_by_class[128] {};
 } g_diag_walker_check;
+thread_local uint8_t t_last_site_uses = 0;
 // GPU copy of shader-only flat DWORDs (MaterializeResources' walk only).
 thread_local bool                                       t_allow_gpu_fills = false;
 thread_local std::vector<std::pair<uint32_t, uint64_t>> t_gpu_fills;
@@ -1696,11 +1701,23 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 		return 0;
 	}
 	SrtWalkerNoteFault(rip);
+	uint32_t   stale   = 0;
+	const bool pending = Libs::LibKernel::Memory::GpuBytesPending(address, sizeof(uint32_t)) &&
+	                     Libs::LibKernel::Memory::TryReadBacking(address, &stale, sizeof(stale));
 	uint32_t   value = 0;
 	const bool read  = Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
 	SrtWalkerClearFault();
 	if (read) {
 		g_diag_walker_check.synced++;
+		if (pending) {
+			g_diag_walker_check.pending++;
+			if (stale == value) {
+				g_diag_walker_check.same++;
+			} else {
+				g_diag_walker_check.differ++;
+				g_diag_walker_check.differ_by_class[t_last_site_uses & 127u]++;
+			}
+		}
 		return value;
 	}
 	// Not buffer memory: the plain load, which faults and is handled as any other guest access.
@@ -1717,6 +1734,16 @@ void SrtWalkerDiagReport() {
 	             (unsigned long long)g_diag_walker_check.slow.exchange(0),
 	             (unsigned long long)g_diag_walker_check.deferred.exchange(0),
 	             (unsigned long long)g_diag_walker_check.synced.exchange(0), g_walker_check_on ? "" : " (OFF)");
+	std::string classes;
+	for (uint32_t mask = 0; mask < 128u; ++mask)
+		if (const auto n = g_diag_walker_check.differ_by_class[mask].exchange(0); n != 0u)
+			classes += " " + std::to_string(mask) + ":" + std::to_string(n);
+	std::fprintf(stderr, "[diag] walker speculation 2s: %llu loads of pending GPU writes, unsynchronized value equal "
+	             "%llu, different %llu; different by use mask (1 flat,2 desc4,4 desc8,8 cond,16 host,32 ptr,64 "
+	             "derived):%s\n",
+	             (unsigned long long)g_diag_walker_check.pending.exchange(0),
+	             (unsigned long long)g_diag_walker_check.same.exchange(0),
+	             (unsigned long long)g_diag_walker_check.differ.exchange(0), classes.c_str());
 	// The switch is also polled here, so turning it back on works without slow loads.
 	g_walker_check_on = std::filesystem::exists("C:/Dev/kyty_walkercheck_off") ? 0u : 1u;
 }
@@ -1744,7 +1771,11 @@ void SrtWalkerNoteFault(uint64_t rip) {
 	LoadSite   key;
 	key.offset      = offset;
 	const auto site = std::lower_bound(found->second.begin(), found->second.end(), key);
-	if (site != found->second.end() && site->offset == offset) t_walker_fault_class = names[site->uses].c_str();
+	t_last_site_uses = 0;
+	if (site != found->second.end() && site->offset == offset) {
+		t_walker_fault_class = names[site->uses].c_str();
+		t_last_site_uses     = site->uses;
+	}
 }
 
 bool SrtWalkerDeferToGpu(uint64_t rip, uint64_t address) {

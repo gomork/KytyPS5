@@ -10,6 +10,12 @@ namespace Libs::Graphics {
 
 struct GraphicContext;
 
+// [diag] Whether a thread is blocked in MasterSemaphore::Wait right now.
+bool MasterSemaphoreWaiting();
+// While the GPU thread waits on the GPU, it serves requests that need no command recording
+// (`service`), polled in short slices; `applies` says whether the waiting thread may.
+void SetMasterWaitService(void (*service)(), bool (*applies)());
+
 class MasterSemaphore {
 public:
 	explicit MasterSemaphore(GraphicContext& graphics);

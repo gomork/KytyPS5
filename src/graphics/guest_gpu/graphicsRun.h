@@ -31,6 +31,10 @@ public:
 	[[nodiscard]] bool IsStopping();
 	void               SendCommand(Common::UniqueFunction<void>&& command);
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
+	// As SendCommandSync, but while the GPU thread waits on the GPU it may complete the request with
+	// `fast` instead (true = done; it must record no commands); `full` runs otherwise.
+	void               SendCommandSyncFast(Common::UniqueFunction<bool>&& fast, Common::UniqueFunction<void>&& full);
+	void               ServiceFastRequests(); // GPU thread, inside GPU waits
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> commands);
@@ -75,6 +79,14 @@ private:
 	Common::CondVar                                m_idle;
 	std::array<std::deque<Submission>, QueueCount> m_queues;
 	std::deque<Common::UniqueFunction<void>>       m_commands;
+	struct FastRequest {
+		Common::UniqueFunction<bool> fast;
+		bool                           claimed = false; // GPU thread only
+		std::binary_semaphore          done {0};
+	};
+	std::mutex                                     m_fast_mutex;
+	std::deque<std::shared_ptr<FastRequest>>       m_fast;
+	std::atomic_uint32_t                           m_pending_fast {0};
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;

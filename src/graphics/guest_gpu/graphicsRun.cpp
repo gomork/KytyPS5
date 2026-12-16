@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -39,6 +40,21 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+
+// Cheap guest faults served while the GPU thread waits on the GPU (C:/Dev/kyty_waitfaults_off: [diag] A/B).
+static bool FastRequestsInWaitApply() {
+	static int64_t checked = 0;
+	static bool    on      = true;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = !std::filesystem::exists("C:/Dev/kyty_waitfaults_off");
+	}
+	return g_gpu_state != nullptr && on;
+}
+
+static void ServeFastRequestsInWait() {
+	if (g_gpu_state != nullptr) g_gpu_state->ServiceFastRequests();
+}
 // [diag] Frames handed to presentation, for the GPU heartbeat.
 static std::atomic<uint32_t>      g_diag_flips        = 0;
 static std::atomic<int64_t>       g_diag_last_flip_ms = 0;
@@ -99,6 +115,53 @@ void GuestGpu::ProcessCommands() {
 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 		}
 		command();
+	}
+}
+
+void GuestGpu::SendCommandSyncFast(Common::UniqueFunction<bool>&& fast, Common::UniqueFunction<void>&& full) {
+	EXIT_IF(!fast || !full);
+	if (IsGpuThread()) {
+		full();
+		return;
+	}
+	auto request  = std::make_shared<FastRequest>();
+	request->fast = std::move(fast);
+	{
+		std::scoped_lock lock(m_fast_mutex);
+		m_fast.push_back(request);
+		m_pending_fast.fetch_add(1, std::memory_order_release);
+	}
+	SendCommand([this, request, operation = std::move(full)]() mutable {
+		if (!request->claimed) {
+			request->claimed = true;
+			operation();
+			request->done.release();
+		}
+		// Requests the full path finished leave the fast queue here when nothing served it.
+		std::scoped_lock lock(m_fast_mutex);
+		while (!m_fast.empty() && m_fast.front()->claimed) {
+			m_fast.pop_front();
+			m_pending_fast.fetch_sub(1, std::memory_order_acq_rel);
+		}
+	});
+	request->done.acquire();
+}
+
+void GuestGpu::ServiceFastRequests() {
+	while (m_pending_fast.load(std::memory_order_acquire) != 0) {
+		std::shared_ptr<FastRequest> request;
+		{
+			std::scoped_lock lock(m_fast_mutex);
+			if (m_fast.empty()) return;
+			request = std::move(m_fast.front());
+			m_fast.pop_front();
+			m_pending_fast.fetch_sub(1, std::memory_order_acq_rel);
+		}
+		if (request->claimed) continue;
+		if (request->fast()) {
+			request->claimed = true;
+			request->done.release();
+		}
 	}
 }
 
@@ -553,6 +616,7 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_state = gpu;
+	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));

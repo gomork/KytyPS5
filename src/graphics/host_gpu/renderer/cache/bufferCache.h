@@ -260,6 +260,11 @@ private:
 	uint64_t                               m_shared_granules = 0;
 	std::chrono::steady_clock::time_point  m_last_migration  = std::chrono::steady_clock::now();
 	void NoteHeapReadFault(Buffer& buffer, uint64_t vaddr);
+	// A read fault served while the GPU thread waits on the GPU: true when the window only needed
+	// unprotecting (writers finished, no write bits, nothing untracked); records no commands.
+	bool     TryFastReadFault(uint64_t vaddr, uint64_t size);
+	uint64_t m_download_guard_begin = 0, m_download_guard_end = 0; // range a sync download works on
+	uint32_t m_fast_fault_blocked   = 0;                           // operations that wait mid-change
 	void MigrateSharedGranules();
 	void ExpireHot(); // drops every hot mark, protecting the pages again
 	void DownloadTrackedNow(uint64_t vaddr, uint64_t size);

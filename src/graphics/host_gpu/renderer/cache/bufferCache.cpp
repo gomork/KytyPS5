@@ -569,6 +569,12 @@ struct DiagSparse {
 	double   migration_ms = 0, wait_ms = 0;
 } g_diag_sparse;
 
+// [diag] Faults from other threads: time until the GPU thread runs them vs time running them.
+struct DiagFaultLatency {
+	uint64_t remote = 0, during_gpu_wait = 0, fast_done = 0, fast_rejected = 0;
+	double   queue_ms = 0, work_ms = 0, during_gpu_wait_ms = 0;
+} g_diag_fault_latency;
+
 struct DiagShared {
 	uint64_t downloads = 0, waits = 0, skipped_uploads = 0, skipped_upload_bytes = 0;
 	double   wait_ms = 0;
@@ -665,6 +671,58 @@ void BufferCache::ExpireHot() {
 	}
 	m_hot_pages.clear();
 	m_hot_epoch = std::chrono::steady_clock::now();
+}
+
+bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
+	if (m_fast_fault_blocked != 0 || m_write_track == nullptr || WriteTrackOff() || TrackedReadbackEnabled()) return false;
+	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		g_diag_fault_latency.fast_done++;
+		return true; // settled meanwhile
+	}
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner) return false;
+	const auto& buffer = m_slot_buffers[*owner];
+	if (!buffer.IsInBounds(vaddr, size) || buffer.shared || buffer.sparse) return false;
+	const auto start = std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
+	const auto end   = std::min(std::max(start + DownloadWindowSize, vaddr + size), buffer.CpuAddress() + buffer.Size());
+	if (end > ShaderRecompiler::WriteTrackCoverage) return false;
+	if (m_download_guard_begin < end && start < m_download_guard_end) return false;
+	// Every tracked writer of the window finished, as DownloadBufferMemory requires to trust the bits.
+	constexpr uint64_t word_bytes = uint64_t {32} << 12u;
+	const auto         begin_w    = Common::AlignDown(start, word_bytes);
+	const auto         end_w      = Common::AlignUp(end, word_bytes);
+	const auto         newest     = NewestLargeMark(begin_w, end_w);
+	if (newest == 0u || newest >= m_scheduler.CurrentTick() || !m_scheduler.IsFree(newest)) return false;
+	std::vector<uint32_t> bits((end_w - begin_w) >> 17u);
+	m_write_track->Invalidate(begin_w >> 17u << 2u, bits.size() * sizeof(uint32_t));
+	std::memcpy(bits.data(), m_write_track->Mapped().data() + (begin_w >> 17u << 2u), bits.size() * sizeof(uint32_t));
+	const auto first_page = begin_w >> 12u;
+	// Nothing to copy: every GPU-written byte is tracked and its page's bit is clear.
+	bool needs_copy = false;
+	m_memory_tracker.ForEachDownloadRange<false>(start, end - start, [&](uint64_t address, uint64_t bytes) noexcept {
+		m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t first, uint64_t last) {
+			for (uint64_t at = first; at < last && !needs_copy;) {
+				const auto page     = at >> 12u;
+				const auto page_end = std::min(last, (page + 1u) << 12u);
+				const auto local    = page - first_page;
+				const bool written  = (bits[local >> 5u] >> (local & 31u) & 1u) != 0u;
+				needs_copy          = written || !m_tracked_ranges.Contains(at, page_end - at);
+				at                  = page_end;
+			}
+		});
+	});
+	if (needs_copy) {
+		g_diag_fault_latency.fast_rejected++;
+		return false;
+	}
+	m_memory_tracker.ForEachDownloadRange<false>(start, end - start, [&](uint64_t address, uint64_t bytes) noexcept {
+		m_gpu_modified_ranges.Subtract(address, bytes);
+		m_tracked_ranges.Subtract(address, bytes);
+		ForgetColorMetadataChecks(address, bytes);
+	});
+	m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+	g_diag_fault_latency.fast_done++;
+	return true;
 }
 
 void BufferCache::NoteHeapReadFault(Buffer& buffer, uint64_t vaddr) {
@@ -1012,6 +1070,19 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	// Fast faults served inside this download's GPU waits must not touch its range.
+	struct Guard {
+		BufferCache& cache;
+		uint64_t     begin, end;
+		Guard(BufferCache& c, uint64_t b, uint64_t e): cache(c), begin(c.m_download_guard_begin), end(c.m_download_guard_end) {
+			cache.m_download_guard_begin = b;
+			cache.m_download_guard_end   = e;
+		}
+		~Guard() {
+			cache.m_download_guard_begin = begin;
+			cache.m_download_guard_end   = end;
+		}
+	} guard {*this, vaddr, vaddr + size};
 	if (buffer.shared) {
 		// The GPU wrote guest RAM itself: only its writers must have finished. Writes are marked
 		// with the tick of the command buffer that records them (StampWrites).
@@ -1455,6 +1526,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             (unsigned long long)c.sync_skipped, c.sync_skipped_ms, (unsigned long long)c.hot_skipped_binds,
 			             TrackedReadbackEnabled() ? "" : " (OFF)");
 			ShaderRecompiler::IR::SrtWalkerDiagReport();
+			std::fprintf(stderr, "[diag] fault latency 2s: %llu faults from other threads, %.0f ms waiting for the GPU "
+			             "thread (%llu queued while it waited on the GPU: %.0f ms), %.0f ms handling; %llu served "
+			             "inside GPU waits, %llu needed the full path\n",
+			             (unsigned long long)g_diag_fault_latency.remote, g_diag_fault_latency.queue_ms,
+			             (unsigned long long)g_diag_fault_latency.during_gpu_wait, g_diag_fault_latency.during_gpu_wait_ms,
+			             g_diag_fault_latency.work_ms, (unsigned long long)g_diag_fault_latency.fast_done,
+			             (unsigned long long)g_diag_fault_latency.fast_rejected);
+			g_diag_fault_latency = {};
 			std::fprintf(stderr, "[diag] sparse heap 2s: %llu shared granules (%.0f MB); +%llu in %llu migrations (%.0f ms), "
 			             "%llu queued; %llu game read faults on the heap; %llu copies skipped, %llu writer waits (%.0f ms)\n",
 			             (unsigned long long)m_shared_granules, m_shared_granules / 16.0,
@@ -1606,7 +1685,24 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		captured                   = &g_diag_pending_stack;
 	}
 #endif
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, site, captured] {
+	const auto queued_at  = std::chrono::steady_clock::now();
+	const bool remote     = !GuestGpu::IsGpuThread();
+	const bool gpu_waited = remote && MasterSemaphoreWaiting(); // the GPU thread waits on the GPU now
+	auto full = [this, vaddr, size, is_write, site, captured, queued_at, remote, gpu_waited] {
+		const auto started = std::chrono::steady_clock::now();
+		struct WorkTimer {
+			bool                                  remote;
+			std::chrono::steady_clock::time_point started;
+			~WorkTimer() {
+				if (remote) g_diag_fault_latency.work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+			}
+		} work_timer {remote, started};
+		if (remote) {
+			const auto waited = std::chrono::duration<double, std::milli>(started - queued_at).count();
+			g_diag_fault_latency.remote++;
+			g_diag_fault_latency.queue_ms += waited;
+			if (gpu_waited) g_diag_fault_latency.during_gpu_wait++, g_diag_fault_latency.during_gpu_wait_ms += waited;
+		}
 		g_diag_download_site  = site;
 		g_diag_download_stack = captured;
 		DownloadTrackedNow(vaddr, size); // hot pages only
@@ -1656,7 +1752,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 			QueueBdaSync(vaddr, size);
 		}
-	});
+	};
+	auto& gpu = m_scheduler.Context().GetGpu();
+	if (remote && !is_write) {
+		gpu.SendCommandSyncFast([this, vaddr, size] { return TryFastReadFault(vaddr, size); }, std::move(full));
+	} else {
+		gpu.SendCommandSync(std::move(full));
+	}
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
@@ -2099,6 +2201,11 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::RunGarbageCollector() {
+	struct Block {
+		uint32_t& count;
+		explicit Block(uint32_t& c): count(c) { ++count; }
+		~Block() { --count; }
+	} block {m_fast_fault_blocked}; // its asynchronous downloads publish after a wait
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();

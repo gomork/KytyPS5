@@ -144,6 +144,8 @@ bool                   SrtGpuCopyCandidate(uint64_t vaddr, uint64_t size);
 // The always-writable backing bytes of a guest range when they are contiguous, else null (shared
 // GPU buffers import them).
 void*                  FindContiguousBacking(uint64_t vaddr, uint64_t size);
+// GPU thread: whether GPU-written bytes not yet in guest memory may cover the range (byte level).
+bool                   GpuBytesPending(uint64_t vaddr, uint64_t size);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
