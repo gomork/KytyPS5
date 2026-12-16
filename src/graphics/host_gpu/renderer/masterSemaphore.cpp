@@ -44,6 +44,10 @@ bool MasterSemaphoreWaiting() {
 void (*g_wait_service)()         = nullptr;
 bool (*g_wait_service_applies)() = nullptr;
 
+void ServeFastRequests() {
+	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) g_wait_service();
+}
+
 void SetMasterWaitService(void (*service)(), bool (*applies)()) {
 	g_wait_service_applies = applies;
 	g_wait_service         = service;
@@ -68,10 +72,11 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	g_master_waiting.fetch_add(1, std::memory_order_relaxed);
 	auto result = vk::Result::eTimeout;
 	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) {
-		constexpr uint64_t Slice = 50'000; // ns
+		constexpr uint64_t Slice = 20'000; // ns
 		while ((result = m_graphics.device.waitSemaphores(&wait_info, Slice)) == vk::Result::eTimeout) {
 			g_wait_service();
 		}
+		g_wait_service(); // what arrived during the last slice
 	} else {
 		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	}

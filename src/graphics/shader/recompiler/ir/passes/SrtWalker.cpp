@@ -3,6 +3,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "kernel/memory.h"
 
 #include <xbyak/xbyak.h>
@@ -1695,6 +1696,8 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 		g_walker_check_on = std::filesystem::exists("C:/Dev/kyty_walkercheck_off") ? 0u : 1u; // [diag] A/B
 	}
 	g_diag_walker_check.slow++;
+	ServeFastRequests(); // guest read faults that only need unprotecting
+
 	// As KytyExceptionHandler does for a faulting walker load.
 	if (Libs::LibKernel::Memory::SrtGpuCopyCandidate(address, sizeof(uint32_t)) && SrtWalkerDeferToGpu(rip, address)) {
 		g_diag_walker_check.deferred++;

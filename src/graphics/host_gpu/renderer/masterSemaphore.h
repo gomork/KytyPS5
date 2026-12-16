@@ -15,6 +15,8 @@ bool MasterSemaphoreWaiting();
 // While the GPU thread waits on the GPU, it serves requests that need no command recording
 // (`service`), polled in short slices; `applies` says whether the waiting thread may.
 void SetMasterWaitService(void (*service)(), bool (*applies)());
+// The same service at other points of the GPU thread where no buffer-cache operation is half done.
+void ServeFastRequests();
 
 class MasterSemaphore {
 public:

@@ -1986,6 +1986,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id, bool tracked) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	ServeFastRequests(); // guest read faults that only need unprotecting
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
