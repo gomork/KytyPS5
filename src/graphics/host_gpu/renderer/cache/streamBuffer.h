@@ -42,6 +42,10 @@ class Buffer {
 public:
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
+	// A buffer on imported host memory (VK_EXT_external_memory_host) at host_pointer: the GPU uses
+	// those bytes themselves. Handle() is null when the import failed.
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+	       vk::BufferUsageFlags flags, uint64_t size, void* host_pointer);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -73,6 +77,7 @@ public:
 
 	// BufferCache state lives directly on the resource.
 	bool   is_deleted   = false;
+	bool   shared       = false; // on imported guest RAM: no uploads or download copies
 	int    stream_score = 0;
 	size_t lru_id       = 0;
 
@@ -92,6 +97,7 @@ private:
 	vk::DeviceAddress             m_device_address = 0;
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
+	vk::DeviceMemory              m_imported   = nullptr;
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

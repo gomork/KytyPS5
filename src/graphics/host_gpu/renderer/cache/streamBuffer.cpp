@@ -110,7 +110,77 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 }
 
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+               vk::BufferUsageFlags flags, uint64_t size, void* host_pointer)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal),
+      m_cpu_address(cpu_address), m_size(size) {
+	const auto fail = [&](const char* step, vk::Result result) {
+		std::fprintf(stderr, "[diag] shared buffer 0x%llx size 0x%llx: %s failed (%s)\n",
+		             static_cast<unsigned long long>(cpu_address), static_cast<unsigned long long>(size), step,
+		             vk::to_string(result).c_str());
+		if (m_buffer != nullptr) graphics.device.destroyBuffer(m_buffer);
+		if (m_imported != nullptr) graphics.device.freeMemory(m_imported);
+		m_buffer   = nullptr;
+		m_imported = nullptr;
+	};
+	vk::MemoryHostPointerPropertiesEXT host_properties {};
+	auto result = graphics.device.getMemoryHostPointerPropertiesEXT(
+	    vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, host_pointer, &host_properties);
+	if (result != vk::Result::eSuccess) { fail("host pointer properties", result); return; }
+	vk::ExternalMemoryBufferCreateInfo external {};
+	external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+	vk::BufferCreateInfo buffer_info {};
+	buffer_info.pNext = &external;
+	buffer_info.size  = size;
+	buffer_info.usage = flags;
+	result            = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
+	if (result != vk::Result::eSuccess) { fail("create buffer", result); return; }
+	const auto requirements = graphics.device.getBufferMemoryRequirements(m_buffer);
+	// Prefer plain host-coherent, CPU-cached memory: the game reads what the GPU wrote.
+	const auto& types   = graphics.physical_device_memory_properties;
+	const auto  wanted  = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+	                    vk::MemoryPropertyFlagBits::eHostCached;
+	uint32_t    type    = UINT32_MAX;
+	const auto  allowed = host_properties.memoryTypeBits & requirements.memoryTypeBits;
+	for (uint32_t i = 0; i < types.memoryTypeCount; ++i) {
+		if ((allowed & (1u << i)) == 0) continue;
+		if (type == UINT32_MAX) type = i;
+		if (types.memoryTypes[i].propertyFlags == wanted) {
+			type = i;
+			break;
+		}
+	}
+	if (type == UINT32_MAX) { fail("memory type", vk::Result::eErrorFeatureNotPresent); return; }
+	vk::ImportMemoryHostPointerInfoEXT import {};
+	import.handleType   = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+	import.pHostPointer = host_pointer;
+	vk::MemoryAllocateFlagsInfo allocate_flags {};
+	allocate_flags.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
+	allocate_flags.pNext = &import;
+	vk::MemoryAllocateInfo allocate {};
+	allocate.pNext           = &allocate_flags;
+	allocate.allocationSize  = size;
+	allocate.memoryTypeIndex = type;
+	result                   = graphics.device.allocateMemory(&allocate, nullptr, &m_imported);
+	if (result != vk::Result::eSuccess) { fail("import", result); return; }
+	result = graphics.device.bindBufferMemory(m_buffer, m_imported, 0);
+	if (result != vk::Result::eSuccess) { fail("bind", result); return; }
+	if (flags & vk::BufferUsageFlagBits::eShaderDeviceAddress) {
+		vk::BufferDeviceAddressInfo address_info {};
+		address_info.buffer = m_buffer;
+		m_device_address    = graphics.device.getBufferAddress(address_info);
+	}
+	m_coherent = true;
+	std::fprintf(stderr, "[diag] shared buffer 0x%llx size 0x%llx imported (memory type %u)\n",
+	             static_cast<unsigned long long>(cpu_address), static_cast<unsigned long long>(size), type);
+}
+
 Buffer::~Buffer() {
+	if (m_imported != nullptr) {
+		m_graphics->device.destroyBuffer(m_buffer);
+		m_graphics->device.freeMemory(m_imported);
+		return;
+	}
 	if (m_buffer != nullptr) {
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}

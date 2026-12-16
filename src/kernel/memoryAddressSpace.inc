@@ -133,6 +133,20 @@ public:
 		    [](uint64_t, uint64_t) {});
 	}
 
+	// The backing bytes of [vaddr, vaddr + size) when they are one contiguous run, else null.
+	[[nodiscard]] uint8_t* ContiguousBacking(uint64_t vaddr, uint64_t size) const {
+		uint8_t* result = nullptr;
+		uint64_t runs   = 0;
+		bool     gaps   = false;
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t start, uint64_t) {
+			    if (runs++ == 0 && start == vaddr) result = m_backing_base + offset;
+		    },
+		    [&](uint64_t, uint64_t) { gaps = true; });
+		return runs == 1 && !gaps ? result : nullptr;
+	}
+
 	// Needs no lock: page entries are atomic and buckets live as long as the store.
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		if (size == 0 || UINT64_MAX - vaddr < size) {
@@ -499,6 +513,10 @@ public:
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
+
+	[[nodiscard]] uint8_t* ContiguousBacking(uint64_t vaddr, uint64_t size) const {
+		return Owns(vaddr, size) ? m_backing->ContiguousBacking(vaddr, size) : nullptr;
+	}
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {
 		m_backing->ZeroRange(backing_offset, size);

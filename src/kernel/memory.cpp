@@ -821,6 +821,10 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return TryReadBacking(vaddr, data, size);
 }
 
+void* FindContiguousBacking(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space != nullptr ? g_guest_address_space->ContiguousBacking(vaddr, size) : nullptr;
+}
+
 bool SrtGpuCopyCandidate(uint64_t vaddr, uint64_t size) {
 	static int64_t checked = 0;
 	static bool    on      = true;

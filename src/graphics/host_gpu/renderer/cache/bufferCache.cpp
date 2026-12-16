@@ -522,7 +522,8 @@ uint64_t BufferCache::RecordReadback() {
 	for (const auto& [b, e]: ranges) {
 		const auto id = FindBuffer(b, e - b);
 		if (IsBufferInvalid(id)) continue;
-		auto&                buffer = m_slot_buffers[id];
+		auto& buffer = m_slot_buffers[id];
+		if (buffer.shared) continue; // its faults only wait for the writer
 		const vk::BufferCopy copy {buffer.Offset(b), at, e - b};
 		native.copyBuffer(buffer.Handle(), m_readback_staging->Handle(), 1, &copy);
 		batch.copies.push_back({b, e - b, at});
@@ -541,6 +542,22 @@ uint64_t BufferCache::RecordReadback() {
 	g_diag_readback.batches++;
 	return id;
 }
+
+// Phase A of docs/shared-memory.md: a buffer of at least SharedMinimumSize whose guest bytes are
+// one backing run lives on that imported guest RAM. Boot-time switch: KYTY_SHARED_HEAP=1 or the file
+// C:/Dev/kyty_sharedheap_on (a buffer cannot change memory at run time).
+bool SharedHeapEnabled(const GraphicContext& graphics) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SHARED_HEAP");
+		return (value != nullptr && value[0] == '1') || std::filesystem::exists("C:/Dev/kyty_sharedheap_on");
+	}();
+	return enabled && graphics.external_memory_host_enabled;
+}
+
+struct DiagShared {
+	uint64_t downloads = 0, waits = 0, skipped_uploads = 0, skipped_upload_bytes = 0;
+	double   wait_ms = 0;
+} g_diag_shared;
 
 bool BufferCache::TrackedReadbackEnabled() {
 	static const bool enabled = [] {
@@ -928,6 +945,30 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	if (buffer.shared) {
+		// The GPU wrote guest RAM itself: only its writers must have finished. Writes are marked
+		// with the tick of the command buffer that records them (StampWrites).
+		g_diag_shared.downloads++;
+		if constexpr (!async) {
+			uint64_t newest = NewestLargeMark(vaddr, vaddr + size);
+			for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; ++page)
+				if (const auto found = g_diag_page_tick.find(page); found != g_diag_page_tick.end())
+					newest = std::max(newest, found->second);
+			if (newest != 0u && !m_scheduler.IsFree(std::min(newest, m_scheduler.CurrentTick()))) {
+				const auto start = std::chrono::steady_clock::now();
+				m_scheduler.Wait(std::min(newest, m_scheduler.CurrentTick()));
+				g_diag_shared.waits++;
+				g_diag_shared.wait_ms +=
+				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			}
+		}
+		m_memory_tracker.ForEachDownloadRange<false>(vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
+			m_gpu_modified_ranges.Subtract(address, bytes);
+			m_tracked_ranges.Subtract(address, bytes);
+			ForgetColorMetadataChecks(address, bytes);
+		});
+		return true;
+	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
 	const auto                  buffer_address = buffer.CpuAddress();
@@ -1310,6 +1351,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             (unsigned long long)c.sync_downloads, (unsigned long long)c.sync_pages, c.sync_ms,
 			             (unsigned long long)c.sync_skipped, c.sync_skipped_ms, (unsigned long long)c.hot_skipped_binds,
 			             TrackedReadbackEnabled() ? "" : " (OFF)");
+			std::fprintf(stderr, "[diag] shared memory 2s: %llu downloads as waits (%llu waited, %.0f ms), %llu uploads "
+			             "skipped (%.1f MB)\n",
+			             (unsigned long long)g_diag_shared.downloads, (unsigned long long)g_diag_shared.waits,
+			             g_diag_shared.wait_ms, (unsigned long long)g_diag_shared.skipped_uploads,
+			             g_diag_shared.skipped_upload_bytes / 1048576.0);
+			g_diag_shared = {};
 			std::fprintf(stderr, "[diag] srt gpu copy 2s: %llu bindings, %llu dwords copied on the GPU instead of waiting\n",
 			             (unsigned long long)c.gpu_fill_binds, (unsigned long long)c.gpu_fill_dwords);
 			c = {};
@@ -1585,9 +1632,27 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	size               = end - vaddr;
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
-	const auto id = m_slot_buffers.insert(
-	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
+	constexpr uint64_t SharedMinimumSize = uint64_t {1} << 30u;
+	const auto         flags             = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	const auto         length            = overlap.end - overlap.begin;
+	BufferId           id {};
+	bool               created = false;
+	if (length >= SharedMinimumSize && SharedHeapEnabled(m_graphics)) {
+		if (auto* backing = Libs::LibKernel::Memory::FindContiguousBacking(overlap.begin, length); backing != nullptr) {
+			id = m_slot_buffers.insert(m_graphics, m_scheduler, overlap.begin, flags, length, backing);
+			if (m_slot_buffers[id].Handle() != nullptr) {
+				m_slot_buffers[id].shared = true;
+				created                   = true;
+			} else {
+				m_slot_buffers.erase(id);
+			}
+		} else {
+			std::fprintf(stderr, "[diag] shared buffer 0x%llx size 0x%llx: guest bytes not one backing run\n",
+			             static_cast<unsigned long long>(overlap.begin), static_cast<unsigned long long>(length));
+		}
+	}
+	if (!created)
+		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin, flags, length);
 	const auto& buffer = m_slot_buffers[id];
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
@@ -1604,9 +1669,15 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
                                     bool is_texel_buffer, bool skip_hot) {
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
+	const bool shared = buffer.shared; // the GPU reads the guest's bytes themselves
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
+		    if (shared) {
+			    g_diag_shared.skipped_uploads++;
+			    g_diag_shared.skipped_upload_bytes += bytes;
+			    return;
+		    }
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
 		    total_size += bytes;
 	    },
@@ -1708,6 +1779,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	// reach guest memory through the collector at the next label.
 	const bool collect = is_written && tracked && TrackedReadbackEnabled();
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, collect);
+	if (is_written && buffer.shared) m_scheduler.RequestHostReadBarrier();
 	if (is_written) {
 		if (tracked) {
 			// Bytes an untracked writer modified since their last download keep needing it: the
