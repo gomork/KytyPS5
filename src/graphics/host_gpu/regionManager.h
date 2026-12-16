@@ -112,6 +112,37 @@ public:
 		}
 	}
 
+	// Marks [offset, offset + size) GPU-dirty except its hot pages (phase 3b: pages the CPU reads
+	// stay readable; their GPU writes reach guest memory through the collector).
+	void MarkGpuDirtyExceptHot(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		RegionBits changed(~m_gpu_dirty, start, end);
+		changed.AndNot(m_hot);
+		m_gpu_dirty.Or(changed);
+		UpdateProtection<true, true>(changed);
+	}
+
+	// GPU-dirty when neither CPU- nor GPU-dirty; returns whether it did (callers hold the lock).
+	bool MarkGpuDirtyIfClean(uint64_t offset, uint64_t size) {
+		if (IsModified<DirtySource::Cpu>(offset, size) || IsModified<DirtySource::Gpu>(offset, size)) return false;
+		ChangeState<DirtySource::Gpu, true>(offset, size);
+		return true;
+	}
+
+	void SetHot(uint64_t offset, uint64_t size, bool hot) {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (hot) {
+			m_hot.SetRange(start, end);
+		} else {
+			m_hot.UnsetRange(start, end);
+		}
+	}
+
+	[[nodiscard]] bool IsHot(uint64_t offset, uint64_t size) const {
+		const auto [start, end] = GetPageRange(offset, size);
+		return m_hot.Any(start, end);
+	}
+
 	template <DirtySource source, bool clear, typename Func>
 	void ForEachModifiedRange(uint64_t offset, uint64_t size, Func&& func) {
 		const auto [start, end] = GetPageRange(offset, size);
@@ -171,6 +202,7 @@ private:
 	uint64_t     m_cpu_addr = 0;
 	RegionBits   m_cpu_dirty;
 	RegionBits   m_gpu_dirty;
+	RegionBits   m_hot;
 };
 
 } // namespace Libs::Graphics

@@ -1096,7 +1096,10 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 && !GpuThreadDimsEnabled()) {
 		vk::DispatchIndirectCommand args;
-		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
+		{
+			const BufferCache::DiagReadSite site("emu-cp-indirect-args");
+			LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
+		}
 		if (DispatchSizeAbsurd(args.x, args.y, args.z, mode)) {
 			// [diag] Is this what the GPU wrote, or a stale CPU copy?
 			static uint32_t logged = 0;
@@ -1183,7 +1186,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			const uint64_t value  = data_sel == 1 ? static_cast<uint32_t>(data)
 			                        : data_sel == 2 ? data : Sync::ReadReferenceClock();
 			const auto     batch  = buffers.RecordReadback();
-			const auto     collect = BufferCache::TrackedReadbackEnabled() ? buffers.RecordTrackedCollect() : 0;
+			const auto     collect = buffers.RecordTrackedCollect(); // 0 unless phase 3b is on
 			const auto     serial = ++g_queued_label_serial;
 			g_queued_labels[vaddr] = {value, size, serial};
 			GetScheduler().DeferPriorityOperation(

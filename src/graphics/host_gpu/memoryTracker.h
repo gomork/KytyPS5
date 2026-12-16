@@ -26,6 +26,13 @@ public:
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	void               MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	// Phase 3b hot pages (pages the CPU reads): a written binding marked with skip_hot leaves them
+	// readable. Any thread for IsHot; SetHot on the GPU thread.
+	void               SetHot(uint64_t vaddr, uint64_t size, bool hot);
+	// Within one tracker region: GPU-dirty when neither CPU- nor GPU-dirty, atomically.
+	[[nodiscard]] bool MarkGpuModifiedIfClean(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool IsHot(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
@@ -71,7 +78,7 @@ public:
 
 	template <typename RangeFunc, typename UploadFunc>
 	void ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
-	                        UploadFunc&& upload_func) {
+	                        UploadFunc&& upload_func, bool skip_hot = false) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
@@ -87,8 +94,12 @@ public:
 		upload_func();
 		if (is_written) {
 			Iterate<false>(vaddr, size,
-			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-				               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+			               [skip_hot](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+				               if (skip_hot) {
+					               manager->MarkGpuDirtyExceptHot(offset, bytes);
+				               } else {
+					               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+				               }
 				               manager->lock.unlock();
 			               });
 		}

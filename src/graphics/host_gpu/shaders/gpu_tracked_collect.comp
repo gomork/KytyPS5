@@ -1,8 +1,9 @@
 #version 460
-// Write tracking, phase 3 (docs/readback-redesign.md): copies every 4 KiB guest page of one tracked
-// range whose bitmap bit is set to staging memory, lists it and clears its bit. One invocation per
-// bitmap word (32 pages). Pages that do not fit keep their bit for the next collection.
+// Write tracking, phase 3b (docs/readback-redesign.md): for each listed hot guest page (a page the
+// CPU reads), copies the 4 KiB page to its staging slot when its write-tracking bit is set, flags
+// it as copied and clears the bit. One workgroup per listed page.
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -12,48 +13,47 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Pages {
 	uvec4 data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer List {
-	uint count;
-	uint overflow;
-	uint page[];
+struct Entry {
+	uvec2 source; // device address of the page in its GPU buffer
+	uint  page;   // guest page index (address >> 12)
+	uint  pad;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Entries {
+	Entry entry[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Flags {
+	uint copied[];
 };
 
 layout(push_constant, std430) uniform Parameters {
-	Words bitmap;     // the whole write-tracking bitmap
-	Pages source;     // device address of guest page first_page in its GPU buffer
-	Pages staging;    // capacity pages
-	List  list;
-	uint  first_page; // guest page index (address >> 12)
-	uint  page_count;
-	uint  capacity;
-	uint  pad;
+	Words   bitmap;  // the whole write-tracking bitmap
+	Entries entries; // count entries
+	Pages   staging; // one page per entry
+	Flags   flags;   // one per entry: 1 when copied
+	uint    count;
+	uint    pad0, pad1, pad2;
 } p;
 
+shared uint s_written;
+
 void main() {
-	const uint first_word = p.first_page >> 5u;
-	const uint last_word  = (p.first_page + p.page_count - 1u) >> 5u;
-	const uint word_index = first_word + gl_GlobalInvocationID.x;
-	if (word_index > last_word) return;
-	uint bits = p.bitmap.word[word_index];
-	if (bits == 0u) return;
-	uint cleared = 0u;
-	while (bits != 0u) {
-		const int bit = findLSB(bits);
-		bits &= bits - 1u;
-		const uint page = word_index * 32u + uint(bit);
-		if (page < p.first_page || page >= p.first_page + p.page_count) continue;
-		const uint slot = atomicAdd(p.list.count, 1u);
-		if (slot >= p.capacity) {
-			atomicAdd(p.list.overflow, 1u);
-			continue;
-		}
-		const uint source = (page - p.first_page) * 256u;
-		const uint target = slot * 256u;
-		for (uint i = 0u; i < 256u; ++i) {
-			p.staging.data[target + i] = p.source.data[source + i];
-		}
-		p.list.page[slot] = page;
-		cleared |= 1u << uint(bit);
+	const uint index = gl_WorkGroupID.x;
+	if (index >= p.count) return;
+	const Entry entry = p.entries.entry[index];
+	const uint  word  = entry.page >> 5u;
+	const uint  bit   = 1u << (entry.page & 31u);
+	if (gl_LocalInvocationIndex == 0u) s_written = p.bitmap.word[word] & bit;
+	barrier();
+	if (s_written == 0u) {
+		if (gl_LocalInvocationIndex == 0u) p.flags.copied[index] = 0u;
+		return;
 	}
-	if (cleared != 0u) atomicAnd(p.bitmap.word[word_index], ~cleared);
+	Pages source = Pages(entry.source);
+	for (uint i = gl_LocalInvocationIndex; i < 256u; i += 64u) {
+		p.staging.data[index * 256u + i] = source.data[i];
+	}
+	if (gl_LocalInvocationIndex == 0u) {
+		p.flags.copied[index] = 1u;
+		atomicAnd(p.bitmap.word[word], ~bit);
+	}
 }

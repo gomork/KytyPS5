@@ -13,6 +13,9 @@
 
 #include <memory>
 #include <array>
+#include <chrono>
+#include <set>
+#include <unordered_set>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -57,6 +60,12 @@ public:
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	// [diag] Names the caller of the next ReadMemory calls on this thread (flush causes).
+	struct DiagReadSite {
+		explicit DiagReadSite(const char* site);
+		~DiagReadSite();
+		const char* previous;
+	};
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
@@ -84,15 +93,17 @@ public:
 	[[nodiscard]] static bool HonestLabelsEnabled(); // KYTY_HONEST_LABELS (on unless 0)
 	[[nodiscard]] uint64_t    RecordReadback();
 	void                      PublishReadback(uint64_t batch);
-	// Phase 3: tracked bindings stay readable (write-protected only); at each label a compute pass
-	// copies the pages their shaders wrote (bitmap) to staging, published at completion.
-	// Opt-in (copies every written page; overflows on Wolverine): KYTY_TRACKED_READBACK=1 or
-	// C:/Dev/kyty_trackedreadback_on. Needs honest labels.
+	// Phase 3b: a read fault on tracked GPU-written memory makes the faulting pages "hot": tracked
+	// bindings leave hot pages readable (write-protected only), and at each label a compute pass
+	// copies the hot pages their shaders wrote (bitmap) to staging, published at completion. Hot
+	// marks expire every HotLifetime (pages protected again; still-read ones fault and come back).
+	// Opt-in: KYTY_TRACKED_READBACK=1 or C:/Dev/kyty_trackedreadback_on. Needs honest labels.
 	[[nodiscard]] static bool TrackedReadbackEnabled();
 	[[nodiscard]] uint64_t    RecordTrackedCollect();
 	void                      PublishTrackedCollect(uint64_t id);
-	// Any thread: false only when no tracked binding ever covered the region (2 MiB granules).
-	[[nodiscard]] bool        MayBeTracked(uint64_t vaddr, uint64_t size) const;
+	// Any thread: whether the region has hot pages (whose guest copy may lag GPU writes until the
+	// next label; ReadMemory brings them up to date).
+	[[nodiscard]] bool        IsHot(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsHot(vaddr, size); }
 	// [diag] Describes the tracking state of a range and reads what the GPU buffer holds there
 	// (copy + wait), for comparing with what a CPU read returned.
 	void                   DiagDescribe(uint64_t vaddr, uint64_t size);
@@ -175,7 +186,7 @@ private:
 	void ChangeRegister(BufferId id);
 	void DeleteBuffer(BufferId id);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
-	                                     bool is_written, bool is_texel_buffer);
+	                                     bool is_written, bool is_texel_buffer, bool skip_hot = false);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
 	                  uint64_t total_size);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
@@ -216,20 +227,30 @@ private:
 	uint64_t                                          m_write_seq     = 0;
 	uint64_t                                          m_seq_floor     = 0; // batches below it never publish
 	struct CollectSlot {
-		std::unique_ptr<Buffer> staging;
-		std::unique_ptr<Buffer> list;
+		std::unique_ptr<Buffer> staging; // one page per entry
+		std::unique_ptr<Buffer> flags;   // one uint per entry: copied
+		std::unique_ptr<Buffer> entries; // device address + page per entry
+		std::vector<uint64_t>   pages;   // guest page index per entry
 		uint64_t                tick       = 0;
 		uint64_t                generation = 0;
 		bool                    busy       = false;
 	};
 	static constexpr uint32_t CollectSlots    = 16;
-	static constexpr uint32_t CollectCapacity = 1024; // pages per slot
+	static constexpr uint32_t CollectCapacity = 4096; // pages per slot, and the hot-page limit
 	std::array<CollectSlot, CollectSlots>             m_collect_slots;
 	uint32_t                                          m_collect_next = 0;
-	std::vector<std::pair<uint64_t, uint64_t>>        m_collect_ranges; // tracked bindings since the last label
+	RangeSet                                          m_collect_ranges; // tracked bindings since the last label
 	vk::PipelineLayout                                m_collect_layout   = nullptr;
 	vk::Pipeline                                      m_collect_pipeline = nullptr;
-	std::unique_ptr<std::atomic<uint8_t>[]>           m_tracked_coarse;
+	std::set<uint64_t>                                m_hot_pages; // 4 KB guest page indices
+	// Expired hot pages protected again: their bits may have been cleared by a collection that does
+	// not publish them (GPU-dirty), so their next download must not skip them as unwritten.
+	std::unordered_set<uint64_t>                      m_force_download;
+	void AddGpuModifiedExceptHot(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HotWritePending(uint64_t begin, uint64_t end) const;
+	std::chrono::steady_clock::time_point             m_hot_epoch = std::chrono::steady_clock::now();
+	void MarkHot(uint64_t vaddr, uint64_t size);
+	void ExpireHot(); // drops every hot mark, protecting the pages again
 	void DownloadTrackedNow(uint64_t vaddr, uint64_t size);
 	void PublishPendingCollects();
 	std::unique_ptr<Buffer>                           m_write_track;

@@ -87,6 +87,35 @@ void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+void MemoryTracker::MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
+	Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+	});
+}
+
+void MemoryTracker::SetHot(uint64_t vaddr, uint64_t size, bool hot) {
+	Iterate<true>(vaddr, size, [hot](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		manager->SetHot(offset, bytes, hot);
+	});
+}
+
+bool MemoryTracker::MarkGpuModifiedIfClean(uint64_t vaddr, uint64_t size) {
+	bool marked = false;
+	Iterate<true>(vaddr, size, [&marked](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		marked = manager->MarkGpuDirtyIfClean(offset, bytes);
+	});
+	return marked;
+}
+
+bool MemoryTracker::IsHot(uint64_t vaddr, uint64_t size) {
+	return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		return manager->IsHot(offset, bytes);
+	});
+}
+
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);

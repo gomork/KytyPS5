@@ -179,6 +179,7 @@ static void ShaderApplyAttribSemantics(ShaderVertexInputInfo&          info,
 		uint32_t size = in.size_in_elements;
 
 		uint32_t attrib = 0;
+		const Libs::Graphics::BufferCache::DiagReadSite site("emu-vertex-attribs");
 		LibKernel::Memory::ReadGuestMemory(attrib_address + in.semantic * sizeof(attrib), &attrib,
 		                                   sizeof(attrib));
 		if (debug_dump) {
