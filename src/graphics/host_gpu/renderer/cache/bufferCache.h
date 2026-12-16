@@ -104,6 +104,9 @@ public:
 	// Any thread: whether the region has hot pages (whose guest copy may lag GPU writes until the
 	// next label; ReadMemory brings them up to date).
 	[[nodiscard]] bool        IsHot(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsHot(vaddr, size); }
+	// Copies GPU-written guest DWORDs, in order with the GPU work, from the buffers holding them into
+	// dst at dst_offset + 4 * index (fills: index, guest address).
+	void CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst, uint64_t dst_offset);
 	// [diag] Describes the tracking state of a range and reads what the GPU buffer holds there
 	// (copy + wait), for comparing with what a CPU read returned.
 	void                   DiagDescribe(uint64_t vaddr, uint64_t size);

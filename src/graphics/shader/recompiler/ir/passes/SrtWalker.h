@@ -88,6 +88,18 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);
+// [diag] The exception handler names the walker load it completes (what the loaded value feeds:
+// flat slots, 4- or 8-DWORD descriptors, conditions, host values, other loads' addresses) for the
+// flush diagnostics of the reads it causes on this thread.
+void        SrtWalkerNoteFault(uint64_t rip);
+const char* SrtWalkerFaultClass();
+void        SrtWalkerClearFault();
+// GPU copy of shader-only flat DWORDs: while allowed (MaterializeResources' walk), a walker load
+// whose value only fills flat slots unchanged can complete as zero when its bytes are GPU-written;
+// the slots and the address are recorded for the renderer to copy on the GPU.
+bool                                       SrtWalkerDeferToGpu(uint64_t rip, uint64_t address);
+void                                       SrtWalkerAllowGpuFills(bool allow);
+std::vector<std::pair<uint32_t, uint64_t>> SrtWalkerTakeGpuFills();
 
 // Nonnegative affine coefficients: element zero is constant, remaining elements are
 // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.

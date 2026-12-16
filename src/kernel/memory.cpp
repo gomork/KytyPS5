@@ -15,6 +15,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <filesystem>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -817,6 +819,19 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		}
 	}
 	return TryReadBacking(vaddr, data, size);
+}
+
+bool SrtGpuCopyCandidate(uint64_t vaddr, uint64_t size) {
+	static int64_t checked = 0;
+	static bool    on      = true;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = !std::filesystem::exists("C:/Dev/kyty_srtgpucopy_off"); // [diag] run-time A/B
+	}
+	if (!on || g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) || !Graphics::GuestGpu::IsGpuThread())
+		return false;
+	auto& buffers = GetGpuResources().GetBufferCache();
+	return buffers.HasGpuDirtyBytes(vaddr, size) && buffers.IsRegionGpuModified(vaddr, size);
 }
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {

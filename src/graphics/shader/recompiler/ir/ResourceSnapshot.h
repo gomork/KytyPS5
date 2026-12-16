@@ -38,6 +38,10 @@ struct ResourceSnapshot {
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;
+	// Flat SRT DWORDs the walk left to the GPU: (flat DWORD index, guest address). Their bytes were
+	// GPU-written and only the shader uses them, so the renderer copies them on the GPU into the
+	// uploaded flat buffer instead of the host waiting for the GPU to read them.
+	std::vector<std::pair<uint32_t, uint64_t>> gpu_fills;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

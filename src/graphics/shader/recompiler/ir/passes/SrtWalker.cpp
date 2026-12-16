@@ -11,7 +11,11 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -169,6 +173,24 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+
+// [diag] What each walker's guest loads feed (bit set), by code offset of the load instruction.
+enum LoadUse : uint8_t {
+	UseFlat = 1, UseDescriptor4 = 2, UseDescriptor8 = 4, UseCondition = 8, UseHostValue = 16, UsePointer = 32,
+	UseFlatDerived = 64 // a flat slot takes a value computed from the load, not the load itself
+};
+struct LoadSite {
+	uint32_t              offset = 0; // code offset of the load instruction
+	uint8_t               uses   = 0;
+	std::vector<uint32_t> flat;       // flat DWORDs that take the loaded value unchanged
+	bool operator<(const LoadSite& other) const { return offset < other.offset; }
+};
+std::mutex                                                             g_load_sites_mutex;
+std::unordered_map<const Xbyak::CodeGenerator*, std::vector<LoadSite>> g_load_sites;
+thread_local const char*                                               t_walker_fault_class = nullptr;
+// GPU copy of shader-only flat DWORDs (MaterializeResources' walk only).
+thread_local bool                                       t_allow_gpu_fills = false;
+thread_local std::vector<std::pair<uint32_t, uint64_t>> t_gpu_fills;
 
 class RuntimeValidator {
 public:
@@ -446,6 +468,9 @@ private:
 	void EmitNode(uint32_t index);
 	void EmitRead(const Node& node);
 	void EmitStrict(const Node& node);
+	void ClassifyLoads(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+	                   const std::vector<std::vector<Operand>>& descriptors, const std::vector<Operand>& outputs);
+	std::vector<std::pair<uint32_t, const Node*>> m_load_sites; // [diag] code offset, load node
 
 	ResourcePlan&                                     m_plan;
 	Xbyak::CodeGenerator&                             m_code;
@@ -1026,6 +1051,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.ja(zero, Near);
 		}
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
+		m_load_sites.emplace_back(static_cast<uint32_t>(c.getSize()), &node);
 		c.mov(c.eax, c.dword[c.r10]);
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
@@ -1450,6 +1476,69 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	m_plan.srt_user_data = m_user_data;
 	c.readyRE();
 	EXIT_IF(Xbyak::GetError() != 0);
+	ClassifyLoads(conditions, reads, descriptors, outputs);
+}
+
+void WalkerCompiler::ClassifyLoads(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+                                   const std::vector<std::vector<Operand>>& descriptors,
+                                   const std::vector<Operand>& outputs) {
+	std::vector<uint8_t> use(m_nodes.size(), 0u), seen(m_nodes.size(), 0u);
+	const auto is_read = [](const Inst& inst) {
+		const auto op = inst.GetOpcode();
+		return op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
+		       op == ValueOpcode::LoadBufferU32;
+	};
+	// A load's own result takes the root's use; whatever forms its address or buffer handle is a pointer.
+	const auto visit = [&](auto& self, const Operand& operand, uint8_t kind) -> void {
+		if (operand.kind != Kind::Node || operand.value >= m_nodes.size()) return;
+		const auto index = static_cast<size_t>(operand.value);
+		if ((seen[index] & kind) != 0u) return;
+		seen[index] |= kind;
+		const auto& node = m_nodes[index];
+		if (node.inst != nullptr && is_read(*node.inst)) {
+			use[index] |= kind;
+			for (const auto& arg: node.args) self(self, arg, UsePointer);
+			return;
+		}
+		for (const auto& arg: node.args) self(self, arg, kind);
+	};
+	std::vector<std::vector<uint32_t>> identity(m_nodes.size());
+	for (size_t slot = 0; slot < reads.size(); ++slot) {
+		const auto& operand = reads[slot];
+		const bool  direct  = operand.kind == Kind::Node && operand.value < m_nodes.size() &&
+		                     m_nodes[operand.value].inst != nullptr && is_read(*m_nodes[operand.value].inst);
+		if (direct) {
+			const auto index = static_cast<size_t>(operand.value);
+			use[index] |= UseFlat;
+			identity[index].push_back(m_plan.srt_reads[slot].flat_offset);
+			if ((seen[index] & UseFlat) == 0u) {
+				seen[index] |= UseFlat;
+				for (const auto& arg: m_nodes[index].args) visit(visit, arg, UsePointer);
+			}
+		} else {
+			visit(visit, operand, UseFlatDerived);
+		}
+	}
+	for (const auto& operand: conditions) visit(visit, operand, UseCondition);
+	for (const auto& operand: outputs) visit(visit, operand, UseHostValue);
+	for (size_t source = 0; source < descriptors.size(); ++source) {
+		const auto kind = m_plan.descriptor_sources[source].dword_count > 4u ? UseDescriptor8 : UseDescriptor4;
+		for (const auto& operand: descriptors[source]) visit(visit, operand, kind);
+	}
+	std::unordered_map<const Node*, size_t> indices;
+	for (size_t index = 0; index < m_nodes.size(); ++index) indices.emplace(&m_nodes[index], index);
+	std::vector<LoadSite> sites;
+	for (const auto& [offset, node]: m_load_sites) {
+		const auto found = indices.find(node);
+		auto&      site  = sites.emplace_back();
+		site.offset      = offset;
+		if (found == indices.end()) continue;
+		site.uses = use[found->second];
+		if (site.uses == UseFlat) site.flat = identity[found->second];
+	}
+	std::sort(sites.begin(), sites.end());
+	std::scoped_lock lock(g_load_sites_mutex);
+	g_load_sites[&m_code] = std::move(sites);
 }
 
 } // namespace
@@ -1522,6 +1611,64 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
+}
+
+void SrtWalkerNoteFault(uint64_t rip) {
+	static const auto names = [] {
+		std::array<std::string, 128> result;
+		const std::array<const char*, 7> parts {"flat", "desc4", "desc8", "condition", "host-value", "pointer",
+		                                        "flat-derived"};
+		for (uint32_t mask = 0; mask < 128u; ++mask) {
+			std::string name = "walker:";
+			for (uint32_t bit = 0; bit < parts.size(); ++bit)
+				if ((mask & (1u << bit)) != 0u) name += std::string(name.back() == ':' ? "" : "+") + parts[bit];
+			if (mask == 0u) name += "unused";
+			result[mask] = name;
+		}
+		return result;
+	}();
+	t_walker_fault_class = "walker:unknown-site";
+	if (t_running_walker == nullptr) return;
+	const auto offset = static_cast<uint32_t>(rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()));
+	std::scoped_lock lock(g_load_sites_mutex);
+	const auto found = g_load_sites.find(t_running_walker);
+	if (found == g_load_sites.end()) return;
+	LoadSite   key;
+	key.offset      = offset;
+	const auto site = std::lower_bound(found->second.begin(), found->second.end(), key);
+	if (site != found->second.end() && site->offset == offset) t_walker_fault_class = names[site->uses].c_str();
+}
+
+bool SrtWalkerDeferToGpu(uint64_t rip, uint64_t address) {
+	if (!t_allow_gpu_fills || t_running_walker == nullptr) return false;
+	const auto offset = static_cast<uint32_t>(rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()));
+	std::scoped_lock lock(g_load_sites_mutex);
+	const auto found = g_load_sites.find(t_running_walker);
+	if (found == g_load_sites.end()) return false;
+	LoadSite   key;
+	key.offset      = offset;
+	const auto site = std::lower_bound(found->second.begin(), found->second.end(), key);
+	if (site == found->second.end() || site->offset != offset || site->uses != UseFlat || site->flat.empty())
+		return false;
+	for (const auto flat: site->flat) t_gpu_fills.emplace_back(flat, address);
+	return true;
+}
+
+void SrtWalkerAllowGpuFills(bool allow) {
+	t_allow_gpu_fills = allow;
+	t_gpu_fills.clear();
+}
+
+std::vector<std::pair<uint32_t, uint64_t>> SrtWalkerTakeGpuFills() {
+	return std::exchange(t_gpu_fills, {});
+}
+
+const char* SrtWalkerFaultClass() {
+	return t_walker_fault_class;
+}
+
+void SrtWalkerClearFault() {
+	t_walker_fault_class = nullptr;
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {

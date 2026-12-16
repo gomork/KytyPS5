@@ -647,7 +647,17 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// needs no readback. Otherwise the load retries once its fault is handled, or
 			// reads zero.
 			uint32_t value = 0;
-			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
+			// A load whose value only fills flat slots: the renderer copies its GPU-written bytes on
+			// the GPU, so it completes as zero without waiting for them.
+			if (Libs::LibKernel::Memory::SrtGpuCopyCandidate(info->r10, sizeof(value)) &&
+			    Libs::Graphics::ShaderRecompiler::IR::SrtWalkerDeferToGpu(info->exception_address, info->r10)) {
+				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, 0u);
+				return true;
+			}
+			Libs::Graphics::ShaderRecompiler::IR::SrtWalkerNoteFault(info->exception_address);
+			const bool read = Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value));
+			Libs::Graphics::ShaderRecompiler::IR::SrtWalkerClearFault();
+			if (!read &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 				return true;

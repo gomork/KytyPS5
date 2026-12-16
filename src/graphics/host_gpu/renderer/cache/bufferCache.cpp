@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/threads.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -331,6 +332,7 @@ struct DiagCollect {
 	uint64_t collects = 0, entries = 0, pages = 0, skipped = 0, no_slot = 0, sync_downloads = 0, sync_pages = 0;
 	uint64_t marked = 0, expired = 0, hot_full = 0, sync_skipped = 0, hot_skipped_binds = 0;
 	double   sync_ms = 0, sync_skipped_ms = 0;
+	uint64_t gpu_fill_binds = 0, gpu_fill_dwords = 0;
 } g_diag_collect;
 
 struct DiagReadback {
@@ -571,6 +573,35 @@ void BufferCache::AddGpuModifiedExceptHot(uint64_t vaddr, uint64_t size) {
 bool BufferCache::HotWritePending(uint64_t begin, uint64_t end) const {
 	if (m_collect_ranges.Intersects(begin, end - begin)) return true;
 	return false;
+}
+
+void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst,
+                                uint64_t dst_offset) {
+	if (fills.empty()) return;
+	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
+	for (const auto& [index, address]: fills) {
+		const auto id = FindBuffer(address, 4u);
+		if (IsBufferInvalid(id)) continue;
+		const auto& buffer = m_slot_buffers[id];
+		copies.push_back({buffer.Handle(), vk::BufferCopy {buffer.Offset(address), dst_offset + uint64_t {index} * 4u, 4u}});
+	}
+	if (copies.empty()) return;
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto        native = command.Handle();
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before,
+	                       0, nullptr, 0, nullptr);
+	for (const auto& [source, copy]: copies) native.copyBuffer(source, dst, 1, &copy);
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eMemoryRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after,
+	                       0, nullptr, 0, nullptr);
+	g_diag_collect.gpu_fill_binds++;
+	g_diag_collect.gpu_fill_dwords += copies.size();
 }
 
 void BufferCache::MarkHot(uint64_t vaddr, uint64_t size) {
@@ -1279,6 +1310,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             (unsigned long long)c.sync_downloads, (unsigned long long)c.sync_pages, c.sync_ms,
 			             (unsigned long long)c.sync_skipped, c.sync_skipped_ms, (unsigned long long)c.hot_skipped_binds,
 			             TrackedReadbackEnabled() ? "" : " (OFF)");
+			std::fprintf(stderr, "[diag] srt gpu copy 2s: %llu bindings, %llu dwords copied on the GPU instead of waiting\n",
+			             (unsigned long long)c.gpu_fill_binds, (unsigned long long)c.gpu_fill_dwords);
 			c = {};
 			{
 				auto&    rs        = g_diag_read_set;
@@ -1400,8 +1433,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		}
 	} fault_timer {fault_start};
+	const char* walker = ShaderRecompiler::IR::SrtWalkerFaultClass();
 	const char* site = is_write                   ? "game-write-fault"
 	                   : g_diag_read_site != nullptr ? g_diag_read_site
+	                   : walker != nullptr           ? walker
 	                   : GuestGpu::IsGpuThread()     ? "gpu-thread-untagged"
 	                                                 : "game-read-fault";
 	DiagStack* captured = nullptr;

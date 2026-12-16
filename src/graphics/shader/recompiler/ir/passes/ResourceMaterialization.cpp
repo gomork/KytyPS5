@@ -2075,7 +2075,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		~CaptureScope() { t_capture_ranges = saved; }
 	} capture_scope {t_capture_ranges};
 	t_capture_ranges = capture_reads ? &reads : nullptr;
-	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
+	SrtWalkerAllowGpuFills(true);
+	const bool walked = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
+	snapshot.gpu_fills = SrtWalkerTakeGpuFills();
+	SrtWalkerAllowGpuFills(false);
+	if (!walked) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
 	}
