@@ -86,6 +86,10 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	    &native_buffer, &m_allocation, &allocation_result));
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
+		std::fprintf(stderr, "[diag] buffer creation failed: %s, size 0x%llx\n", vk::to_string(result).c_str(),
+		             static_cast<unsigned long long>(size));
+		if (result == vk::Result::eErrorDeviceLost) DiagReportDeviceFault(const_cast<GraphicContext&>(graphics));
+		else DiagBreadcrumbReport();
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 

@@ -182,14 +182,17 @@ struct SideCopy {
 };
 SideCopy* g_side_copy = nullptr;
 
+// Opt-in (C:/Dev/kyty_sidecopy_on): with marks taken at bind time it read GPU-written arguments
+// before their writer ran (stale indirect-dispatch sizes, GPU hangs); 3 boots with it off were clean.
+// Its gain was within noise (7.3 vs 7.1 fps).
 bool SideCopyEnabled() {
 	static int64_t checked = 0;
-	static bool    off     = false;
+	static bool    on      = false;
 	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
 		checked = now;
-		off     = std::filesystem::exists("C:/Dev/kyty_sidecopy_off"); // [diag] run-time A/B
+		on      = std::filesystem::exists("C:/Dev/kyty_sidecopy_on"); // [diag] run-time A/B
 	}
-	return !off;
+	return on;
 }
 struct DiagDownloads {
 	uint64_t older = 0, current = 0, unknown = 0;
@@ -266,10 +269,55 @@ struct DiagWriteTrack {
 	uint64_t filtered_pages = 0, kept_pages = 0, windows = 0, skipped_windows = 0, not_settled = 0;
 	uint64_t waits_done = 0; // newest tracked writer already finished
 	uint64_t wide = 0;       // faults that settled a TrackedWindowSize window
+	uint64_t untracked_kept = 0; // untracked dirty ranges a tracked binding left untracked
 	double   wait_ms = 0, fault_ms = 0;
 	uint64_t faults = 0;
 } g_diag_write_track;
 } // namespace
+
+void BufferCache::DiagDescribe(uint64_t vaddr, uint64_t size) {
+	const auto page   = vaddr >> 12u;
+	const auto found  = g_diag_page_tick.find(page);
+	uint32_t   bit    = 2u;
+	if (m_write_track != nullptr && vaddr + size <= ShaderRecompiler::WriteTrackCoverage) {
+		const auto* words = reinterpret_cast<const uint32_t*>(m_write_track->Mapped().data());
+		bit               = (words[page >> 5u] >> (page & 31u)) & 1u;
+	}
+	std::fprintf(stderr,
+	             "[diag]   state 0x%llx+%llu: page gpu-modified %d, dirty bytes %d, tracked %d, bitmap bit %u (2 = n/a), "
+	             "page tick %lld, newest large mark %llu, current tick %llu\n",
+	             (unsigned long long)vaddr, (unsigned long long)size, m_memory_tracker.IsRegionGpuModified(vaddr, size),
+	             m_gpu_modified_ranges.Intersects(vaddr, size), m_tracked_ranges.Intersects(vaddr, size), bit,
+	             found != g_diag_page_tick.end() ? (long long)found->second : -1LL,
+	             (unsigned long long)NewestLargeMark(vaddr, vaddr + size), (unsigned long long)m_scheduler.CurrentTick());
+}
+
+bool BufferCache::DiagReadGpuBuffer(uint64_t vaddr, uint64_t size, void* out) {
+	const auto id = FindBuffer(vaddr, size);
+	if (IsBufferInvalid(id)) return false;
+	auto&      buffer   = m_slot_buffers[id];
+	auto       download = m_download_buffer.MapDownload(size, 64);
+	auto&      command  = m_scheduler.Current();
+	command.EndRendering();
+	const auto        native = command.Handle();
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before,
+	                       0, nullptr, 0, nullptr);
+	const vk::BufferCopy copy {buffer.Offset(vaddr), download.offset, size};
+	native.copyBuffer(buffer.Handle(), download.buffer->Handle(), 1, &copy);
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &after, 0,
+	                       nullptr, 0, nullptr);
+	const auto tick = m_scheduler.CurrentTick();
+	m_scheduler.Wait(tick);
+	download.buffer->Invalidate(download.offset, size);
+	std::memcpy(out, download.mapped, size);
+	return true;
+}
 
 bool BufferCache::WriteTrackActive(uint64_t vaddr, uint64_t size) {
 	return m_write_track != nullptr && vaddr != 0 && size != 0 &&
@@ -280,7 +328,21 @@ uint64_t BufferCache::WriteTrackAddress() const {
 	return m_write_track != nullptr ? m_write_track->BufferDeviceAddress() : 0;
 }
 
+void BufferCache::StampWrites() {
+	if (m_unstamped_writes.empty()) return;
+	const auto tick    = m_scheduler.CurrentTick();
+	auto       pending = std::move(m_unstamped_writes);
+	m_unstamped_writes.clear();
+	for (const auto& [vaddr, size]: pending) DiagNoteGpuWrite(vaddr, size, tick);
+	m_unstamped_writes.clear(); // DiagNoteGpuWrite queues them again
+}
+
 void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
+	m_unstamped_writes.emplace_back(vaddr, size);
+	if (m_unstamped_writes.size() > (1u << 16u)) {
+		// A path that never stamps: keep the list bounded (a later tick is the safe direction).
+		m_unstamped_writes.clear();
+	}
 	if (size > (1u << 20u)) {
 		NoteLargeMark(vaddr, vaddr + size, tick);
 		return;
@@ -389,9 +451,23 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (bits != nullptr && bits_changed) {
+		// The GPU clears the bits, in order with its own work: a CPU store to the mapping does not
+		// reach a copy of the word in the GPU's L2, and a shader that finds its bit still set there
+		// would not set it again. Every writer of these words has finished (newest above) and none
+		// is recorded in the current command buffer, so the words equal the local copy until then.
+		// A read before this update executes sees the old bits and downloads again: conservative.
 		const auto offset = bits_first_page >> 5u << 2u;
-		std::memcpy(m_write_track->Mapped().data() + offset, local_bits.data(), local_bits.size() * sizeof(uint32_t));
-		m_write_track->Flush(offset, local_bits.size() * sizeof(uint32_t));
+		auto&      command = m_scheduler.Current();
+		command.EndRendering();
+		const auto native = command.Handle();
+		native.updateBuffer(m_write_track->Handle(), offset, local_bits.size() * sizeof(uint32_t), local_bits.data());
+		vk::MemoryBarrier after {};
+		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		after.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+		                      vk::AccessFlagBits::eHostRead;
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 1,
+		                       &after, 0, nullptr, 0, nullptr);
 	}
 	if (copies.empty()) {
 		if (filtered) g_diag_write_track.skipped_windows++;
@@ -459,12 +535,20 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			{
 				Common::LockGuard lock(graphics.queue_mutex);
 				if (const auto result = graphics.queue.submit(1, &submit_info, side_copy.fence); result != vk::Result::eSuccess) {
+					if (result == vk::Result::eErrorDeviceLost) {
+						DiagMeshCountersOnDeviceLost();
+						DiagReportDeviceFault(graphics);
+					}
 					EXIT("side copy submit failed: %s, %zu copies, %llu bytes, window 0x%llx+0x%llx\n",
 					     vk::to_string(result).c_str(), copies.size(), (unsigned long long)total_size,
 					     (unsigned long long)vaddr, (unsigned long long)size);
 				}
 			}
-			EXIT_IF(side_copy.device.waitForFences(1, &side_copy.fence, VK_TRUE, UINT64_MAX) != vk::Result::eSuccess);
+			if (const auto result = side_copy.device.waitForFences(1, &side_copy.fence, VK_TRUE, UINT64_MAX);
+			    result != vk::Result::eSuccess) {
+				if (result == vk::Result::eErrorDeviceLost) DiagReportDeviceFault(graphics);
+				EXIT("side copy wait failed: %s\n", vk::to_string(result).c_str());
+			}
 			EXIT_IF(side_copy.device.resetFences(1, &side_copy.fence) != vk::Result::eSuccess);
 			download.buffer->Invalidate(download.offset, total_size);
 			for (const auto& copy: copies) {
@@ -591,12 +675,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			std::fprintf(stderr, "[diag] sync downloads by marking program:%s\n", programs.c_str());
 			auto& w = g_diag_write_track;
 			std::fprintf(stderr, "[diag] write track 2s: windows %llu (not settled %llu, all clean %llu), pages skipped %llu, kept %llu%s; "
-			             "writer wait %.0f ms (%llu already done); fault handling %llu faults %.0f ms, %llu wide\n",
+			             "writer wait %.0f ms (%llu already done); fault handling %llu faults %.0f ms, %llu wide; untracked kept %llu\n",
 			             (unsigned long long)w.windows, (unsigned long long)w.not_settled,
 			             (unsigned long long)w.skipped_windows, (unsigned long long)w.filtered_pages,
 			             (unsigned long long)w.kept_pages, WriteTrackOff() ? " (OFF)" : "", w.wait_ms,
 			             (unsigned long long)w.waits_done, (unsigned long long)w.faults, w.fault_ms,
-			             (unsigned long long)w.wide);
+			             (unsigned long long)w.wide, (unsigned long long)w.untracked_kept);
 			w = {};
 			std::string faults;
 			for (const auto& [program, v]: d.fault_programs)
@@ -947,12 +1031,26 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
-		m_gpu_modified_ranges.Add(vaddr, size);
 		if (tracked) {
+			// Bytes an untracked writer modified since their last download keep needing it: the
+			// bitmap has no bits for those writes. Only the rest of the binding becomes tracked.
+			std::vector<std::pair<uint64_t, uint64_t>> untracked;
+			m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t start, uint64_t end) {
+				uint64_t at = start;
+				m_tracked_ranges.ForEachInRange(start, end - start, [&](uint64_t first, uint64_t last) {
+					if (at < first) untracked.emplace_back(at, first);
+					at = std::max(at, last);
+				});
+				if (at < end) untracked.emplace_back(at, end);
+			});
 			m_tracked_ranges.Add(vaddr, size);
+			for (const auto& [start, end]: untracked) m_tracked_ranges.Subtract(start, end - start);
+			m_scheduler.RequestHostReadBarrier();
+			g_diag_write_track.untracked_kept += untracked.size();
 		} else {
 			m_tracked_ranges.Subtract(vaddr, size);
 		}
+		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 		DiagNoteGpuWrite(vaddr, size, m_scheduler.CurrentTick());
 	}
@@ -1007,6 +1105,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	dst->Fill(dst_offset, size, value);
+	StampWrites();
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
@@ -1046,6 +1145,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id)
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+	StampWrites();
 }
 
 bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {

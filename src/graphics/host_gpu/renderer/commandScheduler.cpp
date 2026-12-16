@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
+#include <vector>
+#include <cstring>
+#include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
 
@@ -301,9 +304,142 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	return m_command;
 }
 
+namespace {
+constexpr uint32_t BreadcrumbSlots = 1u << 14u;
+struct Breadcrumb {
+	uint32_t id = 0, kind = 0;
+	uint64_t a = 0, b = 0;
+	uint32_t x = 0, y = 0, z = 0;
+};
+VkBuffer                g_breadcrumb_buffer = VK_NULL_HANDLE;
+VmaAllocation           g_breadcrumb_allocation = nullptr;
+volatile uint32_t*      g_breadcrumb_marks = nullptr; // per slot: started id, finished id
+std::vector<Breadcrumb> g_breadcrumbs;
+uint32_t                g_breadcrumb_next = 0;
+} // namespace
+
+void DiagBreadcrumbInit(GraphicContext& graphics) {
+	const char* value = std::getenv("KYTY_BREADCRUMBS");
+	if (value == nullptr || value[0] != '1') return;
+	if (!graphics.buffer_marker_enabled) {
+		std::fprintf(stderr, "[diag] breadcrumbs: VK_AMD_buffer_marker unavailable\n");
+		return;
+	}
+	VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	info.size  = uint64_t {BreadcrumbSlots} * 8u;
+	info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	VmaAllocationCreateInfo allocation {};
+	allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+	allocation.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+	allocation.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	VmaAllocationInfo result {};
+	if (vmaCreateBuffer(graphics.allocator, &info, &allocation, &g_breadcrumb_buffer, &g_breadcrumb_allocation,
+	                    &result) != VK_SUCCESS) {
+		std::fprintf(stderr, "[diag] breadcrumbs: buffer creation failed\n");
+		return;
+	}
+	g_breadcrumb_marks = static_cast<volatile uint32_t*>(result.pMappedData);
+	std::memset(const_cast<uint32_t*>(g_breadcrumb_marks), 0, static_cast<size_t>(info.size));
+	g_breadcrumbs.resize(BreadcrumbSlots);
+	std::fprintf(stderr, "[diag] breadcrumbs: on (%u slots)\n", BreadcrumbSlots);
+}
+
+uint32_t DiagBreadcrumbBegin(vk::CommandBuffer buffer, uint32_t kind, uint64_t a, uint64_t b, uint32_t x, uint32_t y,
+                             uint32_t z) {
+	if (g_breadcrumb_marks == nullptr) return 0;
+	if (++g_breadcrumb_next == 0u) ++g_breadcrumb_next;
+	const auto id   = g_breadcrumb_next;
+	const auto slot = id & (BreadcrumbSlots - 1u);
+	g_breadcrumbs[slot] = {id, kind, a, b, x, y, z};
+	buffer.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, vk::Buffer(g_breadcrumb_buffer), slot * 8u, id);
+	return id;
+}
+
+void DiagBreadcrumbEnd(vk::CommandBuffer buffer, uint32_t id) {
+	if (g_breadcrumb_marks == nullptr || id == 0u) return;
+	const auto slot = id & (BreadcrumbSlots - 1u);
+	buffer.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eBottomOfPipe, vk::Buffer(g_breadcrumb_buffer),
+	                            slot * 8u + 4u, id);
+}
+
+void DiagBreadcrumbReport() {
+	if (g_breadcrumb_marks == nullptr) return;
+	static const char* const kinds[] = {"?", "dispatch", "dispatch-indirect", "draw", "draw-indirect", "mesh", "task"};
+	uint32_t newest_started = 0, newest_finished = 0;
+	std::vector<const Breadcrumb*> open;
+	for (uint32_t slot = 0; slot < BreadcrumbSlots; ++slot) {
+		const auto& crumb    = g_breadcrumbs[slot];
+		const auto  started  = g_breadcrumb_marks[slot * 2u];
+		const auto  finished = g_breadcrumb_marks[slot * 2u + 1u];
+		if (crumb.id == 0u || started != crumb.id) continue;
+		newest_started = std::max(newest_started, started);
+		if (finished == crumb.id) {
+			newest_finished = std::max(newest_finished, finished);
+		} else {
+			open.push_back(&crumb);
+		}
+	}
+	std::sort(open.begin(), open.end(), [](const auto* l, const auto* r) { return l->id < r->id; });
+	std::fprintf(stderr, "[diag] breadcrumbs: recorded up to %u, GPU started up to %u, finished up to %u; %zu started "
+	                     "and not finished:\n",
+	             g_breadcrumb_next, newest_started, newest_finished, open.size());
+	for (size_t i = 0; i < open.size() && i < 24u; ++i) {
+		const auto& c = *open[i];
+		std::fprintf(stderr, "[diag]   #%u %s 0x%016llx 0x%016llx (%u, %u, %u)\n", c.id, kinds[c.kind < 7u ? c.kind : 0u],
+		             static_cast<unsigned long long>(c.a), static_cast<unsigned long long>(c.b), c.x, c.y, c.z);
+	}
+	std::fflush(stderr);
+}
+
+// [diag] VK_EXT_device_fault report after a device loss.
+void DiagReportDeviceFault(GraphicContext& graphics) {
+	if (!graphics.device_fault_enabled) {
+		DiagBreadcrumbReport();
+		std::fprintf(stderr, "[diag] device fault: extension unavailable\n");
+		return;
+	}
+	const auto get = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(graphics.device.getProcAddr("vkGetDeviceFaultInfoEXT"));
+	if (get == nullptr) return;
+	VkDeviceFaultCountsEXT counts {VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+	if (get(static_cast<VkDevice>(graphics.device), &counts, nullptr) != VK_SUCCESS && counts.addressInfoCount == 0u &&
+	    counts.vendorInfoCount == 0u) {
+		DiagBreadcrumbReport();
+		std::fprintf(stderr, "[diag] device fault: no information\n");
+		return;
+	}
+	std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+	std::vector<VkDeviceFaultVendorInfoEXT>  vendors(counts.vendorInfoCount);
+	counts.vendorBinarySize = 0;
+	VkDeviceFaultInfoEXT info {VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+	info.pAddressInfos = addresses.data();
+	info.pVendorInfos  = vendors.data();
+	const auto result  = get(static_cast<VkDevice>(graphics.device), &counts, &info);
+	DiagBreadcrumbReport();
+	std::fprintf(stderr, "[diag] device fault (%d): %s; %u addresses, %u vendor entries\n", static_cast<int>(result),
+	             info.description, counts.addressInfoCount, counts.vendorInfoCount);
+	for (const auto& a: addresses) {
+		std::fprintf(stderr, "[diag]   address type %d: 0x%016llx precision 0x%llx\n", static_cast<int>(a.addressType),
+		             static_cast<unsigned long long>(a.reportedAddress), static_cast<unsigned long long>(a.addressPrecision));
+	}
+	for (const auto& v: vendors) {
+		std::fprintf(stderr, "[diag]   vendor: %s code 0x%llx data 0x%llx\n", v.description,
+		             static_cast<unsigned long long>(v.vendorFaultCode), static_cast<unsigned long long>(v.vendorFaultData));
+	}
+	std::fflush(stderr);
+}
+
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 
+	if (m_host_read_barrier) {
+		m_host_read_barrier = false;
+		m_command.EndRendering();
+		vk::MemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost,
+		                                   {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	}
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -337,7 +473,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
-		if (result == vk::Result::eErrorDeviceLost) DiagMeshCountersOnDeviceLost();
+		if (result == vk::Result::eErrorDeviceLost) {
+			DiagMeshCountersOnDeviceLost();
+			DiagReportDeviceFault(m_graphics);
+		}
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 

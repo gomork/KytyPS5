@@ -884,6 +884,29 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	}
 }
 
+// [diag] Recent bindings, to find which shader had a stale-read address bound and how.
+struct DiagBinding {
+	uint64_t hash = 0, tick = 0, address = 0, size = 0;
+	bool     written = false, tracked = false;
+};
+static std::array<DiagBinding, 16384> g_diag_bindings {};
+static uint32_t                       g_diag_binding_next = 0;
+
+void DiagBindingsNear(uint64_t address, uint64_t size) {
+	uint32_t printed = 0;
+	for (uint32_t i = 0; i < g_diag_bindings.size() && printed < 12u; ++i) {
+		const auto& b = g_diag_bindings[(g_diag_binding_next - 1u - i) % g_diag_bindings.size()];
+		if (b.hash == 0 && b.address == 0) break;
+		if (b.address < address + size && address < b.address + b.size) {
+			std::fprintf(stderr, "[diag]   bound by 0x%016llx tick %llu: 0x%llx+0x%llx %s%s\n", (unsigned long long)b.hash,
+			             (unsigned long long)b.tick, (unsigned long long)b.address, (unsigned long long)b.size,
+			             b.written ? "WRITTEN" : "read-only", b.tracked ? " tracked" : "");
+			printed++;
+		}
+	}
+	if (printed == 0) std::fprintf(stderr, "[diag]   no recent binding covers 0x%llx\n", (unsigned long long)address);
+}
+
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	const auto& program  = prepared.runtime->module->info;
@@ -915,6 +938,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		                     m_context.GetBufferCache().WriteTrackAddress() != 0u &&
 		                     m_context.GetBufferCache().WriteTrackActive(source.address, source.size);
 		g_diag_marking_program = program.shader_hash;
+		g_diag_bindings[g_diag_binding_next++ % g_diag_bindings.size()] = {
+		    program.shader_hash, m_context.GetCommandScheduler().CurrentTick(), source.address, source.size,
+		    resource.written, tracked};
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
 		                                              resource, buffer_offset, tracked);
 		if (tracked) {

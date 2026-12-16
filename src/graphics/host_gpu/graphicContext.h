@@ -28,6 +28,8 @@ struct GraphicContext {
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
+	bool                               device_fault_enabled                  = false; // [diag] VK_EXT_device_fault
+	bool                               buffer_marker_enabled                 = false; // [diag] VK_AMD_buffer_marker
 	bool                               compute_subgroup_size_control_enabled = false;
 	// Mesh pipelines can require their stage's subgroup size (the guest wave size).
 	bool                               mesh_subgroup_size_control_enabled    = false;

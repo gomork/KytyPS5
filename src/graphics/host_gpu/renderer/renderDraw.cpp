@@ -1259,6 +1259,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		label.pLabelName = text.c_str();
 		label_functions.begin(static_cast<VkCommandBuffer>(vk_buffer), &label);
 	}
+	uint32_t crumb = 0;
+	{
+		const auto& sh_ctx = buffer.GetShaders();
+		const auto  vs     = mesh_active ? sh_ctx.GetVs().gs_regs.data_addr : sh_ctx.GetVs().es_regs.data_addr;
+		crumb = DiagBreadcrumbBegin(vk_buffer, mesh_task ? 6u : mesh_active ? 5u : args_buffer.first ? 4u : 3u, vs,
+		                            state.ps_active ? sh_ctx.GetPs().ps_regs.data_addr : 0u, mesh_groups,
+		                            draw.instance_count, draw.index_count);
+	}
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
@@ -1272,6 +1280,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
 	}
+	DiagBreadcrumbEnd(vk_buffer, crumb);
+	m_context.GetBufferCache().StampWrites();
 	if (draw_labels) label_functions.end(static_cast<VkCommandBuffer>(vk_buffer));
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);

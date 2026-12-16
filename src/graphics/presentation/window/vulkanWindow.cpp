@@ -411,6 +411,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	graphics.device_fault_enabled      = add(VK_EXT_DEVICE_FAULT_EXTENSION_NAME); // [diag]
+	graphics.buffer_marker_enabled     = add(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // [diag] GPU breadcrumbs
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
@@ -730,6 +732,24 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
+
+	// [diag] VK_EXT_device_fault: what the GPU faulted on when the device is lost.
+	VkPhysicalDeviceFaultFeaturesEXT fault_features {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+	if (graphics.device_fault_enabled) {
+		VkPhysicalDeviceFaultFeaturesEXT query {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+		VkPhysicalDeviceFeatures2        features2 {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &query};
+		physical_device.getFeatures2(reinterpret_cast<vk::PhysicalDeviceFeatures2*>(&features2));
+		if (query.deviceFault == VK_TRUE) {
+			fault_features.deviceFault = VK_TRUE;
+			fault_features.deviceFaultVendorBinary = VK_FALSE;
+			auto& info                 = create.get();
+			fault_features.pNext       = const_cast<void*>(info.pNext);
+			info.pNext                 = &fault_features;
+		} else {
+			graphics.device_fault_enabled = false;
+		}
+	}
+	std::fprintf(stderr, "[diag] VK_EXT_device_fault %s\n", graphics.device_fault_enabled ? "enabled" : "unavailable");
 
 	vk::Device device = nullptr;
 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),

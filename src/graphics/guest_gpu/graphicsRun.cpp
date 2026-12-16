@@ -1018,8 +1018,38 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	}
 }
 
+// A dispatch this large runs until Windows resets the driver (seen: 823 x 434298 x 24622 groups from
+// arguments read on the CPU). Real dispatches stay far below this.
+// [diag] Opt-in (KYTY_DIAG_DISPATCH_GUARD=1), not a fix: skips and explains absurd dispatch sizes.
+static bool DispatchGuardEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DIAG_DISPATCH_GUARD");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+static bool DispatchSizeAbsurd(uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
+	if (!DispatchGuardEnabled()) return false;
+	// In double: three 32-bit factors overflow a 64-bit product.
+	const double count   = static_cast<double>(x) * static_cast<double>(y) * static_cast<double>(z);
+	const bool   threads = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	return count > (threads ? 17179869184.0 : 67108864.0);
+}
+
+void DiagAddressWritersNear(uint64_t address);            // [diag] renderCompute.cpp
+void DiagBindingsNear(uint64_t address, uint64_t size);   // [diag] descriptors.cpp
+
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
+	if (DispatchSizeAbsurd(thread_group_x, thread_group_y, thread_group_z, mode)) {
+		static uint32_t logged = 0;
+		if (logged++ < 32u)
+			std::fprintf(stderr, "[diag] SKIPPED absurd dispatch (%u, %u, %u) mode 0x%x cs 0x%llx\n", thread_group_x,
+			             thread_group_y, thread_group_z, mode,
+			             static_cast<unsigned long long>(m_sh_ctx.GetCs().cs_regs.data_addr));
+		return;
+	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
@@ -1035,6 +1065,24 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		vk::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
+		if (DispatchSizeAbsurd(args.x, args.y, args.z, mode)) {
+			// [diag] Is this what the GPU wrote, or a stale CPU copy?
+			static uint32_t logged = 0;
+			if (logged++ < 16u) {
+				auto& buffers = m_renderer.GetBufferCache();
+				std::fprintf(stderr, "[diag] absurd indirect dispatch args at 0x%llx: CPU read (%u, %u, %u)\n",
+				             static_cast<unsigned long long>(args_addr), args.x, args.y, args.z);
+				buffers.DiagDescribe(args_addr, sizeof(args));
+				vk::DispatchIndirectCommand gpu {};
+				if (buffers.DiagReadGpuBuffer(args_addr, sizeof(gpu), &gpu)) {
+					std::fprintf(stderr, "[diag]   GPU buffer holds (%u, %u, %u)%s\n", gpu.x, gpu.y, gpu.z,
+					             (gpu.x != args.x || gpu.y != args.y || gpu.z != args.z) ? " -> STALE CPU READ" : "");
+				}
+				DiagAddressWritersNear(args_addr);
+				DiagBindingsNear(args_addr, sizeof(args));
+				std::fflush(stderr);
+			}
+		}
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
 	}

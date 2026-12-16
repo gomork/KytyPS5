@@ -17,6 +17,15 @@ namespace Libs::Graphics {
 
 // [diag] Prints the KYTY_DIAG_MESH_COUNT counters (renderContext.cpp); for device-lost exits.
 void DiagMeshCountersOnDeviceLost();
+void DiagReportDeviceFault(GraphicContext& graphics); // [diag] VK_EXT_device_fault report
+// [diag] GPU breadcrumbs (VK_AMD_buffer_marker, KYTY_BREADCRUMBS=1): a top-of-pipe marker before and a
+// bottom-of-pipe marker after each guest dispatch and draw; after a device loss the report lists the
+// work that started and never finished.
+void     DiagBreadcrumbInit(GraphicContext& graphics);
+uint32_t DiagBreadcrumbBegin(vk::CommandBuffer buffer, uint32_t kind, uint64_t a, uint64_t b, uint32_t x, uint32_t y,
+                             uint32_t z);
+void     DiagBreadcrumbEnd(vk::CommandBuffer buffer, uint32_t id);
+void     DiagBreadcrumbReport();
 
 class CommandScheduler {
 public:
@@ -27,6 +36,9 @@ public:
 	void           Begin(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
 	void           EndRendering() { m_command.EndRendering(); }
 	void           Flush();
+	// Shader writes in the current command buffer must reach host-visible memory once it
+	// completes (write tracking reads its bitmap on the CPU): a barrier to HOST_READ ends it.
+	void           RequestHostReadBarrier() noexcept { m_host_read_barrier = true; }
 	void           Flush(SubmitInfo& submit);
 	void           Finish();
 	CommandBuffer& BeginCommand();
@@ -94,6 +106,7 @@ private:
 	CommandPool                  m_command_pool;
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
+	bool m_host_read_barrier = false;
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;

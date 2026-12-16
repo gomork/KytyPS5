@@ -70,6 +70,15 @@ public:
 	// Write tracking (ShaderRecompiler::WriteTrackCoverage): a written binding over this range can
 	// have its shader record the pages it writes; 0 = no bitmap.
 	[[nodiscard]] bool     WriteTrackActive(uint64_t vaddr, uint64_t size);
+	// Write marks are taken when a binding is obtained, but the work that writes is recorded later,
+	// possibly after a submission in between. Called right after recording a dispatch, draw, fill or
+	// copy: re-marks the writes obtained since the last call with the tick that really holds them.
+	// The side-copy and write-tracking checks trust a mark only once its tick is submitted.
+	void                   StampWrites();
+	// [diag] Describes the tracking state of a range and reads what the GPU buffer holds there
+	// (copy + wait), for comparing with what a CPU read returned.
+	void                   DiagDescribe(uint64_t vaddr, uint64_t size);
+	bool                   DiagReadGpuBuffer(uint64_t vaddr, uint64_t size, void* out);
 	[[nodiscard]] uint64_t WriteTrackAddress() const;
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
@@ -156,6 +165,7 @@ private:
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick); // [diag]
+	std::vector<std::pair<uint64_t, uint64_t>> m_unstamped_writes;      // marked since the last StampWrites
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;

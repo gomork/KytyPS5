@@ -225,7 +225,48 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
 // takes from user data or scalar loads before the dispatch reads it.
+// [diag] Recent dispatches of shaders that write through device addresses, with their address bases.
+struct DiagAddressWriter {
+	uint64_t hash = 0, tick = 0;
+	std::array<uint64_t, 4> bases {};
+	uint32_t count = 0;
+};
+static std::array<DiagAddressWriter, 256> g_diag_address_writers {};
+static uint32_t                           g_diag_address_writer_next = 0;
+
+void DiagAddressWritersNear(uint64_t address) {
+	uint32_t printed = 0;
+	for (uint32_t i = 0; i < g_diag_address_writers.size() && printed < 8u; ++i) {
+		const auto& w = g_diag_address_writers[(g_diag_address_writer_next - 1u - i) % g_diag_address_writers.size()];
+		if (w.hash == 0) break;
+		for (uint32_t b = 0; b < w.count && b < w.bases.size(); ++b) {
+			const auto base = w.bases[b];
+			if (base <= address + (uint64_t {16} << 20u) && address <= base + (uint64_t {64} << 20u)) {
+				std::fprintf(stderr, "[diag]   address writer 0x%016llx tick %llu base 0x%llx (%+lld bytes to the read)\n",
+				             (unsigned long long)w.hash, (unsigned long long)w.tick, (unsigned long long)base,
+				             (long long)(address - base));
+				printed++;
+				break;
+			}
+		}
+	}
+	if (printed == 0) std::fprintf(stderr, "[diag]   no recent address writer near 0x%llx\n", (unsigned long long)address);
+}
+
 static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
+	if (stage.module->info.has_address_writes) {
+		auto& w = g_diag_address_writers[g_diag_address_writer_next++ % g_diag_address_writers.size()];
+		w       = {};
+		w.hash  = stage.module->info.shader_hash;
+		w.tick  = context.GetCommandScheduler().CurrentTick();
+		const auto& info = stage.module->info.info;
+		const auto& flat = stage.resources->flattened_srt;
+		const auto& user = stage.resources->user_data;
+		for (const auto [low, high]: info.address_bases)
+			if (w.count < w.bases.size()) w.bases[w.count++] = flat[low] | uint64_t {flat[high]} << 32u;
+		for (const auto [low, high]: info.user_address_bases)
+			if (w.count < w.bases.size()) w.bases[w.count++] = user[low] | uint64_t {user[high]} << 32u;
+	}
 	const auto back = [&context](uint32_t low, uint32_t high) {
 		const auto base = low | uint64_t {high} << 32u;
 		for (uint64_t index = 0; index <= 2; ++index) {
@@ -682,7 +723,11 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 		}
 	} else {
 		const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0);
+		const auto crumb = DiagBreadcrumbBegin(vk_buffer, 1u, input_info.stage.module->info.shader_hash,
+		                                       (uint64_t {g_diag_split_id} << 32u | g_diag_split_pass), thread_group_x, thread_group_y, thread_group_z);
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+		DiagBreadcrumbEnd(vk_buffer, crumb);
+		m_context.GetBufferCache().StampWrites();
 		DiagGpuTimerEnd(vk_buffer, diag_timer);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
@@ -758,7 +803,11 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0);
+	const auto crumb = DiagBreadcrumbBegin(vk_buffer, 2u, input_info.stage.module->info.shader_hash, (uint64_t {g_diag_split_id} << 32u | g_diag_split_pass),
+	                                       0u, 0u, 0u);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	DiagBreadcrumbEnd(vk_buffer, crumb);
+	m_context.GetBufferCache().StampWrites();
 	DiagGpuTimerEnd(vk_buffer, diag_timer);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
