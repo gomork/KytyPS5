@@ -1351,6 +1351,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             (unsigned long long)c.sync_downloads, (unsigned long long)c.sync_pages, c.sync_ms,
 			             (unsigned long long)c.sync_skipped, c.sync_skipped_ms, (unsigned long long)c.hot_skipped_binds,
 			             TrackedReadbackEnabled() ? "" : " (OFF)");
+			ShaderRecompiler::IR::SrtWalkerDiagReport();
 			std::fprintf(stderr, "[diag] shared memory 2s: %llu downloads as waits (%llu waited, %.0f ms), %llu uploads "
 			             "skipped (%.1f MB)\n",
 			             (unsigned long long)g_diag_shared.downloads, (unsigned long long)g_diag_shared.waits,
@@ -1415,6 +1416,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		m_write_track->Flush(0, m_write_track->Size());
 	}
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
+	ShaderRecompiler::IR::SrtWalkerSetDirtyTable(m_memory_tracker.RegionTable(), m_memory_tracker.GpuDirtyWordsOffset());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
 	m_scheduler.BeginCommand();

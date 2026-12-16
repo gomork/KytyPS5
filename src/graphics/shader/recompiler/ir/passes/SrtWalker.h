@@ -92,6 +92,11 @@ uint32_t SrtWalkerLoadLength(uint64_t rip);
 // flat slots, 4- or 8-DWORD descriptors, conditions, host values, other loads' addresses) for the
 // flush diagnostics of the reads it causes on this thread.
 void        SrtWalkerNoteFault(uint64_t rip);
+// The walker tests the buffer cache's GPU-dirty bits before each guest load and synchronizes
+// GPU-written pages in SrtWalkerSlowLoad (rip: the load's code address) instead of faulting.
+void        SrtWalkerSetDirtyTable(const void* regions, size_t words_offset);
+uint32_t    SrtWalkerSlowLoad(uint64_t address, uint64_t rip);
+void        SrtWalkerDiagReport(); // [diag] every 2 s at most
 const char* SrtWalkerFaultClass();
 void        SrtWalkerClearFault();
 // GPU copy of shader-only flat DWORDs: while allowed (MaterializeResources' walk), a walker load

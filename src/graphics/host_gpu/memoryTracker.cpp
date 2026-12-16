@@ -110,6 +110,12 @@ bool MemoryTracker::MarkGpuModifiedIfClean(uint64_t vaddr, uint64_t size) {
 	return marked;
 }
 
+size_t MemoryTracker::GpuDirtyWordsOffset() {
+	const RegionManager probe(m_page_manager, 0);
+	return static_cast<size_t>(static_cast<const uint8_t*>(probe.GpuDirtyWords()) -
+	                           reinterpret_cast<const uint8_t*>(&probe));
+}
+
 bool MemoryTracker::IsHot(uint64_t vaddr, uint64_t size) {
 	return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		return manager->IsHot(offset, bytes);

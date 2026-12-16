@@ -3,6 +3,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "kernel/memory.h"
 
 #include <xbyak/xbyak.h>
 
@@ -10,6 +11,10 @@
 #include <bit>
 #include <cstring>
 #include <deque>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
@@ -188,6 +193,15 @@ struct LoadSite {
 std::mutex                                                             g_load_sites_mutex;
 std::unordered_map<const Xbyak::CodeGenerator*, std::vector<LoadSite>> g_load_sites;
 thread_local const char*                                               t_walker_fault_class = nullptr;
+// Software check of GPU-written pages before each walker load (instead of relying on the page
+// fault): the buffer cache's tracker region table and the GPU-dirty words' offset in a region.
+const void* g_dirty_regions      = nullptr;
+size_t      g_dirty_words_offset = 0;
+// Run-time switch (C:/Dev/kyty_walkercheck_off), read by the generated code.
+uint8_t     g_walker_check_on    = 1;
+struct DiagWalkerCheck {
+	std::atomic<uint64_t> slow {0}, deferred {0}, synced {0};
+} g_diag_walker_check;
 // GPU copy of shader-only flat DWORDs (MaterializeResources' walk only).
 thread_local bool                                       t_allow_gpu_fills = false;
 thread_local std::vector<std::pair<uint32_t, uint64_t>> t_gpu_fills;
@@ -468,6 +482,8 @@ private:
 	void EmitNode(uint32_t index);
 	void EmitRead(const Node& node);
 	void EmitStrict(const Node& node);
+	Xbyak::Label m_slow_load; // shared out-of-line call of SrtWalkerSlowLoad
+	bool         m_slow_used = false;
 	void ClassifyLoads(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
 	                   const std::vector<std::vector<Operand>>& descriptors, const std::vector<Operand>& outputs);
 	std::vector<std::pair<uint32_t, const Node*>> m_load_sites; // [diag] code offset, load node
@@ -1050,9 +1066,38 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.cmp(c.r11, c.rcx);
 			c.ja(zero, Near);
 		}
+		// A page the GPU wrote (tracker GPU-dirty bit) goes through SrtWalkerSlowLoad, which
+		// synchronizes it as the fault handler would, without the exception. The bit is tested
+		// with the region table and offset the buffer cache published.
+		Xbyak::Label direct, loaded;
+		if (g_dirty_regions != nullptr) {
+			m_slow_used = true;
+			c.mov(c.r11, reinterpret_cast<uint64_t>(&g_walker_check_on));
+			c.cmp(c.byte[c.r11], 0);
+			c.je(direct, Near);
+			c.mov(c.rax, c.r10);
+			c.shr(c.rax, 44);
+			c.jnz(direct, Near);
+			c.mov(c.rax, c.r10);
+			c.shr(c.rax, 22);
+			c.mov(c.r11, reinterpret_cast<uint64_t>(g_dirty_regions));
+			c.mov(c.rax, c.qword[c.r11 + c.rax * 8]);
+			c.test(c.rax, c.rax);
+			c.jz(direct, Near);
+			c.mov(c.rcx, c.r10);
+			c.shr(c.rcx, 12);
+			c.and_(c.ecx, 1023);
+			c.bt(c.qword[c.rax + static_cast<uint32_t>(g_dirty_words_offset)], c.rcx);
+			c.jnc(direct, Near);
+			c.lea(c.r11, c.ptr[c.rip + direct]); // the load's address names its site
+			c.call(m_slow_load);
+			c.jmp(loaded, Near);
+		}
+		c.L(direct);
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
 		m_load_sites.emplace_back(static_cast<uint32_t>(c.getSize()), &node);
 		c.mov(c.eax, c.dword[c.r10]);
+		c.L(loaded);
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		c.add(c.r8, 8);
@@ -1467,6 +1512,26 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 		if (Thunk(index)) EmitNode(index);
 	}
+	if (m_slow_used) {
+		// r10 = guest address, r11 = the load's code address; returns the DWORD in eax. Saves the
+		// registers the walker uses (rsi and rdi are callee-saved on Win64 anyway) and aligns the
+		// stack for the Win64 call.
+		c.L(m_slow_load);
+		for (const auto& reg: {c.rcx, c.rdx, c.rsi, c.rdi, c.r8, c.r9, c.r10, c.r11}) c.push(reg);
+		c.push(c.rbp);
+		c.mov(c.rbp, c.rsp);
+		c.and_(c.rsp, -16);
+		c.sub(c.rsp, 32);
+		c.mov(c.rcx, c.r10);
+		c.mov(c.rdx, c.r11);
+		c.mov(c.rax, reinterpret_cast<uint64_t>(&SrtWalkerSlowLoad));
+		c.call(c.rax);
+		c.mov(c.eax, c.eax);
+		c.mov(c.rsp, c.rbp);
+		c.pop(c.rbp);
+		for (const auto& reg: {c.r11, c.r10, c.r9, c.r8, c.rdi, c.rsi, c.rdx, c.rcx}) c.pop(reg);
+		c.ret();
+	}
 	for (auto& stub: m_stubs) {
 		c.L(stub.entry);
 		Branch(stub.operand, *stub.unknown);
@@ -1611,6 +1676,49 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
+}
+
+void SrtWalkerSetDirtyTable(const void* regions, size_t words_offset) {
+	g_dirty_regions      = regions;
+	g_dirty_words_offset = words_offset;
+}
+
+uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
+	static int64_t checked = 0;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked           = now;
+		g_walker_check_on = std::filesystem::exists("C:/Dev/kyty_walkercheck_off") ? 0u : 1u; // [diag] A/B
+	}
+	g_diag_walker_check.slow++;
+	// As KytyExceptionHandler does for a faulting walker load.
+	if (Libs::LibKernel::Memory::SrtGpuCopyCandidate(address, sizeof(uint32_t)) && SrtWalkerDeferToGpu(rip, address)) {
+		g_diag_walker_check.deferred++;
+		return 0;
+	}
+	SrtWalkerNoteFault(rip);
+	uint32_t   value = 0;
+	const bool read  = Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+	SrtWalkerClearFault();
+	if (read) {
+		g_diag_walker_check.synced++;
+		return value;
+	}
+	// Not buffer memory: the plain load, which faults and is handled as any other guest access.
+	return *reinterpret_cast<const volatile uint32_t*>(address);
+}
+
+void SrtWalkerDiagReport() {
+	static auto last = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(2)) return;
+	last = now;
+	std::fprintf(stderr, "[diag] walker check 2s: %llu loads of GPU-written pages without a fault (%llu left to the "
+	             "GPU copy, %llu synchronized)%s\n",
+	             (unsigned long long)g_diag_walker_check.slow.exchange(0),
+	             (unsigned long long)g_diag_walker_check.deferred.exchange(0),
+	             (unsigned long long)g_diag_walker_check.synced.exchange(0), g_walker_check_on ? "" : " (OFF)");
+	// The switch is also polled here, so turning it back on works without slow loads.
+	g_walker_check_on = std::filesystem::exists("C:/Dev/kyty_walkercheck_off") ? 0u : 1u;
 }
 
 void SrtWalkerNoteFault(uint64_t rip) {

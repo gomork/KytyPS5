@@ -138,6 +138,9 @@ public:
 		}
 	}
 
+	// The GPU-dirty bit words (one bit per tracker page); JIT code tests them without the lock.
+	[[nodiscard]] const void* GpuDirtyWords() const { return &m_gpu_dirty; }
+
 	[[nodiscard]] bool IsHot(uint64_t offset, uint64_t size) const {
 		const auto [start, end] = GetPageRange(offset, size);
 		return m_hot.Any(start, end);

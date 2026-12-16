@@ -33,6 +33,10 @@ public:
 	// Within one tracker region: GPU-dirty when neither CPU- nor GPU-dirty, atomically.
 	[[nodiscard]] bool MarkGpuModifiedIfClean(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsHot(uint64_t vaddr, uint64_t size);
+	// For JIT code testing GPU-dirty pages: the region pointer table (one per TRACKER_REGION_SIZE,
+	// null where no region exists) and the offset of a region's GPU-dirty bit words.
+	[[nodiscard]] const void* RegionTable() const { return m_regions.get(); }
+	[[nodiscard]] size_t      GpuDirtyWordsOffset();
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
