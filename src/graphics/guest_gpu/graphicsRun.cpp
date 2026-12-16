@@ -1038,6 +1038,7 @@ static bool DispatchSizeAbsurd(uint32_t x, uint32_t y, uint32_t z, uint32_t mode
 }
 
 void DiagAddressWritersNear(uint64_t address);            // [diag] renderCompute.cpp
+bool GpuThreadDimsEnabled();                              // renderCompute.cpp
 void DiagBindingsNear(uint64_t address, uint64_t size);   // [diag] descriptors.cpp
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
@@ -1062,7 +1063,7 @@ void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
-	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 && !GpuThreadDimsEnabled()) {
 		vk::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		if (DispatchSizeAbsurd(args.x, args.y, args.z, mode)) {

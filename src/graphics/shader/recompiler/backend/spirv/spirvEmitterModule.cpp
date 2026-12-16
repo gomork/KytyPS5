@@ -261,8 +261,10 @@ void DefineDescriptors(EmitterState& state) {
 	counts[static_cast<size_t>(Kind::FlattenedSrt)] = info.uses_flattened_srt;
 	bindings.memory_offset_dword = static_cast<uint32_t>(info.user_data_registers.size());
 	if (info.uses_dispatch_threads) {
+		// Three thread counts, then the device address of three counts in GPU memory (thread-dimension
+		// indirect dispatches): when nonzero, the shader reads the counts there.
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
-		bindings.memory_offset_dword += 3u;
+		bindings.memory_offset_dword += 5u;
 	}
 	if (info.ray_query) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
@@ -784,7 +786,8 @@ void DefineModule(EmitterState& state) {
 	    (state.program.stage == ShaderType::Mesh && DiagMeshCounterAddress() != 0) ||
 	    std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
 		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
-	    });
+	    }) ||
+	    state.program.info.uses_dispatch_threads;
 	if (std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
 		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
 	    })) {

@@ -1,0 +1,28 @@
+#version 460
+// Thread-dimension indirect dispatch: the guest's arguments are thread counts per axis. One
+// invocation turns them into workgroup counts for vkCmdDispatchIndirect, on the GPU timeline, so the
+// CPU never has to read GPU-written arguments.
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Threads {
+	uint count[3];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Groups {
+	uint count[3];
+};
+
+layout(push_constant, std430) uniform Parameters {
+	Threads threads;
+	Groups  groups;
+	uvec4   group_size; // xyz used
+} p;
+
+void main() {
+	for (int axis = 0; axis < 3; ++axis) {
+		const uint threads = p.threads.count[axis];
+		const uint size    = max(p.group_size[axis], 1u);
+		p.groups.count[axis] = threads / size + ((threads % size) != 0u ? 1u : 0u);
+	}
+}

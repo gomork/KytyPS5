@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -12,6 +13,7 @@
 
 #include <array>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -237,6 +239,15 @@ private:
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	// Thread-dimension indirect dispatches: thread counts -> workgroup counts on the GPU.
+	vk::PipelineLayout                    m_thread_dims_layout     = nullptr;
+	vk::Pipeline                          m_thread_dims_pipeline   = nullptr;
+	std::unique_ptr<Buffer>               m_thread_dims_ring;
+	uint32_t                              m_thread_dims_next       = 0;
+	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in
+	// m_thread_dims_ring.
+	uint64_t RecordThreadDimsConversion(vk::CommandBuffer command, uint64_t threads_address,
+	                                    const uint32_t (&group_size)[3]);
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 

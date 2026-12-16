@@ -44,6 +44,9 @@ struct SrtRuntime {
 	SrtMemoryReader           read_specialization_memory = nullptr;
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
+	// The indirect arguments are thread counts (USE_THREAD_DIMENSIONS): workgroups = ceil(count / size).
+	bool                      indirect_thread_dimensions = false;
+	std::array<uint32_t, 3>   indirect_group_size {1u, 1u, 1u};
 	ImageHeapSource*          image_heap            = nullptr;
 	// Nonzero within one dispatch: the passes of a split table-call dispatch then share their
 	// reads of the call table and the checks of its functions.

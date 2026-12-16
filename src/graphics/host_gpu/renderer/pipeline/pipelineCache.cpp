@@ -451,6 +451,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		runtime.workgroup_counts   = input_info.workgroup_counts;
 		runtime.call_table_generation = m_split_generation;
 		runtime.indirect_args_address = input_info.indirect_args_address;
+		runtime.indirect_thread_dimensions =
+		    input_info.indirect_args_address != 0u && input_info.dispatch_thread_dimensions;
+		runtime.indirect_group_size = {input_info.threads_num[0], input_info.threads_num[1],
+		                               input_info.threads_num[2]};
 	}
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;

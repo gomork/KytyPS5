@@ -2089,6 +2089,12 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
 			               observed, workgroup_counts)) return false;
+			if (runtime.indirect_thread_dimensions) {
+				for (uint32_t axis = 0; axis < 3u; ++axis) {
+					const auto size = std::max(runtime.indirect_group_size[axis], 1u);
+					workgroup_counts[axis] = workgroup_counts[axis] / size + (workgroup_counts[axis] % size != 0u);
+				}
+			}
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}
