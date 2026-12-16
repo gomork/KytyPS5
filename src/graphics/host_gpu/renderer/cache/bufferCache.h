@@ -253,6 +253,14 @@ private:
 	[[nodiscard]] bool HotWritePending(uint64_t begin, uint64_t end) const;
 	std::chrono::steady_clock::time_point             m_hot_epoch = std::chrono::steady_clock::now();
 	void MarkHot(uint64_t vaddr, uint64_t size);
+	// Phase B (docs/shared-memory.md): granules of the sparse heap the game reads after GPU writes
+	// move to guest RAM; their pages stop being read-protected.
+	std::unordered_map<uint64_t, uint32_t> m_granule_faults; // granule -> game read faults
+	std::vector<uint64_t>                  m_pending_share;  // granules to migrate
+	uint64_t                               m_shared_granules = 0;
+	std::chrono::steady_clock::time_point  m_last_migration  = std::chrono::steady_clock::now();
+	void NoteHeapReadFault(Buffer& buffer, uint64_t vaddr);
+	void MigrateSharedGranules();
 	void ExpireHot(); // drops every hot mark, protecting the pages again
 	void DownloadTrackedNow(uint64_t vaddr, uint64_t size);
 	void PublishPendingCollects();

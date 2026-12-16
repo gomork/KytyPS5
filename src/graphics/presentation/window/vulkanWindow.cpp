@@ -638,6 +638,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.occlusion_queries_enabled ? "true" : "false",
 	     graphics.occlusion_query_precise_enabled ? "true" : "false");
 	device_features.shaderInt64 = VK_TRUE;
+	// Shared-memory phase B: a sparse heap buffer mixing VRAM and imported guest RAM.
+	graphics.sparse_buffer_enabled =
+	    supported2.features.sparseBinding && supported2.features.sparseResidencyBuffer &&
+	    (physical_device.getQueueFamilyProperties()[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding);
+	device_features.sparseBinding         = graphics.sparse_buffer_enabled;
+	device_features.sparseResidencyBuffer = graphics.sparse_buffer_enabled;
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
 

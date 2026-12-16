@@ -46,7 +46,19 @@ public:
 	// those bytes themselves. Handle() is null when the import failed.
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
 	       vk::BufferUsageFlags flags, uint64_t size, void* host_pointer);
+	// Phase B: a sparse buffer backed by VRAM whose granules can be rebound one by one to the
+	// imported guest RAM at host_pointer (BindGranules). Handle() is null when that failed.
+	struct SparseTag {};
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+	       vk::BufferUsageFlags flags, uint64_t size, void* host_pointer, SparseTag);
 	~Buffer();
+	[[nodiscard]] uint64_t GranuleSize() const noexcept { return m_granule_size; }
+	[[nodiscard]] bool     IsGranuleShared(uint64_t offset) const noexcept {
+		return !m_granule_shared.empty() && m_granule_shared[offset / m_granule_size] != 0u;
+	}
+	[[nodiscard]] bool     AnyGranuleShared(uint64_t offset, uint64_t size) const noexcept;
+	// Rebinds the granules (by index) to guest RAM; the GPU must not be using the buffer.
+	bool                   BindGranulesShared(std::span<const uint64_t> granules);
 	KYTY_CLASS_NO_COPY(Buffer);
 
 	[[nodiscard]] vk::Buffer         Handle() const noexcept { return m_buffer; }
@@ -78,6 +90,7 @@ public:
 	// BufferCache state lives directly on the resource.
 	bool   is_deleted   = false;
 	bool   shared       = false; // on imported guest RAM: no uploads or download copies
+	bool   sparse       = false; // phase B sparse heap: shared granules behave like `shared`
 	int    stream_score = 0;
 	size_t lru_id       = 0;
 
@@ -98,6 +111,10 @@ private:
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
 	vk::DeviceMemory              m_imported   = nullptr;
+	vk::DeviceMemory              m_sparse_vram = nullptr; // VMA block of m_allocation (sparse)
+	uint64_t                      m_sparse_vram_offset = 0;
+	uint64_t                      m_granule_size = 0;
+	std::vector<uint8_t>          m_granule_shared;
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

@@ -523,7 +523,8 @@ uint64_t BufferCache::RecordReadback() {
 		const auto id = FindBuffer(b, e - b);
 		if (IsBufferInvalid(id)) continue;
 		auto& buffer = m_slot_buffers[id];
-		if (buffer.shared) continue; // its faults only wait for the writer
+		if (buffer.shared || (buffer.sparse && buffer.AnyGranuleShared(buffer.Offset(b), e - b)))
+			continue; // their faults only wait for the writer
 		const vk::BufferCopy copy {buffer.Offset(b), at, e - b};
 		native.copyBuffer(buffer.Handle(), m_readback_staging->Handle(), 1, &copy);
 		batch.copies.push_back({b, e - b, at});
@@ -553,6 +554,20 @@ bool SharedHeapEnabled(const GraphicContext& graphics) {
 	}();
 	return enabled && graphics.external_memory_host_enabled;
 }
+
+// Phase B: KYTY_SPARSE_HEAP=1 or C:/Dev/kyty_sparseheap_on at boot.
+bool SparseHeapEnabled(const GraphicContext& graphics) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SPARSE_HEAP");
+		return (value != nullptr && value[0] == '1') || std::filesystem::exists("C:/Dev/kyty_sparseheap_on");
+	}();
+	return enabled && graphics.external_memory_host_enabled && graphics.sparse_buffer_enabled;
+}
+
+struct DiagSparse {
+	uint64_t heap_faults = 0, queued = 0, migrated = 0, migrations = 0, skipped_copies = 0, waits = 0;
+	double   migration_ms = 0, wait_ms = 0;
+} g_diag_sparse;
 
 struct DiagShared {
 	uint64_t downloads = 0, waits = 0, skipped_uploads = 0, skipped_upload_bytes = 0;
@@ -652,8 +667,60 @@ void BufferCache::ExpireHot() {
 	m_hot_epoch = std::chrono::steady_clock::now();
 }
 
+void BufferCache::NoteHeapReadFault(Buffer& buffer, uint64_t vaddr) {
+	constexpr uint32_t Threshold     = 2;    // read faults before a granule moves
+	constexpr uint64_t MaximumShared = 8192; // granules (512 MiB at 64 KiB)
+	g_diag_sparse.heap_faults++;
+	const auto granule = buffer.Offset(vaddr) / buffer.GranuleSize();
+	if (buffer.IsGranuleShared(buffer.Offset(vaddr))) return;
+	if (++m_granule_faults[granule] != Threshold) return;
+	if (m_shared_granules + m_pending_share.size() >= MaximumShared) return;
+	m_pending_share.push_back(granule);
+	g_diag_sparse.queued++;
+}
+
+void BufferCache::MigrateSharedGranules() {
+	if (m_pending_share.empty()) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_last_migration < std::chrono::milliseconds(250)) return;
+	m_last_migration = now;
+	Buffer* heap     = nullptr;
+	for (const auto& [vaddr, id]: m_buffers) {
+		if (m_slot_buffers[id].sparse) {
+			heap = &m_slot_buffers[id];
+			break;
+		}
+	}
+	if (heap == nullptr) {
+		m_pending_share.clear();
+		return;
+	}
+	auto pending = std::move(m_pending_share);
+	m_pending_share.clear();
+	std::ranges::sort(pending);
+	pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+	const auto granule = heap->GranuleSize();
+	// GPU idle, VRAM data of GPU-written pages in guest RAM, then the rebind.
+	m_scheduler.Wait(m_scheduler.CurrentTick());
+	for (const auto g: pending) {
+		const auto vaddr = heap->CpuAddress() + g * granule;
+		if (m_memory_tracker.IsRegionGpuModified(vaddr, granule) && DownloadBufferMemory<false>(*heap, vaddr, granule)) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, granule);
+		}
+	}
+	m_scheduler.Wait(m_scheduler.CurrentTick());
+	if (!heap->BindGranulesShared(pending)) return;
+	for (const auto g: pending) m_memory_tracker.SetUnprotected(heap->CpuAddress() + g * granule, granule);
+	m_shared_granules += pending.size();
+	g_diag_sparse.migrated += pending.size();
+	g_diag_sparse.migrations++;
+	g_diag_sparse.migration_ms +=
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+}
+
 uint64_t BufferCache::RecordTrackedCollect() {
 	constexpr auto HotLifetime = std::chrono::seconds(10);
+	MigrateSharedGranules();
 	if (!TrackedReadbackEnabled()) {
 		if (!m_hot_pages.empty()) ExpireHot(); // switched off at run time
 		m_collect_ranges = {};
@@ -1006,10 +1073,28 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 	}
 	bool filtered = false;
-	const auto emit = [&](uint64_t start, uint64_t end) {
+	bool       shared_skipped = false; // sparse heap: GPU-written bytes already in guest RAM
+	const auto emit_one = [&](uint64_t start, uint64_t end) {
 		copies.emplace_back(start - buffer_address, total_size, end - start);
 		// Start each packed range on its own 64-byte cache line.
 		total_size += Common::AlignUp(end - start, 64);
+	};
+	const auto emit = [&](uint64_t start, uint64_t end) {
+		if (!buffer.sparse || !buffer.AnyGranuleShared(start - buffer_address, end - start)) {
+			emit_one(start, end);
+			return;
+		}
+		const auto granule = buffer.GranuleSize();
+		for (uint64_t at = start; at < end;) {
+			const auto next = std::min(end, Common::AlignDown(at - buffer_address, granule) + granule + buffer_address);
+			if (buffer.IsGranuleShared(at - buffer_address)) {
+				shared_skipped = true;
+				g_diag_sparse.skipped_copies++;
+			} else {
+				emit_one(at, next);
+			}
+			at = next;
+		}
 	};
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
@@ -1076,6 +1161,24 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		                       &after, 0, nullptr, 0, nullptr);
 	}
 	if (copies.empty()) {
+		if (shared_skipped) {
+			// Only shared granules: their writers must have finished, nothing to copy.
+			if constexpr (!async) {
+				uint64_t newest = NewestLargeMark(vaddr, vaddr + size);
+				for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; ++page)
+					if (const auto found = g_diag_page_tick.find(page); found != g_diag_page_tick.end())
+						newest = std::max(newest, found->second);
+				const auto tick = std::min(newest, m_scheduler.CurrentTick());
+				if (newest != 0u && !m_scheduler.IsFree(tick)) {
+					const auto start = std::chrono::steady_clock::now();
+					m_scheduler.Wait(tick);
+					g_diag_sparse.waits++;
+					g_diag_sparse.wait_ms +=
+					    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+				}
+			}
+			return true;
+		}
 		if (filtered) g_diag_write_track.skipped_windows++;
 		return filtered;
 	}
@@ -1352,6 +1455,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             (unsigned long long)c.sync_skipped, c.sync_skipped_ms, (unsigned long long)c.hot_skipped_binds,
 			             TrackedReadbackEnabled() ? "" : " (OFF)");
 			ShaderRecompiler::IR::SrtWalkerDiagReport();
+			std::fprintf(stderr, "[diag] sparse heap 2s: %llu shared granules (%.0f MB); +%llu in %llu migrations (%.0f ms), "
+			             "%llu queued; %llu game read faults on the heap; %llu copies skipped, %llu writer waits (%.0f ms)\n",
+			             (unsigned long long)m_shared_granules, m_shared_granules / 16.0,
+			             (unsigned long long)g_diag_sparse.migrated, (unsigned long long)g_diag_sparse.migrations,
+			             g_diag_sparse.migration_ms, (unsigned long long)g_diag_sparse.queued,
+			             (unsigned long long)g_diag_sparse.heap_faults, (unsigned long long)g_diag_sparse.skipped_copies,
+			             (unsigned long long)g_diag_sparse.waits, g_diag_sparse.wait_ms);
+			g_diag_sparse = {};
 			std::fprintf(stderr, "[diag] shared memory 2s: %llu downloads as waits (%llu waited, %.0f ms), %llu uploads "
 			             "skipped (%.1f MB)\n",
 			             (unsigned long long)g_diag_shared.downloads, (unsigned long long)g_diag_shared.waits,
@@ -1527,6 +1638,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			g_diag_download_write = is_write;
 			const bool tracked_fault = m_tracked_ranges.Intersects(vaddr, size);
 			g_diag_read_set.Note(vaddr, start, tracked_fault, is_write);
+			if (!is_write && buffer.sparse && std::strcmp(site, "game-read-fault") == 0) NoteHeapReadFault(buffer, vaddr);
 			if (!is_write) {
 				const bool exact  = m_gpu_modified_ranges.Intersects(vaddr, size);
 				const auto found  = g_diag_page_marker.find(vaddr >> 12u);
@@ -1639,7 +1751,18 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto         length            = overlap.end - overlap.begin;
 	BufferId           id {};
 	bool               created = false;
-	if (length >= SharedMinimumSize && SharedHeapEnabled(m_graphics)) {
+	if (length >= SharedMinimumSize && !SharedHeapEnabled(m_graphics) && SparseHeapEnabled(m_graphics)) {
+		if (auto* backing = Libs::LibKernel::Memory::FindContiguousBacking(overlap.begin, length); backing != nullptr) {
+			id = m_slot_buffers.insert(m_graphics, m_scheduler, overlap.begin, flags, length, backing, Buffer::SparseTag {});
+			if (m_slot_buffers[id].Handle() != nullptr) {
+				m_slot_buffers[id].sparse = true;
+				created                   = true;
+			} else {
+				m_slot_buffers.erase(id);
+			}
+		}
+	}
+	if (!created && length >= SharedMinimumSize && SharedHeapEnabled(m_graphics)) {
 		if (auto* backing = Libs::LibKernel::Memory::FindContiguousBacking(overlap.begin, length); backing != nullptr) {
 			id = m_slot_buffers.insert(m_graphics, m_scheduler, overlap.begin, flags, length, backing);
 			if (m_slot_buffers[id].Handle() != nullptr) {
@@ -1678,6 +1801,22 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    if (shared) {
 			    g_diag_shared.skipped_uploads++;
 			    g_diag_shared.skipped_upload_bytes += bytes;
+			    return;
+		    }
+		    if (buffer.sparse && buffer.AnyGranuleShared(buffer.Offset(address), bytes)) {
+			    // Copy only the parts on VRAM granules; shared ones are the guest's bytes already.
+			    const auto granule = buffer.GranuleSize();
+			    for (uint64_t at = address; at < address + bytes;) {
+				    const auto next = std::min(address + bytes, Common::AlignDown(at - buffer.CpuAddress(), granule) +
+				                                                    granule + buffer.CpuAddress());
+				    if (buffer.IsGranuleShared(buffer.Offset(at))) {
+					    g_diag_sparse.skipped_copies++;
+				    } else {
+					    copies.emplace_back(total_size, buffer.Offset(at), next - at);
+					    total_size += next - at;
+				    }
+				    at = next;
+			    }
 			    return;
 		    }
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
@@ -1781,7 +1920,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	// reach guest memory through the collector at the next label.
 	const bool collect = is_written && tracked && TrackedReadbackEnabled();
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, collect);
-	if (is_written && buffer.shared) m_scheduler.RequestHostReadBarrier();
+	if (is_written && (buffer.shared || buffer.sparse)) m_scheduler.RequestHostReadBarrier();
 	if (is_written) {
 		if (tracked) {
 			// Bytes an untracked writer modified since their last download keep needing it: the

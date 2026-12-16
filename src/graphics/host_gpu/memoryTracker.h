@@ -30,6 +30,8 @@ public:
 	// Phase 3b hot pages (pages the CPU reads): a written binding marked with skip_hot leaves them
 	// readable. Any thread for IsHot; SetHot on the GPU thread.
 	void               SetHot(uint64_t vaddr, uint64_t size, bool hot);
+	// Pages whose GPU-dirty state stops read-protecting them (shared memory, phase B).
+	void               SetUnprotected(uint64_t vaddr, uint64_t size);
 	// Within one tracker region: GPU-dirty when neither CPU- nor GPU-dirty, atomically.
 	[[nodiscard]] bool MarkGpuModifiedIfClean(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsHot(uint64_t vaddr, uint64_t size);

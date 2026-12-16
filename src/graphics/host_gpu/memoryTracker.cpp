@@ -110,6 +110,13 @@ bool MemoryTracker::MarkGpuModifiedIfClean(uint64_t vaddr, uint64_t size) {
 	return marked;
 }
 
+void MemoryTracker::SetUnprotected(uint64_t vaddr, uint64_t size) {
+	Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		manager->SetUnprotected(offset, bytes);
+	});
+}
+
 size_t MemoryTracker::GpuDirtyWordsOffset() {
 	const RegionManager probe(m_page_manager, 0);
 	return static_cast<size_t>(static_cast<const uint8_t*>(probe.GpuDirtyWords()) -

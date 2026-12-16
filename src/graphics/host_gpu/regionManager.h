@@ -138,6 +138,17 @@ public:
 		}
 	}
 
+	// Shared-memory pages: their GPU-dirty state no longer read-protects them (the GPU writes guest
+	// RAM itself; emulator reads check the state in software). Callers hold the lock.
+	void SetUnprotected(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		RegionBits newly(~m_unprotected, start, end);
+		RegionBits release(m_gpu_dirty, start, end);
+		release.AndNot(m_unprotected);
+		m_unprotected.Or(newly);
+		if (!release.None()) m_page_manager.UpdatePageWatchersForRegion<false, true>(m_cpu_addr, release);
+	}
+
 	// The GPU-dirty bit words (one bit per tracker page); JIT code tests them without the lock.
 	[[nodiscard]] const void* GpuDirtyWords() const { return &m_gpu_dirty; }
 
@@ -173,7 +184,13 @@ private:
 	// CPU-dirty pages are not write-watched; GPU-dirty pages are read-watched.
 	template <bool track, bool is_read>
 	void UpdateProtection(RegionBits& changed) {
-		if (!changed.None()) {
+		if constexpr (is_read) {
+			RegionBits filtered(changed); // callers iterate changed afterwards
+			filtered.AndNot(m_unprotected);
+			if (!filtered.None()) {
+				m_page_manager.UpdatePageWatchersForRegion<track, is_read>(m_cpu_addr, filtered);
+			}
+		} else if (!changed.None()) {
 			m_page_manager.UpdatePageWatchersForRegion<track, is_read>(m_cpu_addr, changed);
 		}
 	}
@@ -206,6 +223,7 @@ private:
 	RegionBits   m_cpu_dirty;
 	RegionBits   m_gpu_dirty;
 	RegionBits   m_hot;
+	RegionBits   m_unprotected;
 };
 
 } // namespace Libs::Graphics

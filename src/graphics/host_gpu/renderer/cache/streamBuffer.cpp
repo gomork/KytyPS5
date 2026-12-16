@@ -175,7 +175,172 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	             static_cast<unsigned long long>(cpu_address), static_cast<unsigned long long>(size), type);
 }
 
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+               vk::BufferUsageFlags flags, uint64_t size, void* host_pointer, SparseTag)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal),
+      m_cpu_address(cpu_address), m_size(size) {
+	const auto fail = [&](const char* step, vk::Result result) {
+		std::fprintf(stderr, "[diag] sparse heap 0x%llx size 0x%llx: %s failed (%s)\n",
+		             static_cast<unsigned long long>(cpu_address), static_cast<unsigned long long>(size), step,
+		             vk::to_string(result).c_str());
+		if (m_buffer != nullptr) graphics.device.destroyBuffer(m_buffer);
+		if (m_imported != nullptr) graphics.device.freeMemory(m_imported);
+		if (m_allocation != nullptr) vmaFreeMemory(graphics.allocator, m_allocation);
+		m_buffer     = nullptr;
+		m_imported   = nullptr;
+		m_allocation = nullptr;
+	};
+	vk::ExternalMemoryBufferCreateInfo external {};
+	external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+	vk::BufferCreateInfo buffer_info {};
+	buffer_info.pNext = &external;
+	buffer_info.flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+	buffer_info.size  = size;
+	buffer_info.usage = flags;
+	auto result       = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
+	if (result != vk::Result::eSuccess) {
+		fail("create buffer", result);
+		return;
+	}
+	const auto requirements = graphics.device.getBufferMemoryRequirements(m_buffer);
+	m_granule_size          = requirements.alignment;
+	if (m_granule_size == 0 || size % m_granule_size != 0 ||
+	    reinterpret_cast<uint64_t>(host_pointer) % m_granule_size != 0) {
+		fail("granule alignment", vk::Result::eErrorFeatureNotPresent);
+		return;
+	}
+	// VRAM for every granule, from VMA so the budget sees it.
+	const auto& types       = graphics.physical_device_memory_properties;
+	uint32_t    local_types = 0;
+	for (uint32_t i = 0; i < types.memoryTypeCount; ++i)
+		if (types.memoryTypes[i].propertyFlags == vk::MemoryPropertyFlagBits::eDeviceLocal) local_types |= 1u << i;
+	VkMemoryRequirements vram_requirements = requirements;
+	vram_requirements.memoryTypeBits &= local_types;
+	VmaAllocationCreateInfo vram_info {};
+	vram_info.flags          = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	vram_info.requiredFlags  = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	VmaAllocationInfo vram_result {};
+	result = static_cast<vk::Result>(
+	    vmaAllocateMemory(graphics.allocator, &vram_requirements, &vram_info, &m_allocation, &vram_result));
+	if (result != vk::Result::eSuccess) {
+		fail("VRAM allocation", result);
+		return;
+	}
+	m_sparse_vram        = vram_result.deviceMemory;
+	m_sparse_vram_offset = vram_result.offset;
+	// The guest RAM of the whole range, imported once; granules bind to it at the same offset.
+	vk::MemoryHostPointerPropertiesEXT host_properties {};
+	result = graphics.device.getMemoryHostPointerPropertiesEXT(vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+	                                                           host_pointer, &host_properties);
+	if (result != vk::Result::eSuccess) {
+		fail("host pointer properties", result);
+		return;
+	}
+	const auto wanted = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+	                    vk::MemoryPropertyFlagBits::eHostCached;
+	uint32_t type = UINT32_MAX;
+	for (uint32_t i = 0; i < types.memoryTypeCount; ++i) {
+		if ((host_properties.memoryTypeBits & requirements.memoryTypeBits & (1u << i)) == 0) continue;
+		if (type == UINT32_MAX || types.memoryTypes[i].propertyFlags == wanted) type = i;
+	}
+	if (type == UINT32_MAX) {
+		fail("host memory type", vk::Result::eErrorFeatureNotPresent);
+		return;
+	}
+	vk::ImportMemoryHostPointerInfoEXT import {};
+	import.handleType   = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+	import.pHostPointer = host_pointer;
+	vk::MemoryAllocateFlagsInfo allocate_flags {};
+	allocate_flags.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
+	allocate_flags.pNext = &import;
+	vk::MemoryAllocateInfo allocate {};
+	allocate.pNext           = &allocate_flags;
+	allocate.allocationSize  = size;
+	allocate.memoryTypeIndex = type;
+	result                   = graphics.device.allocateMemory(&allocate, nullptr, &m_imported);
+	if (result != vk::Result::eSuccess) {
+		fail("import", result);
+		return;
+	}
+	vk::SparseMemoryBind       bind {0, size, m_sparse_vram, m_sparse_vram_offset};
+	vk::SparseBufferMemoryBindInfo buffer_bind {m_buffer, 1, &bind};
+	vk::BindSparseInfo         bind_info {};
+	bind_info.bufferBindCount = 1;
+	bind_info.pBufferBinds    = &buffer_bind;
+	vk::Fence fence = nullptr;
+	{
+		const vk::FenceCreateInfo fence_info {};
+		(void)graphics.device.createFence(&fence_info, nullptr, &fence);
+	}
+	{
+		Common::LockGuard lock(graphics.queue_mutex);
+		result = graphics.queue.bindSparse(1, &bind_info, fence);
+	}
+	if (result == vk::Result::eSuccess) result = graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX);
+	graphics.device.destroyFence(fence);
+	if (result != vk::Result::eSuccess) {
+		fail("initial bind", result);
+		return;
+	}
+	if (flags & vk::BufferUsageFlagBits::eShaderDeviceAddress) {
+		vk::BufferDeviceAddressInfo address_info {};
+		address_info.buffer = m_buffer;
+		m_device_address    = graphics.device.getBufferAddress(address_info);
+	}
+	m_granule_shared.assign(size / m_granule_size, 0u);
+	std::fprintf(stderr, "[diag] sparse heap 0x%llx size 0x%llx: VRAM + imported guest RAM (type %u), granule 0x%llx\n",
+	             static_cast<unsigned long long>(cpu_address), static_cast<unsigned long long>(size), type,
+	             static_cast<unsigned long long>(m_granule_size));
+}
+
+bool Buffer::AnyGranuleShared(uint64_t offset, uint64_t size) const noexcept {
+	if (m_granule_shared.empty() || size == 0) return false;
+	for (uint64_t g = offset / m_granule_size; g <= (offset + size - 1u) / m_granule_size; ++g)
+		if (g < m_granule_shared.size() && m_granule_shared[g] != 0u) return true;
+	return false;
+}
+
+bool Buffer::BindGranulesShared(std::span<const uint64_t> granules) {
+	if (m_imported == nullptr || m_granule_shared.empty()) return false;
+	std::vector<vk::SparseMemoryBind> binds;
+	for (const auto g: granules) {
+		if (g >= m_granule_shared.size() || m_granule_shared[g] != 0u) continue;
+		binds.push_back({g * m_granule_size, m_granule_size, m_imported, g * m_granule_size});
+	}
+	if (binds.empty()) return true;
+	vk::SparseBufferMemoryBindInfo buffer_bind {m_buffer, static_cast<uint32_t>(binds.size()), binds.data()};
+	vk::BindSparseInfo             bind_info {};
+	bind_info.bufferBindCount = 1;
+	bind_info.pBufferBinds    = &buffer_bind;
+	auto&      graphics       = *m_graphics;
+	vk::Fence fence = nullptr;
+	{
+		const vk::FenceCreateInfo fence_info {};
+		(void)graphics.device.createFence(&fence_info, nullptr, &fence);
+	}
+	vk::Result result;
+	{
+		Common::LockGuard lock(graphics.queue_mutex);
+		result = graphics.queue.bindSparse(1, &bind_info, fence);
+	}
+	if (result == vk::Result::eSuccess) result = graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX);
+	graphics.device.destroyFence(fence);
+	if (result != vk::Result::eSuccess) {
+		std::fprintf(stderr, "[diag] sparse heap: rebinding %zu granules failed (%s)\n", binds.size(),
+		             vk::to_string(result).c_str());
+		return false;
+	}
+	for (const auto& bind: binds) m_granule_shared[bind.resourceOffset / m_granule_size] = 1u;
+	return true;
+}
+
 Buffer::~Buffer() {
+	if (sparse || m_sparse_vram != nullptr) {
+		if (m_buffer != nullptr) m_graphics->device.destroyBuffer(m_buffer);
+		if (m_imported != nullptr) m_graphics->device.freeMemory(m_imported);
+		if (m_allocation != nullptr) vmaFreeMemory(m_graphics->allocator, m_allocation);
+		return;
+	}
 	if (m_imported != nullptr) {
 		m_graphics->device.destroyBuffer(m_buffer);
 		m_graphics->device.freeMemory(m_imported);
