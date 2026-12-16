@@ -117,6 +117,13 @@ void MemoryTracker::SetUnprotected(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+void MemoryTracker::ProtectWritten(uint64_t vaddr, uint64_t size) {
+	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		manager->ProtectWritten(offset, bytes);
+	});
+}
+
 size_t MemoryTracker::GpuDirtyWordsOffset() {
 	const RegionManager probe(m_page_manager, 0);
 	return static_cast<size_t>(static_cast<const uint8_t*>(probe.GpuDirtyWords()) -

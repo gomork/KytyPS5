@@ -32,6 +32,7 @@ public:
 	void               SetHot(uint64_t vaddr, uint64_t size, bool hot);
 	// Pages whose GPU-dirty state stops read-protecting them (shared memory, phase B).
 	void               SetUnprotected(uint64_t vaddr, uint64_t size);
+	void               ProtectWritten(uint64_t vaddr, uint64_t size);
 	// Within one tracker region: GPU-dirty when neither CPU- nor GPU-dirty, atomically.
 	[[nodiscard]] bool MarkGpuModifiedIfClean(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsHot(uint64_t vaddr, uint64_t size);

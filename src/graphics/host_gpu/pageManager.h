@@ -8,6 +8,9 @@
 
 namespace Libs::Graphics {
 
+// [diag] Page-protection calls, bytes and time since the last call.
+void PageProtectDiagTake(uint64_t& calls, uint64_t& bytes, double& ms);
+
 enum class PageFaultAccess { Read, Write, Execute };
 
 class PageManager final {

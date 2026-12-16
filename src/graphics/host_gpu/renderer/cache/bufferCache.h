@@ -99,6 +99,14 @@ public:
 	// marks expire every HotLifetime (pages protected again; still-read ones fault and come back).
 	// Opt-in: KYTY_TRACKED_READBACK=1 or C:/Dev/kyty_trackedreadback_on. Needs honest labels.
 	[[nodiscard]] static bool TrackedReadbackEnabled();
+	// Lazy protection (on; KYTY_LAZY_PROTECT=0 or C:/Dev/kyty_lazyprotect_off at boot): tracked written bindings no longer
+	// read-protect their pages; at each completion signal the write bitmap of what they bound is
+	// copied (RecordLazyScan) and the pages it marks are protected before the signal reaches the
+	// guest (PublishLazyScan). LazyScanNow does both synchronously.
+	[[nodiscard]] bool        LazyProtectEnabled() const;
+	[[nodiscard]] uint64_t    RecordLazyScan();
+	void                      PublishLazyScan(uint64_t id);
+	void                      LazyScanNow();
 	[[nodiscard]] uint64_t    RecordTrackedCollect();
 	void                      PublishTrackedCollect(uint64_t id);
 	// Any thread: whether the region has hot pages (whose guest copy may lag GPU writes until the
@@ -263,6 +271,18 @@ private:
 	// A read fault served while the GPU thread waits on the GPU: true when the window only needed
 	// unprotecting (writers finished, no write bits, nothing untracked); records no commands.
 	bool     TryFastReadFault(uint64_t vaddr, uint64_t size);
+	RangeSet m_lazy_ranges;  // pages under lazy protection
+	RangeSet m_lazy_pending; // tracked written bindings since the last scan
+	struct LazyScanSlot {
+		std::unique_ptr<Buffer>                    staging;
+		std::vector<std::pair<uint64_t, uint64_t>> words; // (first bitmap word, count) per scanned range
+		uint64_t                                   generation = 0;
+		bool                                       busy       = false;
+	};
+	std::vector<std::unique_ptr<LazyScanSlot>> m_lazy_slots;
+	void SetUnprotectedClean(uint64_t begin, uint64_t end); // lazy pages without GPU-dirty state
+	void RestoreLazy(uint64_t begin, uint64_t end);         // after a download cleaned them
+	void ProtectWrittenFromBits(const uint32_t* words, uint64_t first_word, uint64_t count);
 	uint64_t m_download_guard_begin = 0, m_download_guard_end = 0; // range a sync download works on
 	uint32_t m_fast_fault_blocked   = 0;                           // operations that wait mid-change
 	void MigrateSharedGranules();

@@ -1252,17 +1252,19 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			                        : data_sel == 2 ? data : Sync::ReadReferenceClock();
 			const auto     batch  = buffers.RecordReadback();
 			const auto     collect = buffers.RecordTrackedCollect(); // 0 unless phase 3b is on
+			const auto     lazy   = buffers.RecordLazyScan();        // 0 unless lazy protection is on
 			const auto     serial = ++g_queued_label_serial;
 			g_queued_labels[vaddr] = {value, size, serial};
 			GetScheduler().DeferPriorityOperation(
-			    [&renderer = m_renderer, batch, collect, vaddr, size, value, data_sel, serial, interrupt,
+			    [&renderer = m_renderer, batch, collect, lazy, vaddr, size, value, data_sel, serial, interrupt,
 			     event_id = m_interrupt_event_id, interrupt_context_id] {
 				    auto& gpu = renderer.GetGpu();
 				    if (gpu.IsStopping()) return;
-				    gpu.SendCommand([&renderer, batch, collect, vaddr, size, value, data_sel, serial, interrupt,
+				    gpu.SendCommand([&renderer, batch, collect, lazy, vaddr, size, value, data_sel, serial, interrupt,
 				                     event_id, interrupt_context_id] {
 					    renderer.GetBufferCache().PublishReadback(batch);
 					    renderer.GetBufferCache().PublishTrackedCollect(collect);
+					    renderer.GetBufferCache().PublishLazyScan(lazy);
 					    const uint64_t written = data_sel == 3 ? Sync::ReadReferenceClock() : value;
 					    std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
 					    if (const auto found = g_queued_labels.find(vaddr);
@@ -1279,6 +1281,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.
+	// Lazy protection: written pages are protected before any other signal reaches the guest.
+	if (data_sel != 0) m_renderer.GetBufferCache().LazyScanNow();
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
@@ -1312,6 +1316,19 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 
 	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
 	if (interrupt) {
+		if (const auto lazy = data_sel == 0 ? m_renderer.GetBufferCache().RecordLazyScan() : 0; lazy != 0) {
+			// Lazy protection: the pages the work wrote are protected before the interrupt.
+			GetScheduler().DeferPriorityOperation(
+			    [&renderer = m_renderer, lazy, event_id = m_interrupt_event_id, interrupt_context_id] {
+				    auto& gpu = renderer.GetGpu();
+				    if (gpu.IsStopping()) return;
+				    gpu.SendCommand([&renderer, lazy, event_id, interrupt_context_id] {
+					    renderer.GetBufferCache().PublishLazyScan(lazy);
+					    renderer.TriggerInterrupt(event_id, interrupt_context_id);
+				    });
+			    });
+			return;
+		}
 		GetScheduler().DeferPriorityOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);

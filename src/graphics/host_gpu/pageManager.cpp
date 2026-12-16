@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#include <chrono>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -28,6 +29,15 @@
 #endif
 
 namespace Libs::Graphics {
+
+// [diag] Page-protection changes (VirtualProtect calls) and their cost.
+std::atomic<uint64_t> g_protect_calls {0}, g_protect_bytes {0}, g_protect_ns {0};
+
+void PageProtectDiagTake(uint64_t& calls, uint64_t& bytes, double& ms) {
+	calls = g_protect_calls.exchange(0);
+	bytes = g_protect_bytes.exchange(0);
+	ms    = static_cast<double>(g_protect_ns.exchange(0)) / 1e6;
+}
 namespace {
 
 constexpr uint64_t PAGE_SIZE    = TRACKER_PAGE_SIZE;
@@ -186,7 +196,14 @@ struct PageManager::Impl {
 	}
 
 	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
-		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
+		const auto start = std::chrono::steady_clock::now();
+		const bool ok    = Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode);
+		g_protect_calls.fetch_add(1, std::memory_order_relaxed);
+		g_protect_bytes.fetch_add(size, std::memory_order_relaxed);
+		g_protect_ns.fetch_add(static_cast<uint64_t>(
+		                           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+		                       std::memory_order_relaxed);
+		if (!ok) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));
 		}

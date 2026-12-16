@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
+#include <bit>
 #include <cstdio>
 #include <chrono>
 #include <unordered_map>
@@ -575,6 +576,10 @@ struct DiagFaultLatency {
 	double   queue_ms = 0, work_ms = 0, during_gpu_wait_ms = 0;
 } g_diag_fault_latency;
 
+struct DiagLazy {
+	uint64_t scans = 0, sync_scans = 0, words = 0, written_pages = 0, unprotected_binds = 0;
+} g_diag_lazy;
+
 struct DiagShared {
 	uint64_t downloads = 0, waits = 0, skipped_uploads = 0, skipped_upload_bytes = 0;
 	double   wait_ms = 0;
@@ -673,6 +678,135 @@ void BufferCache::ExpireHot() {
 	m_hot_epoch = std::chrono::steady_clock::now();
 }
 
+bool BufferCache::LazyProtectEnabled() const {
+	// On unless KYTY_LAZY_PROTECT=0 or C:/Dev/kyty_lazyprotect_off at boot.
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LAZY_PROTECT");
+		return (value == nullptr || value[0] != '0') && !std::filesystem::exists("C:/Dev/kyty_lazyprotect_off");
+	}();
+	return enabled && m_write_track != nullptr && HonestLabelsEnabled() && !TrackedReadbackEnabled() &&
+	       !SparseHeapEnabled(m_graphics) && !SharedHeapEnabled(m_graphics);
+}
+
+void BufferCache::SetUnprotectedClean(uint64_t begin, uint64_t end) {
+	// The iteration holds the region lock, so the changes come after it.
+	std::vector<std::pair<uint64_t, uint64_t>> clean;
+	uint64_t                                   at = begin;
+	m_memory_tracker.ForEachDownloadRange<false>(begin, end - begin, [&](uint64_t address, uint64_t bytes) noexcept {
+		if (at < address) clean.emplace_back(at, address);
+		at = std::max(at, address + bytes);
+	});
+	if (at < end) clean.emplace_back(at, end);
+	for (const auto& [b, e]: clean) m_memory_tracker.SetUnprotected(b, e - b);
+}
+
+void BufferCache::RestoreLazy(uint64_t begin, uint64_t end) {
+	if (m_lazy_ranges.Empty()) return;
+	m_lazy_ranges.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) { SetUnprotectedClean(first, last); });
+}
+
+void BufferCache::ProtectWrittenFromBits(const uint32_t* words, uint64_t first_word, uint64_t count) {
+	for (uint64_t i = 0; i < count; ++i) {
+		uint32_t bits = words[i];
+		while (bits != 0u) {
+			const auto bit   = static_cast<uint32_t>(std::countr_zero(bits));
+			const auto run   = static_cast<uint32_t>(std::countr_one(bits >> bit));
+			const auto first = ((first_word + i) << 5u) + bit;
+			m_memory_tracker.ProtectWritten(first << 12u, uint64_t {run} << 12u);
+			g_diag_lazy.written_pages += run;
+			bits = run + bit >= 32u ? 0u : bits & ~(((1u << run) - 1u) << bit);
+		}
+	}
+}
+
+uint64_t BufferCache::RecordLazyScan() {
+	if (m_lazy_pending.Empty() || !LazyProtectEnabled()) return 0;
+	LazyScanSlot* slot = nullptr;
+	uint64_t      index = 0;
+	for (; index < m_lazy_slots.size(); ++index) {
+		if (!m_lazy_slots[index]->busy) {
+			slot = m_lazy_slots[index].get();
+			break;
+		}
+	}
+	constexpr uint64_t StagingSize = uint64_t {1} << 20u; // bitmap bytes: 32 GiB of guest pages
+	if (slot == nullptr) {
+		m_lazy_slots.push_back(std::make_unique<LazyScanSlot>());
+		slot          = m_lazy_slots.back().get();
+		slot->staging = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                         vk::BufferUsageFlagBits::eTransferDst, StagingSize);
+	}
+	slot->words.clear();
+	std::vector<vk::BufferCopy> copies;
+	uint64_t                    at = 0;
+	m_lazy_pending.ForEach([&](uint64_t begin, uint64_t end) {
+		const auto first = (begin >> 12u) >> 5u;
+		const auto last  = ((end - 1u) >> 12u) >> 5u;
+		const auto count = last - first + 1u;
+		if (at + count * 4u > StagingSize) return; // stays pending for the synchronous scan below
+		copies.push_back({first * 4u, at, count * 4u});
+		slot->words.emplace_back(first, count);
+		at += count * 4u;
+	});
+	const bool complete = at != 0u && slot->words.size() == copies.size();
+	m_lazy_pending      = {};
+	if (copies.empty()) return 0;
+	(void)complete;
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto        native = command.Handle();
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before,
+	                       0, nullptr, 0, nullptr);
+	native.copyBuffer(m_write_track->Handle(), slot->staging->Handle(), static_cast<uint32_t>(copies.size()), copies.data());
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &after, 0,
+	                       nullptr, 0, nullptr);
+	m_scheduler.RequestHostReadBarrier();
+	slot->busy = true;
+	slot->generation++;
+	g_diag_lazy.scans++;
+	g_diag_lazy.words += at / 4u;
+	return (slot->generation << 16u) | (index + 1u);
+}
+
+void BufferCache::PublishLazyScan(uint64_t id) {
+	if (id == 0) return;
+	const auto index = (id & 0xffffu) - 1u;
+	if (index >= m_lazy_slots.size()) return;
+	auto& slot = *m_lazy_slots[index];
+	if (!slot.busy || slot.generation != (id >> 16u)) return;
+	slot.busy = false;
+	uint64_t total = 0;
+	for (const auto& [first, count]: slot.words) total += count * 4u;
+	slot.staging->Invalidate(0, total);
+	const auto* words = reinterpret_cast<const uint32_t*>(slot.staging->Mapped().data());
+	uint64_t    at    = 0;
+	for (const auto& [first, count]: slot.words) {
+		ProtectWrittenFromBits(words + at, first, count);
+		at += count;
+	}
+}
+
+void BufferCache::LazyScanNow() {
+	if (m_lazy_pending.Empty() || !LazyProtectEnabled()) return;
+	m_scheduler.Wait(m_scheduler.CurrentTick());
+	g_diag_lazy.sync_scans++;
+	m_lazy_pending.ForEach([&](uint64_t begin, uint64_t end) {
+		const auto first = (begin >> 12u) >> 5u;
+		const auto count = (((end - 1u) >> 12u) >> 5u) - first + 1u;
+		std::vector<uint32_t> words(count);
+		m_write_track->Invalidate(first * 4u, count * 4u);
+		std::memcpy(words.data(), m_write_track->Mapped().data() + first * 4u, count * 4u);
+		ProtectWrittenFromBits(words.data(), first, count);
+	});
+	m_lazy_pending = {};
+}
+
 bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 	if (m_fast_fault_blocked != 0 || m_write_track == nullptr || WriteTrackOff() || TrackedReadbackEnabled()) return false;
 	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
@@ -721,6 +855,7 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 		ForgetColorMetadataChecks(address, bytes);
 	});
 	m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+	RestoreLazy(start, end);
 	g_diag_fault_latency.fast_done++;
 	return true;
 }
@@ -1526,6 +1661,19 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             (unsigned long long)c.sync_skipped, c.sync_skipped_ms, (unsigned long long)c.hot_skipped_binds,
 			             TrackedReadbackEnabled() ? "" : " (OFF)");
 			ShaderRecompiler::IR::SrtWalkerDiagReport();
+			{
+				uint64_t calls = 0, bytes = 0;
+				double   ms    = 0;
+				PageProtectDiagTake(calls, bytes, ms);
+				std::fprintf(stderr, "[diag] page protection 2s: %llu protection changes, %.0f MB, %.0f ms\n",
+				             (unsigned long long)calls, bytes / 1048576.0, ms);
+			}
+			std::fprintf(stderr, "[diag] lazy protection 2s: %llu scans (%llu synchronous), %llu bitmap words, %llu "
+			             "written pages protected, %llu ranges joined%s\n",
+			             (unsigned long long)g_diag_lazy.scans, (unsigned long long)g_diag_lazy.sync_scans,
+			             (unsigned long long)g_diag_lazy.words, (unsigned long long)g_diag_lazy.written_pages,
+			             (unsigned long long)g_diag_lazy.unprotected_binds, LazyProtectEnabled() ? "" : " (OFF)");
+			g_diag_lazy = {};
 			std::fprintf(stderr, "[diag] fault latency 2s: %llu faults from other threads, %.0f ms waiting for the GPU "
 			             "thread (%llu queued while it waited on the GPU: %.0f ms), %.0f ms handling; %llu served "
 			             "inside GPU waits, %llu needed the full path\n",
@@ -1744,6 +1892,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			}
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+				RestoreLazy(start, end);
 			}
 			g_diag_download_write = false;
 			if (!is_write && tracked_fault && TrackedReadbackEnabled()) MarkHot(vaddr, size);
@@ -2022,6 +2171,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	// Phase 3b: a tracked binding leaves hot pages readable (write-protected only); their GPU writes
 	// reach guest memory through the collector at the next label.
 	const bool collect = is_written && tracked && TrackedReadbackEnabled();
+	if (is_written && tracked && LazyProtectEnabled()) {
+		// New pages join lazy protection (clean ones lose read protection now, GPU-dirty ones after
+		// their download); the bitmap of the binding is scanned at the next completion signal.
+		std::vector<std::pair<uint64_t, uint64_t>> fresh;
+		uint64_t                                   at = vaddr;
+		m_lazy_ranges.ForEachInRange(vaddr, size, [&](uint64_t first, uint64_t last) {
+			if (at < first) fresh.emplace_back(at, first);
+			at = std::max(at, last);
+		});
+		if (at < vaddr + size) fresh.emplace_back(at, vaddr + size);
+		for (const auto& [b, e]: fresh) {
+			m_lazy_ranges.Add(b, e - b);
+			SetUnprotectedClean(b, e);
+			g_diag_lazy.unprotected_binds++;
+		}
+		m_lazy_pending.Add(vaddr, size);
+	}
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, collect);
 	if (is_written && (buffer.shared || buffer.sparse)) m_scheduler.RequestHostReadBarrier();
 	if (is_written) {

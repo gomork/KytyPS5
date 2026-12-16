@@ -149,6 +149,19 @@ public:
 		if (!release.None()) m_page_manager.UpdatePageWatchersForRegion<false, true>(m_cpu_addr, release);
 	}
 
+	// Lazy protection: GPU-dirty pages of the range that are unprotected become protected again
+	// (their writes were found in the write bitmap). Callers hold the lock.
+	void ProtectWritten(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		RegionBits target(m_unprotected, start, end);
+		RegionBits dirty(m_gpu_dirty, start, end);
+		RegionBits keep(~dirty, start, end);
+		target.AndNot(keep); // unprotected and GPU-dirty
+		if (target.None()) return;
+		m_unprotected.AndNot(target);
+		m_page_manager.UpdatePageWatchersForRegion<true, true>(m_cpu_addr, target);
+	}
+
 	// The GPU-dirty bit words (one bit per tracker page); JIT code tests them without the lock.
 	[[nodiscard]] const void* GpuDirtyWords() const { return &m_gpu_dirty; }
 
