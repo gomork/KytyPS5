@@ -290,6 +290,37 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
+namespace {
+// Labels written only after their work completed (docs/readback-redesign.md). The command processor
+// keeps seeing them at once: all guest queues run on one host queue in order, so a GPU-side wait on
+// a label is already satisfied by submission order, as with the immediate label. GPU thread only.
+struct QueuedLabel {
+	uint64_t value  = 0;
+	uint32_t size   = 0;
+	uint64_t serial = 0;
+};
+std::unordered_map<uint64_t, QueuedLabel> g_queued_labels;
+uint64_t                                  g_queued_label_serial = 0;
+
+template <typename T>
+T ReadLabel(const T* addr) {
+	T value = *addr;
+	if (g_queued_labels.empty()) return value;
+	auto*      bytes = reinterpret_cast<uint8_t*>(&value);
+	const auto base  = reinterpret_cast<uint64_t>(addr);
+	for (uint64_t at = base - 4u; at < base + sizeof(T); at += 4u) {
+		const auto found = g_queued_labels.find(at);
+		if (found == g_queued_labels.end()) continue;
+		for (uint32_t i = 0; i < found->second.size; ++i) {
+			const auto byte = at + i;
+			if (byte >= base && byte < base + sizeof(T))
+				bytes[byte - base] = static_cast<uint8_t>(found->second.value >> (8u * i));
+		}
+	}
+	return value;
+}
+} // namespace
+
 template <typename T>
 void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op) {
 	EXIT_IF(addr == nullptr);
@@ -308,7 +339,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		std::chrono::steady_clock::time_point reported;
 	};
 	thread_local std::unordered_map<const void*, DiagWait> diag_waits;
-	if (TestWaitRegMemValue(*addr, ref, mask, func)) {
+	if (TestWaitRegMemValue(ReadLabel(addr), ref, mask, func)) {
 		if (const auto found = diag_waits.find(addr); found != diag_waits.end()) {
 			const auto waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - found->second.since).count();
 			if (waited > 0.5) {
@@ -1140,6 +1171,40 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
+
+	// Honest labels (docs/readback-redesign.md): the label, and then the interrupt, reach the guest
+	// once the work in front of it completed and its GPU-written results are published.
+	if ((data_sel == 1 || data_sel == 2 || data_sel == 3) &&
+	    (BufferCache::HonestLabelsEnabled() || g_queued_labels.contains(reinterpret_cast<uint64_t>(address)))) {
+		const auto vaddr   = reinterpret_cast<uint64_t>(address);
+		const auto size    = data_sel == 1 ? uint32_t {4} : uint32_t {8};
+		auto&      buffers = m_renderer.GetBufferCache();
+		if (GuestRange {vaddr, size}.Valid() && !buffers.IsRegionGpuModified(vaddr, size)) {
+			const uint64_t value  = data_sel == 1 ? static_cast<uint32_t>(data)
+			                        : data_sel == 2 ? data : Sync::ReadReferenceClock();
+			const auto     batch  = buffers.RecordReadback();
+			const auto     serial = ++g_queued_label_serial;
+			g_queued_labels[vaddr] = {value, size, serial};
+			GetScheduler().DeferPriorityOperation(
+			    [&renderer = m_renderer, batch, vaddr, size, value, data_sel, serial, interrupt,
+			     event_id = m_interrupt_event_id, interrupt_context_id] {
+				    auto& gpu = renderer.GetGpu();
+				    if (gpu.IsStopping()) return;
+				    gpu.SendCommand([&renderer, batch, vaddr, size, value, data_sel, serial, interrupt, event_id,
+				                     interrupt_context_id] {
+					    renderer.GetBufferCache().PublishReadback(batch);
+					    const uint64_t written = data_sel == 3 ? Sync::ReadReferenceClock() : value;
+					    std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
+					    if (const auto found = g_queued_labels.find(vaddr);
+					        found != g_queued_labels.end() && found->second.serial == serial) {
+						    g_queued_labels.erase(found);
+					    }
+					    if (interrupt) renderer.TriggerInterrupt(event_id, interrupt_context_id);
+				    });
+			    });
+			return;
+		}
+	}
 
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and

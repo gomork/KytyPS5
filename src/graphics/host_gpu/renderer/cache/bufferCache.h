@@ -75,6 +75,14 @@ public:
 	// copy: re-marks the writes obtained since the last call with the tick that really holds them.
 	// The side-copy and write-tracking checks trust a mark only once its tick is submitted.
 	void                   StampWrites();
+
+	// Background readback (docs/readback-redesign.md), GPU thread only. At a label: copies the
+	// untracked GPU-written ranges marked since the previous label into staging memory in the current
+	// command buffer; returns the batch (0 = nothing to copy). After that submission completed:
+	// publishes the ranges no later write marked to guest memory and drops their GPU-modified state.
+	[[nodiscard]] static bool HonestLabelsEnabled(); // KYTY_HONEST_LABELS (on unless 0)
+	[[nodiscard]] uint64_t    RecordReadback();
+	void                      PublishReadback(uint64_t batch);
 	// [diag] Describes the tracking state of a range and reads what the GPU buffer holds there
 	// (copy + wait), for comparing with what a CPU read returned.
 	void                   DiagDescribe(uint64_t vaddr, uint64_t size);
@@ -181,6 +189,22 @@ private:
 	// GPU-modified bytes whose every writer since their last download recorded its pages in
 	// m_write_track: a page without its bit holds no GPU data newer than guest memory.
 	RangeSet                                          m_tracked_ranges;
+	struct ReadbackCopy {
+		uint64_t vaddr, size, offset; // guest range, offset in m_readback_staging
+	};
+	struct ReadbackBatch {
+		uint64_t                  seq = 0;            // write sequence at the copy
+		uint64_t                  begin = 0, end = 0; // staging allocation (ring positions)
+		std::vector<ReadbackCopy> copies;
+	};
+	std::vector<std::pair<uint64_t, uint64_t>>        m_unstamped_readback; // untracked writes since StampWrites
+	std::vector<std::pair<uint64_t, uint64_t>>        m_readback_pending;   // stamped, since the last label
+	std::unordered_map<uint64_t, ReadbackBatch>       m_readback_batches;
+	std::unique_ptr<Buffer>                           m_readback_staging;
+	uint64_t                                          m_readback_head = 0, m_readback_tail = 0; // ring positions
+	uint64_t                                          m_readback_next = 0;
+	uint64_t                                          m_write_seq     = 0;
+	uint64_t                                          m_seq_floor     = 0; // batches below it never publish
 	std::unique_ptr<Buffer>                           m_write_track;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;

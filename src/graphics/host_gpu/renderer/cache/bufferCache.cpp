@@ -215,7 +215,13 @@ namespace {
 // for every dispatch (a 2.8 GB binding is 700k pages).
 struct LargeMark {
 	uint64_t begin, end, tick;
+	uint64_t seq = 0; // write sequence of the newest stamp (background readback)
 };
+std::unordered_map<uint64_t, uint64_t> g_page_seq; // 4 KB page -> write sequence of its newest stamp
+uint64_t                               g_page_seq_floor = 0; // after a clear of g_page_seq
+
+void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq);
+uint64_t NewestWriteSeq(uint64_t begin, uint64_t end);
 std::vector<LargeMark> g_large_marks;
 uint64_t               g_large_evicted_tick = 0; // newest tick of a dropped mark: applies anywhere
 
@@ -264,6 +270,10 @@ bool WideWindowOff() {
 	}
 	return off;
 }
+
+struct DiagReadback {
+	uint64_t batches = 0, recorded_bytes = 0, published_bytes = 0, skipped_newer = 0, released_pages = 0;
+} g_diag_readback;
 
 struct DiagWriteTrack {
 	uint64_t filtered_pages = 0, kept_pages = 0, windows = 0, skipped_windows = 0, not_settled = 0;
@@ -331,17 +341,173 @@ uint64_t BufferCache::WriteTrackAddress() const {
 void BufferCache::StampWrites() {
 	if (m_unstamped_writes.empty()) return;
 	const auto tick    = m_scheduler.CurrentTick();
+	const auto seq     = ++m_write_seq;
 	auto       pending = std::move(m_unstamped_writes);
 	m_unstamped_writes.clear();
-	for (const auto& [vaddr, size]: pending) DiagNoteGpuWrite(vaddr, size, tick);
+	for (const auto& [vaddr, size]: pending) {
+		DiagNoteGpuWrite(vaddr, size, tick);
+		NoteWriteSeq(vaddr, size, seq);
+	}
 	m_unstamped_writes.clear(); // DiagNoteGpuWrite queues them again
+	m_readback_pending.insert(m_readback_pending.end(), m_unstamped_readback.begin(), m_unstamped_readback.end());
+	m_unstamped_readback.clear();
+}
+
+namespace {
+void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq) {
+	if (size > (1u << 20u)) {
+		for (auto& mark: g_large_marks)
+			if (mark.begin == vaddr && mark.end == vaddr + size) mark.seq = seq;
+		return;
+	}
+	if (g_page_seq.size() > (1u << 20u)) {
+		g_page_seq.clear();
+		g_page_seq_floor = seq; // every dropped entry was stamped at or before this sequence
+	}
+	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; ++page) g_page_seq[page] = seq;
+}
+
+// Newest write sequence over [begin, end): page stamps, large marks, or the floors of dropped ones.
+uint64_t NewestWriteSeq(uint64_t begin, uint64_t end) {
+	uint64_t newest = g_page_seq_floor;
+	for (uint64_t page = begin >> 12u; page <= (end - 1u) >> 12u; ++page)
+		if (const auto found = g_page_seq.find(page); found != g_page_seq.end()) newest = std::max(newest, found->second);
+	for (const auto& mark: g_large_marks)
+		if (mark.begin < end && begin < mark.end) newest = std::max(newest, mark.seq);
+	return newest;
+}
+} // namespace
+
+bool BufferCache::HonestLabelsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_HONEST_LABELS");
+		return value == nullptr || value[0] != '0';
+	}();
+	// [diag] Run-time A/B: C:/Dev/kyty_honestlabels_off. Labels already queued keep their order
+	// (CommandProcessor::ReleaseMem queues a later label at the same address behind them).
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = std::filesystem::exists("C:/Dev/kyty_honestlabels_off");
+	}
+	return enabled && !off;
+}
+
+uint64_t BufferCache::RecordReadback() {
+	constexpr uint64_t StagingSize = uint64_t {64} << 20u;
+	constexpr uint64_t MaxRange    = uint64_t {4} << 20u;
+	if (m_readback_pending.empty()) return 0;
+	RangeSet wanted;
+	for (const auto& [vaddr, size]: m_readback_pending) wanted.Add(vaddr, size);
+	m_readback_pending.clear();
+	// The parts still GPU-written and not tracked (tracked ranges keep the fault path until phase 3).
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	uint64_t                                   total = 0;
+	wanted.ForEach([&](uint64_t begin, uint64_t end) {
+		if (end - begin > MaxRange) return;
+		m_gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
+			uint64_t at = first;
+			m_tracked_ranges.ForEachInRange(first, last - first, [&](uint64_t t0, uint64_t t1) {
+				if (at < t0) ranges.emplace_back(at, t0);
+				at = std::max(at, t1);
+			});
+			if (at < last) ranges.emplace_back(at, last);
+		});
+	});
+	for (const auto& [b, e]: ranges) total += Common::AlignUp(e - b, 16);
+	if (ranges.empty() || total > StagingSize) return 0;
+	if (m_readback_staging == nullptr) {
+		m_readback_staging = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                              vk::BufferUsageFlagBits::eTransferDst, StagingSize);
+	}
+	// Ring allocation in submission order; a batch that does not fit is left to the fault path.
+	auto offset = m_readback_head % StagingSize;
+	if (offset + total > StagingSize) offset = 0, m_readback_head += StagingSize - m_readback_head % StagingSize;
+	if (m_readback_head + total - m_readback_tail > StagingSize) return 0;
+	ReadbackBatch batch;
+	batch.seq   = m_write_seq;
+	batch.begin = m_readback_head;
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto        native = command.Handle();
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before,
+	                       0, nullptr, 0, nullptr);
+	uint64_t at = offset;
+	for (const auto& [b, e]: ranges) {
+		const auto id = FindBuffer(b, e - b);
+		if (IsBufferInvalid(id)) continue;
+		auto&                buffer = m_slot_buffers[id];
+		const vk::BufferCopy copy {buffer.Offset(b), at, e - b};
+		native.copyBuffer(buffer.Handle(), m_readback_staging->Handle(), 1, &copy);
+		batch.copies.push_back({b, e - b, at});
+		at += Common::AlignUp(e - b, 16);
+	}
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &after, 0,
+	                       nullptr, 0, nullptr);
+	m_readback_head += total;
+	batch.end       = m_readback_head;
+	const auto id   = ++m_readback_next;
+	m_readback_batches.emplace(id, std::move(batch));
+	g_diag_readback.recorded_bytes += total;
+	g_diag_readback.batches++;
+	return id;
+}
+
+void BufferCache::PublishReadback(uint64_t id) {
+	const auto found = m_readback_batches.find(id);
+	if (found == m_readback_batches.end()) return;
+	auto batch = std::move(found->second);
+	m_readback_batches.erase(found);
+	m_readback_tail = std::max(m_readback_tail, batch.end);
+	if (batch.seq < m_seq_floor) return;
+	const auto* staging = m_readback_staging->Mapped().data();
+	m_readback_staging->Invalidate(0, m_readback_staging->Size());
+	std::vector<uint64_t> touched_pages;
+	for (const auto& copy: batch.copies) {
+		const auto end = copy.vaddr + copy.size;
+		// A write marked after the copy holds newer data than the staging bytes.
+		if (NewestWriteSeq(copy.vaddr, end) > batch.seq) {
+			g_diag_readback.skipped_newer++;
+			continue;
+		}
+		std::vector<std::pair<uint64_t, uint64_t>> dirty;
+		m_gpu_modified_ranges.ForEachInRange(copy.vaddr, copy.size,
+		                                     [&](uint64_t b, uint64_t e) { dirty.emplace_back(b, e); });
+		for (const auto& [b, e]: dirty) {
+			if (!Libs::LibKernel::Memory::TryWriteBacking(b, staging + copy.offset + (b - copy.vaddr), e - b)) continue;
+			m_gpu_modified_ranges.Subtract(b, e - b);
+			m_tracked_ranges.Subtract(b, e - b);
+			g_diag_readback.published_bytes += e - b;
+			for (uint64_t page = b >> CACHING_PAGEBITS; page <= (e - 1u) >> CACHING_PAGEBITS; ++page)
+				touched_pages.push_back(page);
+		}
+	}
+	// A tracker page is clean once none of its bytes are GPU-written any more.
+	for (const auto page: touched_pages) {
+		const auto vaddr = page << CACHING_PAGEBITS;
+		if (!m_gpu_modified_ranges.Intersects(vaddr, CACHING_PAGESIZE) &&
+		    m_memory_tracker.IsRegionGpuModified(vaddr, CACHING_PAGESIZE)) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, CACHING_PAGESIZE);
+			g_diag_readback.released_pages++;
+		}
+	}
 }
 
 void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
 	m_unstamped_writes.emplace_back(vaddr, size);
 	if (m_unstamped_writes.size() > (1u << 16u)) {
 		// A path that never stamps: keep the list bounded (a later tick is the safe direction).
+		// Their sequence numbers are lost, so no batch recorded so far may publish.
 		m_unstamped_writes.clear();
+		m_unstamped_readback.clear();
+		m_seq_floor = ++m_write_seq;
 	}
 	if (size > (1u << 20u)) {
 		NoteLargeMark(vaddr, vaddr + size, tick);
@@ -682,6 +848,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             (unsigned long long)w.waits_done, (unsigned long long)w.faults, w.fault_ms,
 			             (unsigned long long)w.wide, (unsigned long long)w.untracked_kept);
 			w = {};
+			auto& r = g_diag_readback;
+			std::fprintf(stderr, "[diag] readback 2s: %llu batches, %.1f MB copied, %.1f MB published, %llu ranges newer, "
+			             "%llu pages released\n",
+			             (unsigned long long)r.batches, r.recorded_bytes / 1048576.0, r.published_bytes / 1048576.0,
+			             (unsigned long long)r.skipped_newer, (unsigned long long)r.released_pages);
+			r = {};
 			std::string faults;
 			for (const auto& [program, v]: d.fault_programs)
 				if (v.first + v.second >= 20u) faults += fmt::format(" 0x{:016x}:{}exact/{}page-only", program, v.first, v.second);
@@ -1049,6 +1221,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			g_diag_write_track.untracked_kept += untracked.size();
 		} else {
 			m_tracked_ranges.Subtract(vaddr, size);
+			if (HonestLabelsEnabled() && size <= (uint64_t {4} << 20u)) m_unstamped_readback.emplace_back(vaddr, size);
 		}
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
