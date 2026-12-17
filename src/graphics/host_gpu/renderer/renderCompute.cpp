@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -504,6 +505,52 @@ void DiagGpuDrawTimerEnd(vk::CommandBuffer buffer, int pair) {
 	DiagGpuTimerEnd(buffer, pair);
 }
 
+namespace {
+// The fingerprint bit table: every split-pass target gets its own bit (1..255; keys not registered
+// read 0, they are only recorded, never checked). The file C:/Dev/kyty_fpindex_off gives each target
+// the old shared bucket (address bits 8..13) instead, from the same shaders (A/B at run time).
+struct SplitFingerprintTable {
+	std::unordered_map<uint32_t, uint32_t> exact; // key -> bit
+	bool                                   buckets = false;
+	int64_t                                checked = 0;
+	bool                                   cleared = false;
+};
+SplitFingerprintTable g_fp_table;
+
+void UpdateSplitFingerprintTable(Buffer& buffer, const std::vector<uint64_t>& targets) {
+	auto& t = g_fp_table;
+	if (!t.cleared) {
+		buffer.Fill(ShaderRecompiler::SplitFingerprintTableOffset,
+		            uint64_t {ShaderRecompiler::SplitFingerprintTableEntries} * 4u, 0);
+		t.cleared = true;
+	}
+	const auto key_of = [](uint64_t target) {
+		return static_cast<uint32_t>((target >> 8u) & (ShaderRecompiler::SplitFingerprintTableEntries - 1u));
+	};
+	const auto bit_of = [&](uint32_t key, uint32_t exact) { return t.buckets ? key & 63u : exact; };
+	const auto write  = [&](uint32_t key, uint32_t bit) {
+		buffer.Fill(ShaderRecompiler::SplitFingerprintTableOffset + uint64_t {key} * 4u, 4u, bit);
+	};
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - t.checked > 2'000'000'000ll) {
+		t.checked          = now;
+		const bool buckets = std::filesystem::exists("C:/Dev/kyty_fpindex_off");
+		if (buckets != t.buckets) {
+			t.buckets = buckets;
+			for (const auto& [key, bit]: t.exact) write(key, bit_of(key, bit));
+			std::fprintf(stderr, "[diag] split fingerprint table: %s bits for %zu targets\n",
+			             buckets ? "old shared (address bits 8..13)" : "exact", t.exact.size());
+		}
+	}
+	for (const auto target: targets) {
+		const auto key = key_of(target);
+		if (t.exact.contains(key)) continue;
+		const auto bit = 1u + static_cast<uint32_t>(t.exact.size() % 255u);
+		t.exact.emplace(key, bit);
+		write(key, bit_of(key, bit));
+	}
+}
+} // namespace
+
 void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) {
 	auto& cache = m_context.GetPipelineCache();
 	cache.m_split_diag = {};
@@ -664,7 +711,10 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	buffer.EndRendering();
 	if (input_info.stage.module->info.split_fingerprint == 1u) {
 		// Pass 0 of a split dispatch records each workgroup's call targets from a clear buffer.
-		if (auto* fingerprints = m_context.GetSplitFingerprints()) fingerprints->Fill(0, fingerprints->Size(), 0);
+		if (auto* fingerprints = m_context.GetSplitFingerprints()) {
+			UpdateSplitFingerprintTable(*fingerprints, m_context.GetPipelineCache().SplitTargets());
+			fingerprints->Fill(0, ShaderRecompiler::SplitFingerprintTableOffset, 0);
+		}
 	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -829,7 +879,10 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	buffer.EndRendering();
 	if (input_info.stage.module->info.split_fingerprint == 1u) {
 		// Pass 0 of a split dispatch records each workgroup's call targets from a clear buffer.
-		if (auto* fingerprints = m_context.GetSplitFingerprints()) fingerprints->Fill(0, fingerprints->Size(), 0);
+		if (auto* fingerprints = m_context.GetSplitFingerprints()) {
+			UpdateSplitFingerprintTable(*fingerprints, m_context.GetPipelineCache().SplitTargets());
+			fingerprints->Fill(0, ShaderRecompiler::SplitFingerprintTableOffset, 0);
+		}
 	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;

@@ -44,7 +44,7 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 		    graphics, m_command_scheduler, MemoryUsage::DeviceLocal, 0,
 		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress |
 		        vk::BufferUsageFlagBits::eTransferDst,
-		    uint64_t {ShaderRecompiler::SplitFingerprintWorkgroups} * 8u);
+		    ShaderRecompiler::SplitFingerprintBytes);
 		ShaderRecompiler::SetSplitFingerprintAddress(m_split_fingerprints->BufferDeviceAddress());
 	}
 	if (const char* value = std::getenv("KYTY_DIAG_MESH_COUNT"); value != nullptr && value[0] == '1') {

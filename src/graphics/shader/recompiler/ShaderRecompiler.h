@@ -111,9 +111,15 @@ bool IsFunctionUnlinkable(uint64_t address);
 // [diag] KYTY_DIAG_MESH_COUNT: device address of four counters that mesh shaders add to from
 // their epilogue (primitives, workgroups, workgroups without output, vertices); 0 disables it.
 void     SetDiagMeshCounterAddress(uint64_t address);
-// Split-pass workgroup fingerprints: 8 bytes per workgroup for up to SplitFingerprintWorkgroups
-// workgroups at this device address (0: off). KYTY_SPLIT_FINGERPRINT=0 disables linking them.
-inline constexpr uint32_t SplitFingerprintWorkgroups = 1u << 17u;
+// Split-pass workgroup fingerprints: SplitFingerprintWords dwords (256 bits) per workgroup for up to
+// SplitFingerprintWorkgroups workgroups at this device address (0: off), followed by the bit table:
+// one dword per key (target address >> 8) & 0xFFFF holding the target's bit (0..255), filled by the
+// renderer for the targets of split passes. KYTY_SPLIT_FINGERPRINT=0 disables linking them.
+inline constexpr uint32_t SplitFingerprintWorkgroups   = 1u << 17u;
+inline constexpr uint32_t SplitFingerprintWords        = 8u;
+inline constexpr uint64_t SplitFingerprintTableOffset  = uint64_t {SplitFingerprintWorkgroups} * SplitFingerprintWords * 4u;
+inline constexpr uint32_t SplitFingerprintTableEntries = 1u << 16u;
+inline constexpr uint64_t SplitFingerprintBytes = SplitFingerprintTableOffset + uint64_t {SplitFingerprintTableEntries} * 4u;
 void     SetSplitFingerprintAddress(uint64_t address);
 uint64_t SplitFingerprintAddress();
 bool     SplitFingerprintEnabled();

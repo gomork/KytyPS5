@@ -780,16 +780,27 @@ static SplitFingerprintWord EmitSplitFingerprintWord(EmitterState& state, uint32
 	const auto count_y = EmitInputComponentU32(state, IR::StageInputKind::NumWorkgroups, 1);
 	const auto row     = EmitAddU32(state, group_y, EmitBinaryU32(state, spv::OpIMul, group_z, count_y));
 	const auto linear  = EmitAddU32(state, group_x, EmitBinaryU32(state, spv::OpIMul, row, count_x));
-	// Functions are 256-byte aligned: bits 8..13 of the low word spread them over the 64 bits.
-	const auto bit  = EmitBinaryU32(state, spv::OpBitwiseAnd,
-	                                EmitBinaryU32(state, spv::OpShiftRightLogical, target, ConstantU32(state, 8)),
-	                                ConstantU32(state, 63));
-	const auto word = EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, linear, ConstantU32(state, 1)),
+	// Functions are 256-byte aligned: the table (after the fingerprints) maps bits 8..23 of the low
+	// word to the target's bit; keys sharing a bit only make passes run on more workgroups.
+	const auto base  = PackU64(state, address_low, address_high);
+	const auto key   = EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                                 EmitBinaryU32(state, spv::OpShiftRightLogical, target, ConstantU32(state, 8)),
+	                                 ConstantU32(state, SplitFingerprintTableEntries - 1u));
+	const auto entry = Binary(state, spv::OpIAdd, TypeU64(state), base,
+	                          Unary(state, spv::OpUConvert, TypeU64(state),
+	                                EmitAddU32(state, ConstantU32(state, static_cast<uint32_t>(SplitFingerprintTableOffset)),
+	                                           EmitBinaryU32(state, spv::OpShiftLeftLogical, key, ConstantU32(state, 2)))));
+	const auto entry_pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), entry);
+	const auto bit_value     = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), bit_value, entry_pointer,
+	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0));
+	const auto bit  = EmitBinaryU32(state, spv::OpBitwiseAnd, bit_value, ConstantU32(state, 255));
+	const auto word = EmitAddU32(state,
+	                             EmitBinaryU32(state, spv::OpShiftLeftLogical, linear, ConstantU32(state, 3)),
 	                             EmitBinaryU32(state, spv::OpShiftRightLogical, bit, ConstantU32(state, 5)));
 	SplitFingerprintWord result;
 	result.mask = EmitBinaryU32(state, spv::OpShiftLeftLogical, ConstantU32(state, 1),
 	                            EmitBinaryU32(state, spv::OpBitwiseAnd, bit, ConstantU32(state, 31)));
-	const auto base    = PackU64(state, address_low, address_high);
 	const auto offset  = Unary(state, spv::OpUConvert, TypeU64(state),
 	                           EmitBinaryU32(state, spv::OpShiftLeftLogical, word, ConstantU32(state, 2)));
 	const auto address = Binary(state, spv::OpIAdd, TypeU64(state), base, offset);
