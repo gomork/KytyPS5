@@ -362,6 +362,22 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 			             static_cast<unsigned long long>(XXH3_64bits(function_code.data(), function_code.size_bytes())),
 			             function_code.size(),
 			             static_cast<unsigned long long>(XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t))));
+			if (key.split_target != UINT64_MAX && !function_code.empty()) {
+				// [diag] The pass function's code words, to compare one function across boots
+				// (_diag/fn_<program>_<words>_<code hash>_<pass address>.bin).
+				static std::atomic<uint32_t> fn_dumps {0};
+				if (fn_dumps.fetch_add(1) < 3000u) {
+					std::error_code fn_ec;
+					std::filesystem::create_directories("_diag/fn", fn_ec);
+					const auto fn_path = fmt::format(
+					    "_diag/fn/fn_{:016x}_{}_{:016x}_{:x}.bin", key.hash, function_code.size(),
+					    XXH3_64bits(function_code.data(), function_code.size_bytes()), key.split_target);
+					if (auto* fn_file = std::fopen(fn_path.c_str(), "wb")) {
+						std::fwrite(function_code.data(), sizeof(uint32_t), function_code.size(), fn_file);
+						std::fclose(fn_file);
+					}
+				}
+			}
 			if (key.split_target != UINT64_MAX) {
 				// [diag] Compact summary of the specialization, to see what differs between versions.
 				std::string summary;

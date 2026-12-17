@@ -18,6 +18,7 @@
 #include <memory>
 #include <iterator>
 #include <xxhash.h>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -233,6 +234,18 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 			if (memory != m_memories.end()) ++g_heap_diag.moves;
 		}
 		++g_heap_diag.resizes;
+		if (size > (64ull << 20u)) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1) < 20u)
+				std::fprintf(stderr,
+				             "[diag] image heap: large table 0x%llx size %llu MB step %llu first %llu count %llu (root class %d, "
+				             "written %d, dimension %d)\n",
+				             static_cast<unsigned long long>(request.base), static_cast<unsigned long long>(size >> 20u),
+				             static_cast<unsigned long long>(request.step), static_cast<unsigned long long>(request.first),
+				             static_cast<unsigned long long>(request.count),
+				             static_cast<int>(request.root->resource_class), request.root->written ? 1 : 0,
+				             static_cast<int>(request.root->dimension));
+		}
 		if (memory == m_memories.end()) {
 			std::scoped_lock lock {m_mutex};
 			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
@@ -338,8 +351,17 @@ bool ImageHeap::Refresh(Memory& memory) {
 		g_heap_diag.refresh_words += words.size();
 		// Each run of changed words, joined across short gaps, re-probes only its descriptors.
 		constexpr size_t MergeGap = 16;      // Words: two descriptors.
-		constexpr size_t MaxRanges = 4096;   // Per view; beyond it, one span.
+		constexpr size_t MaxRanges = 4096;   // Old behavior (file C:/Dev/kyty_heapranges_old): beyond it, one span.
 		const auto       offset = address - memory.base;
+		// Scattered rewrites of a large table (406 MB in Wolverine's sprint area) passed MaxRanges and the
+		// one span then re-probed almost the whole table every draw; ranges now stay separate (joined
+		// with the previous one when adjacent: runs and words are scanned in address order).
+		static int64_t old_checked = 0;
+		static bool    old_ranges  = false;
+		if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - old_checked > 2'000'000'000ll) {
+			old_checked = now;
+			old_ranges  = std::filesystem::exists("C:/Dev/kyty_heapranges_old");
+		}
 		for (size_t first = 0; first < words.size();) {
 			if (words[first] == m_scratch[first]) {
 				++first;
@@ -353,7 +375,15 @@ bool ImageHeap::Refresh(Memory& memory) {
 			std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 			for (auto& view: memory.views) {
 				auto& changed = view->changed;
-				if (changed.size() >= MaxRanges) {
+				if (!old_ranges) {
+					const size_t begin = offset + first * 4u;
+					const size_t end   = offset + last * 4u;
+					if (!changed.empty() && begin >= changed.back().first && begin <= changed.back().second + MergeGap * 4u) {
+						changed.back().second = std::max(changed.back().second, end);
+					} else {
+						changed.emplace_back(begin, end);
+					}
+				} else if (changed.size() >= MaxRanges) {
 					size_t begin = offset + first * 4u;
 					size_t end   = offset + last * 4u;
 					for (const auto& [b, e]: changed) Widen(begin, end, b, e);
