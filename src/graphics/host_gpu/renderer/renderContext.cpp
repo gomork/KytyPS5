@@ -16,6 +16,8 @@
 #include <cstring>
 
 #include <chrono>
+#include <atomic>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -217,7 +219,23 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
-		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+		// The GPU thread only submits the write-back; this thread waits for its publication (the
+		// priority operation of the tick), so the GPU thread keeps processing meanwhile (idea from
+		// the PaN1C27 fork, dca79b19). The file C:/Dev/kyty_wbwait_old restores the GPU-thread wait.
+		static std::atomic<int64_t> checked {0};
+		static std::atomic<bool>    old {false};
+		if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+		    now - checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
+			checked.store(now, std::memory_order_relaxed);
+			old.store(std::filesystem::exists("C:/Dev/kyty_wbwait_old"), std::memory_order_relaxed);
+		}
+		if (old.load(std::memory_order_relaxed)) {
+			GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+		} else {
+			GetGpu().SendCommandSync([this, tick] {
+				if (tick == m_command_scheduler.CurrentTick()) m_command_scheduler.Flush();
+			});
+		}
 	}
 	m_command_scheduler.WaitPriorityOperations(tick);
 	return true;

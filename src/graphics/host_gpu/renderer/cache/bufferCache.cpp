@@ -1759,7 +1759,13 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
-      m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
+      // GPU-thread write-backs of full-resolution images wrapped a 64 MiB ring every few downloads
+      // and waited for the GPU; KYTY_DOWNLOAD_RING_MB sets it (default 256).
+      m_download_buffer(graphics, scheduler, MemoryUsage::Download, [] {
+	      const char* value = std::getenv("KYTY_DOWNLOAD_RING_MB");
+	      const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull;
+	      return std::clamp<uint64_t>(mb, 16u, 2048u) * MiB;
+      }()),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
