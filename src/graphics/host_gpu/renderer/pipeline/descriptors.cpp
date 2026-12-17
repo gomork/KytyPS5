@@ -115,6 +115,9 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+// [diag] last program that prepared bindings, for the reset report.
+static uint64_t g_diag_last_bind_program = 0;
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
@@ -129,6 +132,13 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const auto& graphics  = context.GetGraphics();
 	const auto  alignment = graphics.StorageMinAlignment();
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
+		std::fprintf(stderr,
+		             "[diag] storage buffer too large: 0x%016llx size 0x%llx (program 0x%016llx, written %d formatted %d, "
+		             "pc 0x%x, indirect root %u)\n",
+		             static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+		             static_cast<unsigned long long>(g_diag_last_bind_program), resource.written ? 1 : 0,
+		             resource.formatted ? 1 : 0, static_cast<unsigned>(resource.first_use_pc), static_cast<unsigned>(resource.indirect_root));
+		std::fflush(stderr);
 		EXIT("storage buffer range is unsupported\n");
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
@@ -690,8 +700,6 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 
-// [diag] last program that prepared bindings, for the reset report.
-static uint64_t g_diag_last_bind_program = 0;
 
 // [diag] A short native stack (offsets from the executable's base) once unreset binds pile up.
 static void DiagBindStack(size_t bound) {
@@ -916,7 +924,13 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				constexpr uint64_t MaximumSpan = uint64_t {8} << 30u;
 				const auto         spanned     = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
 				if (spanned <= MaximumSpan) {
-					size = spanned;
+					// Bound at the device's storage range (4 GB on RDNA3): a 5.8 GB span (Wolverine sprint
+					// section, written by CS 0x3944fc78b5864fe9) exited "storage buffer range is unsupported".
+					const auto& graphics = m_context.GetGraphics();
+					const auto  limit =
+					    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+					    (graphics.StorageMinAlignment() - 1);
+					size = std::min(spanned, limit);
 				} else {
 					size = Libs::LibKernel::Memory::ClampRangeSize(address, size, false);
 					static uint32_t logged = 0;

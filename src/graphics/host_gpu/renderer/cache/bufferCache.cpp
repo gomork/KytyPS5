@@ -1943,6 +1943,17 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 		return NULL_BUFFER_ID;
 	}
 	if (!GuestRange {vaddr, size}.Valid()) {
+		{
+			// [diag] Who asked: native stack as offsets from the executable's base.
+			void*      frames[16] {};
+			const auto count = CaptureStackBackTrace(0, 16, frames, nullptr);
+			const auto base  = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+			std::string text;
+			for (USHORT i = 0; i < count; ++i) text += fmt::format(" +0x{:x}", reinterpret_cast<uint64_t>(frames[i]) - base);
+			std::fprintf(stderr, "[diag] invalid buffer discovery 0x%016llx size 0x%llx; stack:%s\n",
+			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size), text.c_str());
+			std::fflush(stderr);
+		}
 		EXIT("BufferCache: invalid buffer discovery request\n");
 	}
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
