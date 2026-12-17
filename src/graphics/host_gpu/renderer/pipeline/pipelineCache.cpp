@@ -1488,7 +1488,33 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
+		const auto diag_start = std::chrono::steady_clock::now();
 		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		// [diag] Graphics pipeline creations by shader pair, every 2 s: which draws keep making
+		// new pipelines in a steady scene.
+		static std::unordered_map<std::string, std::pair<uint32_t, double>> diag_created;
+		static auto diag_last = std::chrono::steady_clock::now();
+		const auto  now       = std::chrono::steady_clock::now();
+		auto&       entry     = diag_created[fmt::format("vs {:016x} ps {:016x} vsmod {} psmod {}",
+		                                                 stages[0] ? stages[0]->info.shader_hash : 0u,
+		                                                 stages[3] ? stages[3]->info.shader_hash : 0u,
+		                                                 stages[0] ? stages[0]->id : 0u, stages[3] ? stages[3]->id : 0u)];
+		entry.first++;
+		entry.second += std::chrono::duration<double, std::milli>(now - diag_start).count();
+		if (now - diag_last > std::chrono::seconds(2)) {
+			diag_last = now;
+			std::vector<std::pair<std::string, std::pair<uint32_t, double>>> top(diag_created.begin(), diag_created.end());
+			std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+			uint32_t total = 0;
+			double   ms    = 0;
+			for (const auto& t: top) total += t.second.first, ms += t.second.second;
+			std::string text;
+			for (size_t i = 0; i < top.size() && i < 4u; ++i)
+				text += fmt::format(" [{} x{} {:.0f}ms]", top[i].first, top[i].second.first, top[i].second.second);
+			std::fprintf(stderr, "[diag] graphics pipelines created 2s: %u (%.0f ms) in %zu shader pairs;%s; cache %zu\n", total, ms,
+			             top.size(), text.c_str(), m_graphics_pipelines.size());
+			diag_created.clear();
+		}
 	}
 	StorePipeline(key);
 	CheckpointDriverCache();

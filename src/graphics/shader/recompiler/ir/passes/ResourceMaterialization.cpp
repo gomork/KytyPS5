@@ -795,32 +795,6 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	auto& byte_offsets = program.material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
-	// [diag] A resource with many candidates: which materialization took it and why not the heap.
-	struct DiagManyCandidates {
-		const std::vector<DescriptorValue>& descriptors;
-		size_t                              begin;
-		std::function<void(size_t)>         report;
-		~DiagManyCandidates() {
-			if (descriptors.size() - begin > 1024u) report(descriptors.size() - begin);
-		}
-	} diag_many {descriptors, children_begin, [&](size_t children) {
-		static std::atomic<uint32_t> printed {0};
-		if (printed.fetch_add(1) >= 20u) return;
-		int image_class = -1, mip_mode = -1;
-		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
-			image_class = static_cast<int>(program.info.images[resource_index].resource_class);
-			mip_mode    = static_cast<int>(program.info.images[resource_index].mip_mode);
-		}
-		std::fprintf(stderr,
-		             "[diag] many candidates: resource %u dwords %u -> %zu candidates; byte_keys=%d selector=%d "
-		             "buffer_selector=%d pointer_table=%d (buffered=%d indexed=%d) table_maximum=%d image_class=%d "
-		             "mip_mode=%d image_heap=%d\n",
-		             resource_index, dword_count, children, byte_keys ? 1 : 0, selector != nullptr ? 1 : 0,
-		             buffer_selector ? 1 : 0, indirect.pointer_table ? 1 : 0,
-		             indirect.pointer_table && indirect.pointer_table->buffered ? 1 : 0,
-		             indirect.pointer_table && indirect.pointer_table->indexed ? 1 : 0,
-		             indirect.table_maximum ? 1 : 0, image_class, mip_mode, runtime.image_heap != nullptr ? 1 : 0);
-	}};
 	// Candidates are interned through a hash map: tables reach tens of thousands of rows and
 	// thousands of distinct descriptors, where a linear search per row dominated draw preparation.
 	struct InternHash {
@@ -830,15 +804,18 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			return static_cast<size_t>(hash);
 		}
 	};
-	std::unordered_map<DescriptorValue, uint32_t, InternHash> interned;
-	size_t                                                    indexed = children_begin;
+	// Built on first use: MSVC's unordered_map allocates when constructed, and most resources never
+	// intern a candidate (idea from the PaN1C27 fork, 8e758777).
+	std::optional<std::unordered_map<DescriptorValue, uint32_t, InternHash>> interned;
+	size_t                                                                   indexed = children_begin;
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
 		if (candidate == descriptors[resource_index]) return 0u;
+		if (!interned) interned.emplace();
 		// Other paths append children directly: index what they added (the first copy wins).
 		for (; indexed < descriptors.size(); ++indexed)
-			interned.try_emplace(descriptors[indexed], static_cast<uint32_t>(indexed - children_begin + 1u));
+			interned->try_emplace(descriptors[indexed], static_cast<uint32_t>(indexed - children_begin + 1u));
 		const auto [found, inserted] =
-		    interned.try_emplace(candidate, static_cast<uint32_t>(descriptors.size() - children_begin + 1u));
+		    interned->try_emplace(candidate, static_cast<uint32_t>(descriptors.size() - children_begin + 1u));
 		if (inserted) {
 			descriptors.push_back(candidate);
 			++indexed;
@@ -1157,6 +1134,22 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						             image.unfiltered_access_only ? 1 : 0, static_cast<int>(image.mip_mode), 0,
 						             static_cast<unsigned long long>(table_base), static_cast<unsigned long long>(table_size),
 						             static_cast<unsigned long long>(step), static_cast<unsigned long long>(first));
+				}
+				// A written table of thousands of entries (a shader that stores into GPU-selected entries of
+				// the game's whole texture table): specializing every candidate makes a new program whenever
+				// the table streams (a ~1 s pipeline build each time), and binding them all costs GBs. Its
+				// stores are dropped: the resource stays one null image. KYTY_TABLE_WRITE_SPECIALIZE=1 keeps
+				// specializing them (old behavior).
+				static const bool specialize_writes = [] {
+					const char* value = std::getenv("KYTY_TABLE_WRITE_SPECIALIZE");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (!heap_acquired && !specialize_writes && image.written && count > 1024u) {
+					static std::atomic<uint32_t> logged {0};
+					if (logged.fetch_add(1) < 8u)
+						std::fprintf(stderr, "[diag] written table resource %u (%llu rows): stores dropped (null image)\n",
+						             resource_index, static_cast<unsigned long long>(count));
+					return true;
 				}
 				if (heap_acquired) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);

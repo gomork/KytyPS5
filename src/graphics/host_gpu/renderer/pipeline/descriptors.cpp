@@ -37,6 +37,8 @@
 #include <cstdio>
 #include <unordered_map>
 #include <algorithm>
+#include <filesystem>
+#include <chrono>
 #include <atomic>
 #include <bit>
 #include <fmt/format.h>
@@ -786,7 +788,15 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			const auto base        = table_entry.Base40();
 			// Nor does a candidate that is a depth image or a render target: binding it as storage would
 			// replace the attachment (the table names every texture, this draw's depth buffer too).
-			if (base == 0u || m_context.GetTextureCache().IsDepthOrTargetAt(base) ||
+			// [diag] The file C:/Dev/kyty_tablewrite_null leaves every such candidate null (stores dropped).
+			static std::atomic<int64_t> write_null_checked {0};
+			static std::atomic<bool>    write_null {false};
+			if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+			    now - write_null_checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
+				write_null_checked.store(now, std::memory_order_relaxed);
+				write_null.store(std::filesystem::exists("C:/Dev/kyty_tablewrite_null"), std::memory_order_relaxed);
+			}
+			if (base == 0u || write_null.load(std::memory_order_relaxed) || m_context.GetTextureCache().IsDepthOrTargetAt(base) ||
 			    (Prospero::BlockCompressedBytesPerBlock(Prospero::RemapTextureFormat(table_entry.Format())) != 0u &&
 			     !m_context.GetTextureCache().IsRegionRegistered(base, 256u))) {
 				image  = {};
