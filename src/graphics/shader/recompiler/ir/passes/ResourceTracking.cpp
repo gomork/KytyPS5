@@ -4568,8 +4568,19 @@ private:
 		     (memory.image_sample_flags & Decoder::ImageSampleFlagLod) != 0u);
 		const auto mip = dynamic_mip ? ImageMipMode::Dynamic : ImageMipMode::None;
 		const bool depth = (memory.image_sample_flags & Decoder::ImageSampleFlagCompare) != 0;
+		// A table-selected image that a shader both loads and stores becomes two resources: the
+		// loads stay read-only (the resident image heap can take them, creating only images that
+		// are read), the stores bind as storage. KYTY_SPLIT_TABLE_IMAGE_RW=0 merges them (old).
+		static const bool split_rw = [] {
+			const char* value = std::getenv("KYTY_SPLIT_TABLE_IMAGE_RW");
+			return value == nullptr || value[0] != '0';
+		}();
+		const auto access = ImageOpcodeInfoOf(op).access;
+		const bool writes = access == ImageAccess::Write || access == ImageAccess::Atomic;
+		const bool split  = split_rw && source < m_sources.size() && m_sources[source].indirect_descriptor.has_value();
 		for (uint32_t i = 0; i < m_info.images.size(); i++) {
 			auto& image = m_info.images[i];
+			if (split && (image.written || image.atomic) != writes) continue;
 			if (image.source == source && image.resource_class == resource_class &&
 			    image.dimension == memory.image_dimension && image.mip_mode == mip &&
 			    image.depth_compare == depth && image.r128 == memory.image_r128 &&

@@ -358,6 +358,9 @@ inline constexpr uint32_t ImageBindingCount           = 50u;
 inline constexpr uint32_t ImageHeapSet                = 1u;
 inline constexpr uint32_t ImageHeapCapacity           = 65536u;
 inline constexpr uint32_t ImageHeapKindShift          = 20u;
+// Lazy element (its image is created once a shader reads it): the shader marks the element in
+// the heap's feedback bitmap and reads the null descriptor meanwhile.
+inline constexpr uint32_t ImageHeapLazyBit            = 1u << 19u;
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,

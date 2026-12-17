@@ -761,6 +761,19 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	return true;
 }
 
+// The resident image heap is a sampled-image array: sampled images, and image loads that never
+// write (a fetch from a sampled view reads the same texels, also of formats no storage view can
+// take, such as block compression). KYTY_HEAP_IMAGE_LOADS=0 keeps loads out (old behavior).
+[[nodiscard]] bool HeapReadable(const ImageResource& image) {
+	static const bool loads = [] {
+		const char* value = std::getenv("KYTY_HEAP_IMAGE_LOADS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (image.resource_class == ImageResourceClass::Sampled) return true;
+	return loads && image.resource_class == ImageResourceClass::Storage && !image.written && !image.atomic &&
+	       !image.atomic64 && image.unfiltered_access_only;
+}
+
 template <typename Specialization, typename Normalize>
 bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
                                    uint32_t source_index,
@@ -782,17 +795,58 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	auto& byte_offsets = program.material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
+	// [diag] A resource with many candidates: which materialization took it and why not the heap.
+	struct DiagManyCandidates {
+		const std::vector<DescriptorValue>& descriptors;
+		size_t                              begin;
+		std::function<void(size_t)>         report;
+		~DiagManyCandidates() {
+			if (descriptors.size() - begin > 1024u) report(descriptors.size() - begin);
+		}
+	} diag_many {descriptors, children_begin, [&](size_t children) {
+		static std::atomic<uint32_t> printed {0};
+		if (printed.fetch_add(1) >= 20u) return;
+		int image_class = -1, mip_mode = -1;
+		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
+			image_class = static_cast<int>(program.info.images[resource_index].resource_class);
+			mip_mode    = static_cast<int>(program.info.images[resource_index].mip_mode);
+		}
+		std::fprintf(stderr,
+		             "[diag] many candidates: resource %u dwords %u -> %zu candidates; byte_keys=%d selector=%d "
+		             "buffer_selector=%d pointer_table=%d (buffered=%d indexed=%d) table_maximum=%d image_class=%d "
+		             "mip_mode=%d image_heap=%d\n",
+		             resource_index, dword_count, children, byte_keys ? 1 : 0, selector != nullptr ? 1 : 0,
+		             buffer_selector ? 1 : 0, indirect.pointer_table ? 1 : 0,
+		             indirect.pointer_table && indirect.pointer_table->buffered ? 1 : 0,
+		             indirect.pointer_table && indirect.pointer_table->indexed ? 1 : 0,
+		             indirect.table_maximum ? 1 : 0, image_class, mip_mode, runtime.image_heap != nullptr ? 1 : 0);
+	}};
+	// Candidates are interned through a hash map: tables reach tens of thousands of rows and
+	// thousands of distinct descriptors, where a linear search per row dominated draw preparation.
+	struct InternHash {
+		size_t operator()(const DescriptorValue& value) const {
+			uint64_t hash = 0xcbf29ce484222325ull ^ value.dword_count;
+			for (uint32_t i = 0; i < value.dword_count; ++i) hash = (hash ^ value.dwords[i]) * 0x100000001b3ull;
+			return static_cast<size_t>(hash);
+		}
+	};
+	std::unordered_map<DescriptorValue, uint32_t, InternHash> interned;
+	size_t                                                    indexed = children_begin;
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
 		if (candidate == descriptors[resource_index]) return 0u;
-		const auto found = std::find(descriptors.begin() + children_begin, descriptors.end(), candidate);
-		const auto ordinal = static_cast<uint32_t>(found - descriptors.begin() - children_begin + 1u);
-		if (found == descriptors.end()) {
+		// Other paths append children directly: index what they added (the first copy wins).
+		for (; indexed < descriptors.size(); ++indexed)
+			interned.try_emplace(descriptors[indexed], static_cast<uint32_t>(indexed - children_begin + 1u));
+		const auto [found, inserted] =
+		    interned.try_emplace(candidate, static_cast<uint32_t>(descriptors.size() - children_begin + 1u));
+		if (inserted) {
 			descriptors.push_back(candidate);
+			++indexed;
 			auto child = root_resource;
 			child.indirect_root = resource_index;
 			specializations.push_back(child);
 		}
-		return ordinal;
+		return found->second;
 	};
 	uint64_t table_base = 0;
 	uint64_t table_size = UINT64_MAX; // Scalar addresses have no buffer descriptor bounds.
@@ -907,7 +961,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				const auto    heap_start = std::chrono::steady_clock::now();
 				const bool    acquired =
 				    dword_count == 8u && runtime.image_heap != nullptr &&
-				    image.resource_class == ImageResourceClass::Sampled && image.mip_mode != ImageMipMode::Dynamic &&
+				    HeapReadable(image) && image.mip_mode != ImageMipMode::Dynamic &&
 				    runtime.image_heap->Acquire({base, size, p.stride, p.offset, count, &image}, view);
 				diag.heap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - heap_start).count();
 				if (acquired) {
@@ -921,7 +975,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					root.heap                    = true;
 					specializations[resource_index] = root;
 					snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
-					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u),
+					     static_cast<uint32_t>(view.feedback), static_cast<uint32_t>(view.feedback >> 32u)});
 					for (const auto& kind: view.kinds) {
 						descriptors.push_back(kind);
 						specializations.push_back(root);
@@ -1084,11 +1139,26 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				const auto& image = program.info.images[resource_index];
 				// A resident heap maps slot words instead of materializing its entries.
 				ImageHeapView view;
-				if (image_heap && runtime.image_heap != nullptr &&
-				    image.resource_class == ImageResourceClass::Sampled &&
-				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image},
-				                                view)) {
+				const bool heap_eligible = image_heap && runtime.image_heap != nullptr && HeapReadable(image) &&
+				                           image.mip_mode != ImageMipMode::Dynamic;
+				const bool heap_acquired =
+				    heap_eligible &&
+				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image}, view);
+				if (!heap_acquired && count > 1024u) {
+					static std::atomic<uint32_t> printed {0};
+					if (printed.fetch_add(1) < 20u)
+						std::fprintf(stderr,
+						             "[diag] heap refused resource %u (%llu rows): eligible=%d (image_heap=%d heap=%d "
+						             "class=%d written=%d atomic=%d unfiltered=%d mip=%d) acquire=%d base 0x%llx size %llu "
+						             "step %llu first %llu\n",
+						             resource_index, static_cast<unsigned long long>(count), heap_eligible ? 1 : 0,
+						             image_heap ? 1 : 0, runtime.image_heap != nullptr ? 1 : 0,
+						             static_cast<int>(image.resource_class), image.written ? 1 : 0, image.atomic ? 1 : 0,
+						             image.unfiltered_access_only ? 1 : 0, static_cast<int>(image.mip_mode), 0,
+						             static_cast<unsigned long long>(table_base), static_cast<unsigned long long>(table_size),
+						             static_cast<unsigned long long>(step), static_cast<unsigned long long>(first));
+				}
+				if (heap_acquired) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
 					if (view.kinds.empty()) return true;
 					auto root = root_resource;
@@ -1097,7 +1167,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					root.heap = true;
 					specializations[resource_index] = root;
 					snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
-					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u),
+					     static_cast<uint32_t>(view.feedback), static_cast<uint32_t>(view.feedback >> 32u)});
 					for (const auto& kind: view.kinds) {
 						descriptors.push_back(kind);
 						specializations.push_back(root);
@@ -1523,8 +1594,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		const auto key_count = root.indirect_mapping_offset < snapshot.flattened_srt.size()
 		                           ? snapshot.flattened_srt[root.indirect_mapping_offset]
 		                           : 0u;
-		// A heap maps its slot count and slot address; tables map each key.
-		size_t mapping_words = 3u;
+		// A heap maps its slot count, slot address and feedback address; tables map each key.
+		size_t mapping_words = 5u;
 		if (!root.heap)
 			mapping_words = 1u + size_t {key_count} * (root.indirect_search_iterations == 0u ? 1u : 2u);
 		if (key_count == 0u ||
@@ -2407,6 +2478,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.cube                       = source.cube;
 		image.skip_degamma               = source.skip_degamma;
 		image.heap                       = source.heap;
+		// Heap kinds live in its sampled-image array, also for a root read by image loads.
+		if (image.heap) image.resource_class = ImageResourceClass::Sampled;
 		image.indirect_resources.clear();
 	}
 	for (uint32_t index = 0; index < images.size(); index++) {

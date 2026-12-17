@@ -736,6 +736,8 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
+static uint64_t g_diag_table_storage_skipped = 0; // [diag] storage table candidates left null
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -750,9 +752,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		for (const auto& image: program.info.images) heap += image.heap ? 1u : 0u;
 		static uint32_t logged = 0;
 		if (logged++ < 20u)
-			std::fprintf(stderr, "[diag] program 0x%016llx stage %d binds %zu image slots (%zu on the heap)\n",
+			std::fprintf(stderr, "[diag] program 0x%016llx stage %d binds %zu image slots (%zu on the heap); %llu storage "
+			                     "table candidates left null so far\n",
 			             static_cast<unsigned long long>(program.shader_hash), static_cast<int>(program.stage),
-			             program.info.images.size(), heap);
+			             program.info.images.size(), heap, static_cast<unsigned long long>(g_diag_table_storage_skipped));
 	}
 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
 	prepared.flattened_srt = {};
@@ -770,6 +773,28 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			continue;
 		}
 		auto& source = prepared.image_sources[i];
+		// A storage candidate of a huge table (tens of thousands of textures a shader selects on the
+		// GPU) binds only an image that exists already: stores go to GPU-made images, and creating
+		// every candidate exhausts VRAM. Its reads use the heap, which creates what is read.
+		if (const auto& resource = program.info.images[i];
+		    resource.written && resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+		    resource.indirect_root < program.info.images.size() &&
+		    program.info.images[resource.indirect_root].indirect_resources.size() > 1024u) {
+			// Missing images in a writable format are created (the shader may be their first writer);
+			// block-compressed ones, which no storage view can take, stay null.
+			const auto table_entry = DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]);
+			const auto base        = table_entry.Base40();
+			// Nor does a candidate that is a depth image or a render target: binding it as storage would
+			// replace the attachment (the table names every texture, this draw's depth buffer too).
+			if (base == 0u || m_context.GetTextureCache().IsDepthOrTargetAt(base) ||
+			    (Prospero::BlockCompressedBytesPerBlock(Prospero::RemapTextureFormat(table_entry.Format())) != 0u &&
+			     !m_context.GetTextureCache().IsRegionRegistered(base, 256u))) {
+				image  = {};
+				source = {};
+				++g_diag_table_storage_skipped;
+				continue;
+			}
+		}
 		// ResolveTexture counts mip stats.
 		if (m_lod_stats || source.module != runtime.module->id ||
 		    source.value != snapshot.images[i] ||
@@ -986,9 +1011,10 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
-		auto& old_image = texture_cache.m_slot_images[images[i].image_id];
-		if (!old_image.registered || old_image.binding.needs_rebind) {
-			old_image.binding = {};
+		// A slot can also be gone (freed when another image replaced it in this draw's preparation).
+		auto* old_image = texture_cache.m_slot_images.try_get(images[i].image_id);
+		if (old_image == nullptr || !old_image->registered || old_image->binding.needs_rebind) {
+			if (old_image != nullptr) old_image->binding = {};
 			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
@@ -1034,35 +1060,63 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		RebindImages(*stage);
 	}
 	auto& cache = m_context.GetTextureCache();
-	for (auto& target: std::span {targets.colors, targets.color_count}) {
-		EXIT_IF(!target.image_id);
-		auto& old_image = cache.m_slot_images[target.image_id];
-		if (!old_image.registered || old_image.binding.needs_rebind) {
-			old_image.binding = {};
-			target.desc.view_info.base_level = target.guest_mip_level;
-			target.desc.view_info.base_layer = target.guest_array_layer;
-			target.image_id = cache.FindImage(target.desc);
-			BindRenderTarget(target.image_id);
+	// Finding a target again can replace an image a binding of this draw holds (depth found again from
+	// a color copy frees it), and binding that image again can replace a target: repeat until stable.
+	for (uint32_t round = 0;; ++round) {
+		for (auto& target: std::span {targets.colors, targets.color_count}) {
+			EXIT_IF(!target.image_id);
+			auto* old_image = cache.m_slot_images.try_get(target.image_id);
+			if (old_image == nullptr || !old_image->registered || old_image->binding.needs_rebind) {
+				if (old_image != nullptr) old_image->binding = {};
+				target.desc.view_info.base_level = target.guest_mip_level;
+				target.desc.view_info.base_layer = target.guest_array_layer;
+				target.image_id = cache.FindImage(target.desc);
+				BindRenderTarget(target.image_id);
+			}
 		}
-	}
-	// A sampled view can grow the depth image into a larger one at the same address.
-	if (auto& depth = targets.depth; depth.image_id) {
-		auto& old_image = cache.m_slot_images[depth.image_id];
-		if (!old_image.registered || old_image.binding.needs_rebind) {
-			old_image.binding = {};
-			depth.image_id    = cache.FindImage(depth.desc);
-			BindRenderTarget(depth.image_id);
-			// Depth found again from a color copy frees the image a binding of this draw holds.
-			for (auto* stage: stages) {
-				for (const auto& binding: stage->images) {
-					const auto* bound = cache.m_slot_images.try_get(binding.image_id);
-					if (binding.image_id &&
-					    (bound == nullptr || !bound->registered || bound->binding.needs_rebind)) {
-						EXIT("TextureCache: depth target rediscovery replaced a bound image\n");
-					}
+		// A sampled view can grow the depth image into a larger one at the same address.
+		if (auto& depth = targets.depth; depth.image_id) {
+			auto* old_image = cache.m_slot_images.try_get(depth.image_id);
+			if (old_image == nullptr || !old_image->registered || old_image->binding.needs_rebind) {
+				if (old_image != nullptr) old_image->binding = {};
+				depth.image_id = cache.FindImage(depth.desc);
+				BindRenderTarget(depth.image_id);
+			}
+		}
+		bool stale = false;
+		for (auto* stage: stages) {
+			for (const auto& binding: stage->images) {
+				const auto* bound = cache.m_slot_images.try_get(binding.image_id);
+				if (binding.image_id && (bound == nullptr || !bound->registered || bound->binding.needs_rebind)) {
+					stale = true;
 				}
 			}
 		}
+		if (!stale) break;
+		if (round >= 4u) EXIT("TextureCache: depth target rediscovery replaced a bound image\n");
+		static uint32_t diag_logged = 0;
+		if (diag_logged++ < 40u) {
+			const auto describe = [](const TextureCache::ImageDesc& d) {
+				return fmt::format("0x{:x}+0x{:x} {}x{}x{} layers {} levels {} guest fmt {} vk fmt {} type {} view {}..{}",
+				                   d.info.data.address, d.info.data.size, d.info.extent.width, d.info.extent.height,
+				                   d.info.extent.depth, d.info.resources.layers, d.info.resources.levels,
+				                   static_cast<uint32_t>(d.info.guest_format), static_cast<uint32_t>(d.info.pixel_format),
+				                   static_cast<uint32_t>(d.info.type), d.view_info.base_level, d.view_info.level_count);
+			};
+			std::string text = targets.depth.image_id ? "depth " + describe(targets.depth.desc) : std::string("no depth");
+			for (uint32_t c = 0; c < targets.color_count; ++c) text += "; color " + describe(targets.colors[c].desc);
+			for (auto* stage: stages) {
+				for (const auto& binding: stage->images) {
+					const auto* bound = cache.m_slot_images.try_get(binding.image_id);
+					if (binding.image_id && (bound == nullptr || !bound->registered || bound->binding.needs_rebind))
+						text += fmt::format("; replaced binding ({}) {}", binding.desc.type == TextureCache::BindingType::Storage ? "storage" : "texture",
+						                    describe(binding.desc));
+				}
+			}
+			std::fprintf(stderr, "[diag] target rediscovery replaced a bound image: binding it again (round %u): %s\n", round,
+			             text.c_str());
+		}
+		for (auto* stage: stages) RebindImages(*stage);
 	}
 	// Discovery can read back PS5 metadata and submit the scheduler. Reserve draw buffers only
 	// after image identities are final; attachment layout transitions follow buffer alias copies.

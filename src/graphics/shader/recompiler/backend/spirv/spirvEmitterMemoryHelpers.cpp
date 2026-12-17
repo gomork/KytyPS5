@@ -48,6 +48,31 @@ static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	return value;
 }
 
+uint32_t EmitImageHeapLazy(EmitterState& state, uint32_t entry, uint32_t mapping_offset) {
+	const auto low     = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 3u));
+	const auto high    = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 4u));
+	const auto lazy    = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                            Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
+	                                   ConstantU32(state, IR::ImageHeapLazyBit)),
+	                            ConstantU32(state, 0u));
+	const auto present = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                            Binary(state, spv::OpBitwiseOr, TypeU32(state), low, high), ConstantU32(state, 0u));
+	const auto element = Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
+	                            ConstantU32(state, IR::ImageHeapLazyBit - 1u));
+	EmitIfCondition(state, Binary(state, spv::OpLogicalAnd, TypeBool(state), lazy, present), [&] {
+		const auto word    = Binary(state, spv::OpShiftRightLogical, TypeU32(state), element, ConstantU32(state, 5u));
+		const auto offset  = Unary(state, spv::OpUConvert, TypeU64(state),
+		                           Binary(state, spv::OpShiftLeftLogical, TypeU32(state), word, ConstantU32(state, 2u)));
+		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
+		                           Binary(state, spv::OpIAdd, TypeU64(state), PackU64(state, low, high), offset));
+		const auto mask    = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), ConstantU32(state, 1u),
+		                            Binary(state, spv::OpBitwiseAnd, TypeU32(state), element, ConstantU32(state, 31u)));
+		state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(), pointer,
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u), mask);
+	});
+	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry, ConstantU32(state, ~IR::ImageHeapLazyBit));
+}
+
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {
 	const auto Mapping = [&](uint32_t word) {
 		return LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + word));

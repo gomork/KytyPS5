@@ -683,7 +683,8 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	}
 	const UniformDescriptorScope uniform_scope(state, UniformBufferedSource(state, image.source));
 	if (image.heap) {
-		const auto entry = EmitImageHeapEntry(state, key, image.indirect_mapping_offset);
+		const auto entry = EmitImageHeapLazy(state, EmitImageHeapEntry(state, key, image.indirect_mapping_offset),
+		                                     image.indirect_mapping_offset);
 		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
 		// One kind leaves every slot word a bare element.
 		if (kinds == 1u) return emit(image.indirect_resources[1], entry);

@@ -15,6 +15,12 @@
 #include <fmt/format.h>
 #include <cstring>
 
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
 namespace Libs::Graphics {
 
 // [diag] Host view of the mesh counters, also read when the device is lost.
@@ -128,6 +134,47 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
+namespace {
+// [diag] Fault watch: counts guest faults by path and page from any thread and, from its own
+// thread, prints the busiest pages every 2 s while faults happen (also when the GPU thread is idle,
+// where the other diagnostics stay silent).
+struct FaultWatch {
+	std::mutex                             mutex;
+	std::unordered_map<uint64_t, uint64_t> read_pages;
+	uint64_t                               reads = 0, writes = 0, writebacks = 0;
+};
+FaultWatch& GetFaultWatch() {
+	static FaultWatch* watch = [] {
+		auto* w = new FaultWatch;
+		std::thread([w] {
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::seconds(2));
+				std::vector<std::pair<uint64_t, uint64_t>> top;
+				uint64_t reads = 0, writes = 0, writebacks = 0;
+				{
+					std::scoped_lock lock(w->mutex);
+					reads = w->reads, writes = w->writes, writebacks = w->writebacks;
+					top.assign(w->read_pages.begin(), w->read_pages.end());
+					w->read_pages.clear();
+					w->reads = w->writes = w->writebacks = 0;
+				}
+				if (reads + writes + writebacks < 500u) continue;
+				std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
+				std::string pages;
+				for (size_t i = 0; i < top.size() && i < 6u; ++i)
+					pages += fmt::format(" 0x{:x}:{}", top[i].first << 12u, top[i].second);
+				std::fprintf(stderr, "[diag] fault watch 2s: %llu read, %llu write, %llu write-back waits; read pages (%zu):%s\n",
+				             (unsigned long long)reads, (unsigned long long)writes, (unsigned long long)writebacks,
+				             top.size(), pages.c_str());
+				std::fflush(stderr);
+			}
+		}).detach();
+		return w;
+	}();
+	return *watch;
+}
+} // namespace
+
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
@@ -135,9 +182,21 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	auto& watch = GetFaultWatch();
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
+		std::scoped_lock lock(watch.mutex);
+		++watch.writebacks;
 		return true;
+	}
+	{
+		std::scoped_lock lock(watch.mutex);
+		if (access == PageFaultAccess::Write) {
+			++watch.writes;
+		} else {
+			++watch.reads;
+			++watch.read_pages[fault_vaddr >> 12u];
+		}
 	}
 	if (access == PageFaultAccess::Write) {
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);

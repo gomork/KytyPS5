@@ -2302,6 +2302,15 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	return true;
 }
 
+bool TextureCache::IsDepthOrTargetAt(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	bool             found = false;
+	ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+		found |= image.info.IsDepth() || image.depth_id || image.binding.is_target;
+	});
+	return found;
+}
+
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	bool             registered = false;

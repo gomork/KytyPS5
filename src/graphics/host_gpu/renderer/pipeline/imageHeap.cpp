@@ -20,6 +20,9 @@
 #include <xxhash.h>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <intrin.h>
 
 namespace Libs::Graphics {
 namespace {
@@ -38,7 +41,30 @@ thread_local bool     g_heap_diag_new_view = false;
 // Smaller tables leave after one idle frame, larger ones after LargeTableIdleFrames.
 constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
 constexpr uint32_t LargeTableIdleFrames = 32;
-constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
+constexpr uint32_t ElementMask          = IR::ImageHeapLazyBit - 1u;
+
+// Lazy elements: on unless the file C:/Dev/kyty_heaplazy_off exists (read every 2 s, A/B at run time)
+// or KYTY_HEAP_LAZY=0.
+bool HeapLazyEnabled() {
+	static const bool env = [] {
+		const char* value = std::getenv("KYTY_HEAP_LAZY");
+		return value == nullptr || value[0] != '0';
+	}();
+	static bool    enabled = true;
+	static int64_t checked = 0;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		enabled = !std::filesystem::exists("C:/Dev/kyty_heaplazy_off");
+	}
+	return env && enabled;
+}
+
+// [diag] lazy element counters, printed every 2 s.
+struct LazyDiag {
+	uint64_t made_lazy = 0, woken = 0, eager = 0, slots_cleared = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+LazyDiag g_lazy_diag;
 
 template <typename Pred, typename Fn>
 void ForEachRun(size_t begin, size_t end, Pred&& pred, Fn&& fn) {
@@ -137,6 +163,17 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	allocate.pSetLayouts        = &m_layout;
 	EXIT_IF(graphics.device.allocateDescriptorSets(&allocate, &m_set) != vk::Result::eSuccess);
 	graphics.image_heap_layout = m_layout;
+	m_feedback = std::make_unique<Buffer>(graphics, context.GetCommandScheduler(), MemoryUsage::Download, 0,
+	                                      vk::BufferUsageFlagBits::eStorageBuffer |
+	                                          vk::BufferUsageFlagBits::eShaderDeviceAddress |
+	                                          vk::BufferUsageFlagBits::eTransferDst,
+	                                      IR::ImageHeapCapacity / 8u);
+	if (m_feedback->Mapped().size() >= IR::ImageHeapCapacity / 8u) {
+		std::memset(m_feedback->Mapped().data(), 0, IR::ImageHeapCapacity / 8u);
+		m_feedback->Flush(0, IR::ImageHeapCapacity / 8u);
+	} else {
+		m_feedback.reset();
+	}
 	// Slot word 0 selects element 0, which stays a null image.
 	m_elements.emplace_back();
 	m_writes.push_back({0u, {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal}});
@@ -260,6 +297,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	const auto& selected = **view;
 	result = {.slots      = selected.buffer->BufferDeviceAddress(),
 	          .slot_count = static_cast<uint32_t>(selected.slots.size() - 1u),
+	          .feedback   = m_feedback ? m_feedback->BufferDeviceAddress() : 0u,
 	          .kinds      = selected.kinds};
 	return true;
 }
@@ -417,20 +455,29 @@ uint32_t ImageHeap::Intern(View& view, uint32_t kind, const Key& key) {
 	}
 	auto [found, inserted] = m_index.try_emplace(key, 0u);
 	if (inserted) {
+		const bool lazy = WantsLazy(key);
 		found->second = Allocate();
 		auto& element = m_elements[found->second];
 		element.key   = key;
 		element.kind  = kind;
+		element.lazy  = lazy;
+		m_lazy_elements += lazy ? 1u : 0u;
+		++(lazy ? g_lazy_diag.made_lazy : g_lazy_diag.eager);
 		m_pending.push_back(found->second);
 	}
-	++m_elements[found->second].refs;
-	return arm << IR::ImageHeapKindShift | found->second;
+	auto& element = m_elements[found->second];
+	++element.refs;
+	return arm << IR::ImageHeapKindShift | found->second | (element.lazy ? IR::ImageHeapLazyBit : 0u);
 }
 
 void ImageHeap::Release(uint32_t entry) {
 	const auto index = entry & ElementMask;
 	if (index == 0u || --m_elements[index].refs != 0u) return;
 	auto& element = m_elements[index];
+	if (element.lazy) {
+		element.lazy = false;
+		--m_lazy_elements;
+	}
 	Mark(index, State::Stale);
 	auto& textures = m_context.GetTextureCache();
 	if (auto* image = textures.m_slot_images.try_get(element.image);
@@ -576,9 +623,70 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	}
 }
 
+// A table can name tens of thousands of textures that a shader indexes on the GPU; most are never
+// read. An element whose texture is not in the texture cache yet stays lazy: null until a shader
+// reads it (marking the feedback bitmap), then created at the next discovery.
+bool ImageHeap::WantsLazy(const Key& key) {
+	if (!m_feedback || !HeapLazyEnabled()) return false;
+	const auto address = DecodeNativeDescriptor<ShaderTextureResource>(key.value).Base40();
+	return address != 0u && !m_context.GetTextureCache().IsRegionRegistered(address, 256u);
+}
+
+void ImageHeap::TakeFeedback() {
+	if (!m_feedback || m_lazy_elements == 0u) return;
+	// The bitmap changes only as submissions run: read it once per completed tick.
+	auto& scheduler = m_context.GetCommandScheduler();
+	const auto tick = scheduler.GetMasterSemaphore().KnownGpuTick();
+	if (tick == m_feedback_tick) return;
+	m_feedback_tick = tick;
+	m_feedback->Invalidate(0, IR::ImageHeapCapacity / 8u);
+	auto* words = reinterpret_cast<volatile long*>(m_feedback->Mapped().data());
+	bool  woke  = false;
+	for (uint32_t word = 0; word < IR::ImageHeapCapacity / 32u; ++word) {
+		if (words[word] == 0) continue;
+		auto bits = static_cast<uint32_t>(_InterlockedExchange(&words[word], 0));
+		while (bits != 0u) {
+			const auto index = word * 32u + static_cast<uint32_t>(std::countr_zero(bits));
+			bits &= bits - 1u;
+			if (index >= m_elements.size()) continue;
+			auto& element = m_elements[index];
+			if (!element.lazy || element.refs == 0u || element.state != State::Live) continue;
+			element.lazy = false;
+			--m_lazy_elements;
+			++g_lazy_diag.woken;
+			m_pending.push_back(index);
+			woke = true;
+		}
+	}
+	m_feedback->Flush(0, IR::ImageHeapCapacity / 8u);
+	if (!woke) return;
+	// Slot words of woken elements lose their lazy bit (uploaded with the view's next commit).
+	for (const auto& memory: m_memories) {
+		for (const auto& view: memory->views) {
+			for (size_t slot = 0; slot < view->slots.size(); ++slot) {
+				const auto entry = view->slots[slot];
+				if ((entry & IR::ImageHeapLazyBit) == 0u || m_elements[entry & ElementMask].lazy) continue;
+				view->slots[slot] = entry & ~IR::ImageHeapLazyBit;
+				Widen(view->dirty_begin, view->dirty_end, slot, slot + 1u);
+				++g_lazy_diag.slots_cleared;
+			}
+		}
+	}
+}
+
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	auto& textures = m_context.GetTextureCache();
+	TakeFeedback();
+	if (const auto now = std::chrono::steady_clock::now(); now - g_lazy_diag.last > std::chrono::seconds(2)) {
+		std::fprintf(stderr, "[diag] image heap lazy 2s: %llu new lazy, %llu new eager, %llu woken by shaders, %llu slot "
+		                     "words cleared; %u lazy now of %zu elements%s\n",
+		             (unsigned long long)g_lazy_diag.made_lazy, (unsigned long long)g_lazy_diag.eager,
+		             (unsigned long long)g_lazy_diag.woken, (unsigned long long)g_lazy_diag.slots_cleared,
+		             m_lazy_elements, m_elements.size(), HeapLazyEnabled() ? "" : " (OFF)");
+		g_lazy_diag      = {};
+		g_lazy_diag.last = std::chrono::steady_clock::now();
+	}
 	// A changed image refreshes; one that changed identity needs new elements.
 	TakeChanges();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
@@ -625,6 +733,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	if (stale) Repoint();
 	for (const auto index: m_pending) {
 		if (m_elements[index].refs == 0u) continue;
+		if (m_elements[index].lazy) {
+			// A reused index may still hold an image: lazy elements read the null descriptor.
+			m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal}});
+			continue;
+		}
 		auto binding = resolve(m_elements[index]);
 		if (binding.image_id) {
 			auto& image   = textures.GetImage(binding.image_id);

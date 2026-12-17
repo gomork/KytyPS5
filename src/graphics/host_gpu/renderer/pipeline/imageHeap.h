@@ -76,6 +76,7 @@ private:
 		uint32_t kind   = 0;
 		uint32_t refs   = 0; // Slots of all views that select it.
 		State    state  = State::Live;
+		bool     lazy   = false; // No image yet: created once a shader marks it in the feedback bitmap.
 	};
 
 	struct Memory;
@@ -130,6 +131,8 @@ private:
 	uint32_t Allocate();
 	void     Resize(Memory& memory, uint64_t base, uint64_t size);
 	void     WriteDescriptors();
+	[[nodiscard]] bool WantsLazy(const Key& key);
+	void               TakeFeedback(); // Lazy elements a shader read become pending.
 
 	RenderContext&                       m_context;
 	PageManager&                         m_page_manager;
@@ -155,6 +158,9 @@ private:
 	vk::DescriptorSetLayout                           m_layout = nullptr;
 	vk::DescriptorPool                                m_pool   = nullptr;
 	vk::DescriptorSet                                 m_set    = nullptr;
+	std::unique_ptr<Buffer>                           m_feedback; // Bitmap of lazy elements read.
+	uint64_t                                          m_feedback_tick = 0; // GPU tick at the last read.
+	uint32_t                                          m_lazy_elements = 0;
 
 	friend struct ImageHeapTestAccess;
 };
