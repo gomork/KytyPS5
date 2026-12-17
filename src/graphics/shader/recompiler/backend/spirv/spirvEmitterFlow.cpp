@@ -791,9 +791,15 @@ static SplitFingerprintWord EmitSplitFingerprintWord(EmitterState& state, uint32
 	                                EmitAddU32(state, ConstantU32(state, static_cast<uint32_t>(SplitFingerprintTableOffset)),
 	                                           EmitBinaryU32(state, spv::OpShiftLeftLogical, key, ConstantU32(state, 2)))));
 	const auto entry_pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), entry);
-	const auto bit_value     = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), bit_value, entry_pointer,
-	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0));
+	// Only with a buffer: an unset address (0) would read near address 0 and fault the GPU.
+	const auto table_set = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                              EmitBinaryU32(state, spv::OpBitwiseOr, address_low, address_high), ConstantU32(state, 0));
+	const auto bit_value = EmitValueOrDefaultIfCondition(state, table_set, TypeU32(state), ConstantU32(state, 0), [&] {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, entry_pointer,
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0));
+		return value;
+	});
 	const auto bit  = EmitBinaryU32(state, spv::OpBitwiseAnd, bit_value, ConstantU32(state, 255));
 	const auto word = EmitAddU32(state,
 	                             EmitBinaryU32(state, spv::OpShiftLeftLogical, linear, ConstantU32(state, 3)),
