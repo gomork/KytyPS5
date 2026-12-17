@@ -621,7 +621,7 @@ public:
 		                           : VirtualMemory::Mode::ReadWrite;
 		if (m_backing->MapFixed(vaddr, size, backing_offset, host_mode, failure_reason)) {
 			if (!replacing) {
-				AddMappedUnlocked(vaddr, size, MappingType::Backing);
+				AddMappedUnlocked(vaddr, size, MappingType::Backing, VirtualMemory::IsExecute(mode));
 			}
 			return true;
 		}
@@ -670,11 +670,11 @@ public:
 			AddFreeUnlocked(vaddr, size);
 			return false;
 		}
-		AddMappedUnlocked(vaddr, size, MappingType::Private);
+		AddMappedUnlocked(vaddr, size, MappingType::Private, VirtualMemory::IsExecute(mode));
 		return true;
 #else
 		if (VirtualMemory::Protect(vaddr, size, host_mode)) {
-			AddMappedUnlocked(vaddr, size, MappingType::Private);
+			AddMappedUnlocked(vaddr, size, MappingType::Private, VirtualMemory::IsExecute(mode));
 			return true;
 		}
 		AddFreeUnlocked(vaddr, size);
@@ -751,6 +751,7 @@ private:
 		uint64_t    vaddr = 0;
 		uint64_t    size  = 0;
 		MappingType type  = MappingType::Private;
+		bool        executable = false; // code: transient protection keeps it executable
 	};
 
 	static constexpr uint64_t PageSize() { return 0x4000; }
@@ -781,7 +782,16 @@ private:
 			if (range_start >= range_end) {
 				continue;
 			}
-			if (!VirtualMemory::Protect(range_start, range_end - range_start, mode)) {
+			// Page watchers ask for Read / ReadWrite / NoAccess; on code those would strip execute
+			// permission and the guest would fault forever running it (a watched page of the
+			// executable after a binding spanned it).
+			auto region_mode = mode;
+			if (region.executable) {
+				if (mode == VirtualMemory::Mode::Read) region_mode = VirtualMemory::Mode::ExecuteRead;
+				else if (mode == VirtualMemory::Mode::ReadWrite || mode == VirtualMemory::Mode::Write)
+					region_mode = VirtualMemory::Mode::ExecuteReadWrite;
+			}
+			if (!VirtualMemory::Protect(range_start, range_end - range_start, region_mode)) {
 				return false;
 			}
 		}
@@ -854,8 +864,8 @@ private:
 		std::memset(destination + (cursor - vaddr), 0, end - cursor);
 	}
 
-	void AddMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type) {
-		m_mapped.emplace(vaddr, MappedRegion {vaddr, size, type});
+	void AddMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type, bool executable = false) {
+		m_mapped.emplace(vaddr, MappedRegion {vaddr, size, type, executable});
 	}
 
 	void RemoveMappedUnlocked(uint64_t vaddr, uint64_t size) {
@@ -868,10 +878,10 @@ private:
 			const auto part_end     = std::min(end, original_end);
 			m_mapped.erase(it);
 			if (original.vaddr < current) {
-				AddMappedUnlocked(original.vaddr, current - original.vaddr, original.type);
+				AddMappedUnlocked(original.vaddr, current - original.vaddr, original.type, original.executable);
 			}
 			if (part_end < original_end) {
-				AddMappedUnlocked(part_end, original_end - part_end, original.type);
+				AddMappedUnlocked(part_end, original_end - part_end, original.type, original.executable);
 			}
 			current = part_end;
 		}

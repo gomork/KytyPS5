@@ -270,8 +270,14 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
-	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-	                                                    specialization));
+	// A cached program whose resources no longer materialize (the game changed its tables) goes
+	// back through translation, which skips or recovers the dispatch like a first failure does.
+	if (!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization)) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1) < 20u)
+			std::fprintf(stderr, "[diag] cached program no longer materializes: retranslating\n");
+		return nullptr;
+	}
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
