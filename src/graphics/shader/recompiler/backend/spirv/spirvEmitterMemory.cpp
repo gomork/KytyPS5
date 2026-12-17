@@ -8,9 +8,31 @@
 #include <vector>
 #include <bit>
 #include <utility>
+#include <cstdlib>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
+
+// A guest wave64 run as two halves passes values between lanes through LDS with no barrier where the
+// game relies on GCN lockstep (e.g. reductions in skinning compute shaders). Between host invocations
+// that is a data race under the Vulkan memory model, which drivers may act on (torn character meshes).
+// A subgroup barrier with workgroup-memory acquire/release before every LDS access orders it, like
+// CUDA's __syncwarp; halves keep control flow subgroup-uniform, so every invocation reaches it.
+// Ported from the Senaxx fork (86151b72). KYTY_LDS_LANE_SYNC=0 turns it off.
+void EmitLdsLaneSync(EmitterState& state, const IR::MemoryInfo& mem) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LDS_LANE_SYNC");
+		return value == nullptr || value[0] != '0';
+	}();
+	// A BVH stack keeps each lane to its own LDS slots and must stay barrier-free.
+	if (!enabled || mem.kind != IR::ResourceKind::Lds || state.lane_count != 2 ||
+	    state.lds_storage_class != spv::StorageClassWorkgroup || state.program.info.bvh_stack) {
+		return;
+	}
+	state.builder.AddFunction(
+	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup), ConstantU32(state, spv::ScopeWorkgroup),
+	    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask));
+}
 
 uint32_t AndCondition(EmitterState& state, uint32_t lhs, uint32_t rhs) {
 	return Binary(state, spv::OpLogicalAnd, TypeBool(state), lhs, rhs);
@@ -1766,6 +1788,7 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op  = inst.GetOpcode();
 	const auto& mem = ctx.Memory(inst);
 	if (op == IR::ValueOpcode::LoadAddressU32 && mem.planning_only) return;
+	EmitLdsLaneSync(ctx.state, mem);
 	const auto buffer_components = IR::BufferComponentCount(op);
 	const auto shared_components = IR::SharedComponentCount(op);
 	const auto address_info      = IR::AddressOpcodeInfoOf(op);
@@ -1799,6 +1822,7 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
+	EmitLdsLaneSync(ctx.state, mem);
 	if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
 	else if (buffer_components > 1u)
