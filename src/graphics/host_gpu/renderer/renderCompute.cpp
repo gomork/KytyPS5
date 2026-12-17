@@ -389,11 +389,11 @@ struct DiagGpuTimer {
 	vk::Device                              device;
 	vk::QueryPool                           pool;
 	double                                  period_ns = 1.0;
-	static constexpr uint32_t               Pairs     = 2048;
+	static constexpr uint32_t               Pairs     = 16384;
 	uint32_t                                next      = 0;
 	std::array<int8_t, Pairs>               kinds {};
-	std::array<double, 2>                   ms {};
-	std::array<uint64_t, 2>                 count {};
+	std::array<double, 3>                   ms {}; // material passes, other compute, draws
+	std::array<uint64_t, 3>                 count {};
 	// Material passes by GPU time: < 0.02, 0.05, 0.1, 0.2, 0.5, 1 ms, and longer.
 	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
 	std::array<uint64_t, 7>                 bucket_count {};
@@ -408,8 +408,10 @@ uint32_t g_diag_multi_pass = 0; // multi-pass split dispatches so far
 uint32_t g_diag_split_pass = 0;
 std::array<std::pair<uint32_t, uint32_t>, DiagGpuTimer::Pairs> g_diag_pair_pass {};
 
-void DiagCollect(DiagGpuTimer& t, uint32_t pair) {
-	if (t.kinds[pair] < 0) return;
+// Reads the pair's result if it has one; false while the GPU has not written it yet (the pair is still
+// in use and must not be reset).
+bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
+	if (t.kinds[pair] < 0) return true;
 	std::array<uint64_t, 4> data {}; // begin, availability, end, availability
 	const auto result = t.device.getQueryPoolResults(t.pool, pair * 2u, 2u, sizeof(data), data.data(),
 	                                                 2u * sizeof(uint64_t),
@@ -429,11 +431,18 @@ void DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 			t.bucket_count[b]++;
 			t.bucket_ms[b] += ms;
 		}
+	} else if (data[1] == 0u || data[3] == 0u) {
+		return false;
 	}
 	t.kinds[pair] = -1;
+	return true;
 }
 
 int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind) {
+	// Draws record inside render passes, where a command-buffer reset is not allowed: their queries are
+	// reset from the host, so without that feature draws are not timed. Dispatches reset in the buffer.
+	const bool host_reset = context.GetGraphics().host_query_reset_enabled;
+	if (kind == 2 && !host_reset) return -1;
 	if (g_gpu_timer == nullptr) {
 		auto* t   = new DiagGpuTimer;
 		auto& g   = context.GetGraphics();
@@ -443,22 +452,30 @@ int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind
 		info.queryType  = vk::QueryType::eTimestamp;
 		info.queryCount = DiagGpuTimer::Pairs * 2u;
 		if (t->device.createQueryPool(&info, nullptr, &t->pool) != vk::Result::eSuccess) return -1;
+		if (host_reset) t->device.resetQueryPool(t->pool, 0, info.queryCount);
 		t->kinds.fill(-1);
 		g_gpu_timer = t;
 	}
 	auto&      t    = *g_gpu_timer;
 	const auto pair = t.next++ % DiagGpuTimer::Pairs;
-	DiagCollect(t, pair);
-	buffer.resetQueryPool(t.pool, pair * 2u, 2u);
+	const bool used = t.kinds[pair] >= 0;
+	if (!DiagCollect(t, pair)) return -1; // still in flight: this dispatch or draw is not timed
+	if (host_reset) {
+		if (used) t.device.resetQueryPool(t.pool, pair * 2u, 2u);
+	} else {
+		buffer.resetQueryPool(t.pool, pair * 2u, 2u);
+	}
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t.pool, pair * 2u);
 	t.kinds[pair] = static_cast<int8_t>(kind);
 	g_diag_pair_pass[pair] = {g_diag_split_id, g_diag_split_pass};
 	const auto now = std::chrono::steady_clock::now();
 	if (now - t.last > std::chrono::seconds(2)) {
 		const double seconds = std::chrono::duration<double>(now - t.last).count();
-		std::fprintf(stderr, "[diag] gpu compute time: material passes %.0f ms/s (%llu), other compute %.0f ms/s (%llu)\n",
+		std::fprintf(stderr, "[diag] gpu compute time: material passes %.0f ms/s (%llu), other compute %.0f ms/s (%llu), "
+		                     "draws %.0f ms/s (%llu)\n",
 		             t.ms[0] / seconds, static_cast<unsigned long long>(t.count[0]), t.ms[1] / seconds,
-		             static_cast<unsigned long long>(t.count[1]));
+		             static_cast<unsigned long long>(t.count[1]), t.ms[2] / seconds,
+		             static_cast<unsigned long long>(t.count[2]));
 		std::string buckets;
 		const char* names[] = {"<0.02", "<0.05", "<0.1", "<0.2", "<0.5", "<1", ">=1"};
 		for (size_t b = 0; b < t.bucket_count.size(); ++b)
@@ -478,6 +495,14 @@ void DiagGpuTimerEnd(vk::CommandBuffer buffer, int pair) {
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, g_gpu_timer->pool, static_cast<uint32_t>(pair) * 2u + 1u);
 }
 } // namespace
+
+// [diag] GPU time of draws (kind 2), reported with the compute times.
+int DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer) {
+	return DiagGpuTimerBegin(context, buffer, 2);
+}
+void DiagGpuDrawTimerEnd(vk::CommandBuffer buffer, int pair) {
+	DiagGpuTimerEnd(buffer, pair);
+}
 
 void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) {
 	auto& cache = m_context.GetPipelineCache();

@@ -1259,7 +1259,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		label.pLabelName = text.c_str();
 		label_functions.begin(static_cast<VkCommandBuffer>(vk_buffer), &label);
 	}
-	uint32_t crumb = 0;
+	uint32_t  crumb      = 0;
+	const int draw_timer = DiagGpuDrawTimerBegin(m_context, vk_buffer);
 	{
 		const auto& sh_ctx = buffer.GetShaders();
 		const auto  vs     = mesh_active ? sh_ctx.GetVs().gs_regs.data_addr : sh_ctx.GetVs().es_regs.data_addr;
@@ -1281,6 +1282,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                       emit.indirect.count, emit.indirect.stride);
 	}
 	DiagBreadcrumbEnd(vk_buffer, crumb);
+	DiagGpuDrawTimerEnd(vk_buffer, draw_timer);
 	m_context.GetBufferCache().StampWrites();
 	if (draw_labels) label_functions.end(static_cast<VkCommandBuffer>(vk_buffer));
 	occlusion_queries.End(vk_buffer, occlusion_query);

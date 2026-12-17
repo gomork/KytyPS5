@@ -9,11 +9,144 @@
 #include <optional>
 #include <vector>
 #include <cstring>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+#include <unordered_map>
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+
+uint64_t PresentedFramesTotal(); // swapchain.cpp
+
+namespace {
+// [diag] Frame breakdown: GPU busy time from timestamps at the start and end of every command buffer
+// (the union of their intervals, so overlap counts once), with the GPU thread's split into idle,
+// working and waiting on the GPU; "[diag] frame breakdown 2s". Off with KYTY_DIAG_FRAME=0.
+struct DiagFrame {
+	vk::Device                                    device;
+	vk::QueryPool                                 pool;
+	double                                        period_ns = 1.0;
+	static constexpr uint32_t                     Slots     = 4096;
+	uint32_t                                      next      = 0;
+	std::deque<uint32_t>                          pending;
+	std::unordered_map<VkCommandBuffer, uint32_t> open;
+	uint64_t                                      last_end      = 0;
+	double                                        busy_ms       = 0.0;
+	double                                        max_buffer_ms = 0.0;
+	uint64_t                                      buffers       = 0;
+	uint64_t                                      submits       = 0;
+	uint64_t                                      frames0       = 0;
+	std::chrono::steady_clock::time_point         last          = std::chrono::steady_clock::now();
+};
+std::mutex            g_frame_mutex;
+DiagFrame*            g_frame         = nullptr;
+thread_local bool     g_is_gpu_thread = false;
+std::atomic<uint64_t> g_gpu_thread_work_ns {0};
+std::atomic<uint64_t> g_gpu_thread_wait_ns {0};
+
+bool DiagFrameOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DIAG_FRAME");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+
+void DiagFrameCollect(DiagFrame& f, bool all) {
+	while (!f.pending.empty()) {
+		const auto              slot = f.pending.front();
+		std::array<uint64_t, 4> data {}; // begin, availability, end, availability
+		const auto result = f.device.getQueryPoolResults(f.pool, slot * 2u, 2u, sizeof(data), data.data(),
+		                                                 2u * sizeof(uint64_t),
+		                                                 vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+		const bool ready = (result == vk::Result::eSuccess || result == vk::Result::eNotReady) && data[1] != 0u &&
+		                   data[3] != 0u;
+		if (!ready && !all) break;
+		f.pending.pop_front();
+		if (!ready || data[2] < data[0]) continue;
+		const auto begin = std::max(data[0], f.last_end);
+		if (data[2] > begin) f.busy_ms += static_cast<double>(data[2] - begin) * f.period_ns / 1e6;
+		f.max_buffer_ms = std::max(f.max_buffer_ms, static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6);
+		f.last_end      = std::max(f.last_end, data[2]);
+		f.buffers++;
+	}
+}
+
+void DiagFrameBegin(GraphicContext& graphics, vk::CommandBuffer buffer) {
+	if (!DiagFrameOn()) return;
+	std::lock_guard lock(g_frame_mutex);
+	if (g_frame == nullptr) {
+		auto* f      = new DiagFrame;
+		f->device    = graphics.device;
+		f->period_ns = graphics.GetPhysicalDeviceProperties().limits.timestampPeriod;
+		vk::QueryPoolCreateInfo info {};
+		info.queryType  = vk::QueryType::eTimestamp;
+		info.queryCount = DiagFrame::Slots * 2u;
+		if (f->device.createQueryPool(&info, nullptr, &f->pool) != vk::Result::eSuccess) {
+			delete f;
+			return;
+		}
+		f->frames0 = PresentedFramesTotal();
+		g_frame    = f;
+	}
+	auto& f = *g_frame;
+	if (f.pending.size() + f.open.size() >= DiagFrame::Slots - 1u) DiagFrameCollect(f, true);
+	const auto slot = f.next++ % DiagFrame::Slots;
+	buffer.resetQueryPool(f.pool, slot * 2u, 2u);
+	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eNone, f.pool, slot * 2u);
+	f.open[static_cast<VkCommandBuffer>(buffer)] = slot;
+}
+
+void DiagFrameEnd(vk::CommandBuffer buffer) {
+	if (!DiagFrameOn()) return;
+	std::lock_guard lock(g_frame_mutex);
+	if (g_frame == nullptr) return;
+	auto& f  = *g_frame;
+	auto  it = f.open.find(static_cast<VkCommandBuffer>(buffer));
+	if (it == f.open.end()) return;
+	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, f.pool, it->second * 2u + 1u);
+	f.pending.push_back(it->second);
+	f.open.erase(it);
+	f.submits++;
+	DiagFrameCollect(f, false);
+	const auto now = std::chrono::steady_clock::now();
+	if (now - f.last < std::chrono::seconds(2)) return;
+	const double seconds = std::chrono::duration<double>(now - f.last).count();
+	const auto   frames  = PresentedFramesTotal();
+	const double work    = static_cast<double>(g_gpu_thread_work_ns.exchange(0)) / 1e6;
+	const double wait    = static_cast<double>(g_gpu_thread_wait_ns.exchange(0)) / 1e6;
+	std::fprintf(stderr,
+	             "[diag] frame breakdown 2s: %.1f fps; GPU busy %.0f ms/s (%llu buffers done of %llu submitted, longest "
+	             "%.1f ms); GPU thread working %.0f ms/s of which waiting on the GPU %.0f ms/s, idle %.0f ms/s\n",
+	             static_cast<double>(frames - f.frames0) / seconds, f.busy_ms / seconds,
+	             static_cast<unsigned long long>(f.buffers), static_cast<unsigned long long>(f.submits),
+	             f.max_buffer_ms, work / seconds, wait / seconds, std::max(0.0, 1000.0 - work / seconds));
+	f.frames0       = frames;
+	f.busy_ms       = 0.0;
+	f.max_buffer_ms = 0.0;
+	f.buffers       = 0;
+	f.submits       = 0;
+	f.last          = now;
+}
+} // namespace
+
+void DiagMarkGpuThread() {
+	g_is_gpu_thread = true;
+}
+
+void DiagAddGpuThreadWork(uint64_t ns) {
+	g_gpu_thread_work_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+
+void DiagAddGpuThreadWait(uint64_t ns) {
+	if (g_is_gpu_thread) g_gpu_thread_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+}
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
@@ -300,6 +433,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
+	DiagFrameBegin(m_graphics, m_command.m_buffer);
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -440,6 +574,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost,
 		                                   {}, 1, &barrier, 0, nullptr, 0, nullptr);
 	}
+	DiagFrameEnd(m_command.m_buffer);
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;

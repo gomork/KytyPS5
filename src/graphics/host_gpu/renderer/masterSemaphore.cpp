@@ -5,6 +5,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <chrono>
+
 namespace Libs::Graphics {
 
 MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics) {
@@ -53,6 +55,8 @@ void SetMasterWaitService(void (*service)(), bool (*applies)()) {
 	g_wait_service         = service;
 }
 
+void DiagAddGpuThreadWait(uint64_t ns); // commandScheduler.cpp
+
 void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
 		return;
@@ -70,6 +74,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	g_master_waiting.fetch_add(1, std::memory_order_relaxed);
+	const auto diag_start = std::chrono::steady_clock::now();
 	auto result = vk::Result::eTimeout;
 	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) {
 		constexpr uint64_t Slice = 20'000; // ns
@@ -81,6 +86,8 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	}
 	g_master_waiting.fetch_sub(1, std::memory_order_relaxed);
+	DiagAddGpuThreadWait(static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - diag_start).count()));
 	if (result == vk::Result::eErrorDeviceLost) {
 		DiagReportDeviceFault(m_graphics);
 		EXIT("GPU wait failed: ErrorDeviceLost, tick=%llu\n", static_cast<unsigned long long>(tick));

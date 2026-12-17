@@ -3,12 +3,30 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 
+#include <chrono>
+#include <filesystem>
+
 namespace Libs::Graphics {
 
 static_assert(std::atomic<void*>::is_always_lock_free);
 
 MemoryTracker::MemoryTracker(PageManager& page_manager): m_page_manager(page_manager) {
-	m_regions = std::make_unique<std::atomic<RegionManager*>[]>(REGION_COUNT);
+	m_regions     = std::make_unique<std::atomic<RegionManager*>[]>(REGION_COUNT);
+	m_cpu_summary = std::make_unique<std::atomic<uint64_t>[]>(REGION_COUNT / 64u);
+	for (size_t i = 0; i < REGION_COUNT / 64u; ++i) m_cpu_summary[i].store(~0ull, std::memory_order_relaxed);
+}
+
+bool MemoryTracker::CpuSummaryEnabled() {
+	// Re-read every 2 s, so an A/B can switch it while running.
+	static std::atomic<bool>     enabled {true};
+	static std::atomic<int64_t>  next {0};
+	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	if (now >= next.load(std::memory_order_relaxed)) {
+		next.store(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(2)).count(),
+		           std::memory_order_relaxed);
+		enabled.store(!std::filesystem::exists("C:/Dev/kyty_cpusummary_off"), std::memory_order_relaxed);
+	}
+	return enabled.load(std::memory_order_relaxed);
 }
 
 MemoryTracker::~MemoryTracker() = default;
@@ -61,6 +79,7 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	}
 	auto  manager = std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE);
 	auto* ptr     = manager.get();
+	ptr->SetCpuSummary(&m_cpu_summary[index / 64u], 1ull << (index % 64u));
 	m_region_storage.push_back(std::move(manager));
 	m_regions[index].store(ptr, std::memory_order_release);
 	return ptr;

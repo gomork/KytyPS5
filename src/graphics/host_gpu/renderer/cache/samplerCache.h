@@ -31,13 +31,17 @@ private:
 
 	struct SamplerKeyHash {
 		std::size_t operator()(const SamplerKey& key) const {
-			std::size_t hash = 0;
+			// Every input bit must reach the low bits: the map picks buckets by them, and sampler
+			// descriptors often differ only in high fields (LOD range, bias), which piled up in a few
+			// buckets with the old combine (lookups became list walks as the map grew).
+			uint64_t hash = 0x9e3779b97f4a7c15ull;
 			for (auto value: key) {
-				hash ^= static_cast<std::size_t>(value) +
-				        static_cast<std::size_t>(0x9e3779b97f4a7c15ull) + (hash << 6u) +
-				        (hash >> 2u);
+				hash = (hash ^ value) * 0xff51afd7ed558ccdull;
+				hash ^= hash >> 32u;
 			}
-			return hash;
+			hash *= 0xc4ceb9fe1a85ec53ull;
+			hash ^= hash >> 29u;
+			return static_cast<std::size_t>(hash);
 		}
 	};
 

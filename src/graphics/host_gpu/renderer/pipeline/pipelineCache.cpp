@@ -761,6 +761,7 @@ void PipelineCache::InitializeDriverCache() {
 		m_driver_cache = nullptr;
 		return;
 	}
+	m_driver_cache_loaded_size = initial_data.size();
 	if (!initial_data.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
 		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
@@ -834,6 +835,19 @@ void PipelineCache::WriteDriverCache() const {
 	file.Close();
 	const bool written = prefix_written == prefix.size() && payload_written == payload.size() && flushed;
 	std::error_code error;
+	// The driver exports only the entries valid for the current device features, so a run with other
+	// features (an option that enables a Vulkan feature) would replace a large cache with a small one.
+	// Keep the large one as .bak the first time a save is less than half of what was loaded.
+	if (written && !m_driver_cache_backed_up && payload.size() * 2 < m_driver_cache_loaded_size) {
+		m_driver_cache_backed_up = true;
+		auto backup = m_driver_cache_path;
+		backup += ".bak";
+		std::error_code backup_error;
+		std::filesystem::rename(m_driver_cache_path, backup, backup_error);
+		PipelineCacheLog("Vulkan pipeline cache: kept the loaded {:.2f} MB cache as {} ({:.2f} MB to save)",
+		                 static_cast<double>(m_driver_cache_loaded_size) / 1'000'000.0, Common::PathToString(backup),
+		                 static_cast<double>(payload.size()) / 1'000'000.0);
+	}
 	if (written) {
 		std::filesystem::rename(temp_path, m_driver_cache_path, error);
 	}

@@ -268,9 +268,12 @@ static AudioOut2Submission& audioout2_submission(const AudioOut2ContextState& co
 // The emulated output clock follows the frame rate: below AudioPaceFps presented frames per second
 // it runs slower by fps / AudioPaceFps, so audio-synced game logic (cinematics wait for dialogue to
 // end) keeps pace with a slow emulated frame rate instead of running ahead of it forever. Output to
-// the host device is then not paced by it. KYTY_AUDIO_SPEED: a fixed speed (0 < speed <= 1, 1 = real
+// the host device is then not paced by it. With no frame presented for AudioLoadSeconds (a loading
+// screen, nothing to stay in sync with) the clock runs at real time, so loads that wait on audio are
+// not slowed down. KYTY_AUDIO_SPEED: a fixed speed (0 < speed <= 1, 1 = real
 // time, no pacing).
-static constexpr double AudioPaceFps = 30.0;
+static constexpr double AudioPaceFps     = 30.0;
+static constexpr double AudioLoadSeconds = 2.0;
 
 static double audioout2_fixed_speed() {
 	static const double speed = [] {
@@ -287,6 +290,7 @@ static uint64_t   g_audio_clock       = 0; // emulated ticks
 static uint64_t   g_audio_last_ticks  = 0; // real ticks at the last update
 static uint64_t   g_audio_rate_ticks  = 0; // real ticks of the last rate measurement
 static uint64_t   g_audio_rate_frames = 0;
+static uint64_t   g_audio_frame_ticks = 0; // real ticks when the presented-frame count last changed
 
 static double audioout2_speed() {
 	if (const auto fixed = audioout2_fixed_speed(); fixed > 0.0) return fixed;
@@ -305,6 +309,7 @@ static uint64_t audioout2_clock() {
 		g_audio_clock       = ticks;
 		g_audio_rate_ticks  = ticks;
 		g_audio_rate_frames = Graphics::PresentedFramesTotal();
+		g_audio_frame_ticks = ticks;
 		return g_audio_clock;
 	}
 	// Re-measure the frame rate every half second (ticks: 6 per microsecond).
@@ -313,7 +318,9 @@ static uint64_t audioout2_clock() {
 		const auto seconds = static_cast<double>(ticks - g_audio_rate_ticks) / 6e6;
 		const auto fps     = static_cast<double>(frames - g_audio_rate_frames) / seconds;
 		const auto target  = std::clamp(fps / AudioPaceFps, 0.05, 1.0);
-		g_audio_speed       = frames == 0 ? 1.0 : 0.5 * g_audio_speed + 0.5 * target;
+		if (frames != g_audio_rate_frames) g_audio_frame_ticks = ticks;
+		const bool loading = static_cast<double>(ticks - g_audio_frame_ticks) / 6e6 >= AudioLoadSeconds;
+		g_audio_speed       = frames == 0 || loading ? 1.0 : 0.5 * g_audio_speed + 0.5 * target;
 		g_audio_rate_ticks  = ticks;
 		g_audio_rate_frames = frames;
 		static uint32_t logged = 0;

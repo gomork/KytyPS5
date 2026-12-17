@@ -83,11 +83,31 @@ public:
 		});
 	}
 
+	// Whether a region the range touches may hold CPU-dirty pages (regions not created yet count as
+	// dirty: a new region starts all CPU-dirty). No lock: like the unlocked IsModified check below.
+	[[nodiscard]] bool MayHaveCpuDirty(uint64_t vaddr, uint64_t size) const {
+		if (size == 0) return false;
+		const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+		const uint64_t last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		for (uint64_t word = first / 64u; word <= last / 64u; ++word) {
+			uint64_t bits = m_cpu_summary[word].load(std::memory_order_acquire);
+			if (word == first / 64u) bits &= ~0ull << (first % 64u);
+			if (word == last / 64u && last % 64u != 63u) bits &= (2ull << (last % 64u)) - 1u;
+			if (bits != 0) return true;
+		}
+		return false;
+	}
+
 	template <typename RangeFunc, typename UploadFunc>
 	void ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
 	                        UploadFunc&& upload_func, bool skip_hot = false) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		// A read binding over clean regions only (typically a multi-GB heap): nothing to upload.
+		if (!is_written && size > 4u * TRACKER_REGION_SIZE && CpuSummaryEnabled() && !MayHaveCpuDirty(vaddr, size)) {
+			upload_func();
+			return;
+		}
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!is_written && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				return;
@@ -146,9 +166,11 @@ private:
 	}
 
 	static void    ValidateRange(uint64_t vaddr, uint64_t size);
+	static bool    CpuSummaryEnabled(); // off with the file C:/Dev/kyty_cpusummary_off (A/B)
 	RegionManager* GetOrCreateRegion(uint64_t index);
 
 	std::unique_ptr<std::atomic<RegionManager*>[]> m_regions;
+	std::unique_ptr<std::atomic<uint64_t>[]>       m_cpu_summary; // a bit per region: may be CPU-dirty
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;
 	PageManager&                                   m_page_manager;

@@ -47,6 +47,15 @@
 
 namespace Libs::Graphics {
 
+// [diag] Buffer synchronizations by bound size (< 64 KB, 1 MB, 16 MB, 256 MB, 1 GB, larger) and whether
+// the binding is written: calls and CPU ms ("[diag] buffer sync 2s").
+struct DiagSync {
+	std::array<std::array<uint64_t, 6>, 2> calls {};
+	std::array<std::array<double, 6>, 2>   ms {};
+};
+static DiagSync g_diag_sync;
+
+
 namespace {
 
 constexpr uint64_t MiB           = 1024 * 1024;
@@ -1668,6 +1677,19 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				std::fprintf(stderr, "[diag] page protection 2s: %llu protection changes, %.0f MB, %.0f ms\n",
 				             (unsigned long long)calls, bytes / 1048576.0, ms);
 			}
+			{
+				std::string text;
+				const char* names[] = {"<64K", "<1M", "<16M", "<256M", "<1G", ">=1G"};
+				for (int w = 0; w < 2; ++w) {
+					text += w == 0 ? " read:" : "; written:";
+					for (size_t b = 0; b < 6; ++b) {
+						if (g_diag_sync.calls[w][b] == 0) continue;
+						text += fmt::format(" {} {}x/{:.0f}ms", names[b], g_diag_sync.calls[w][b], g_diag_sync.ms[w][b]);
+					}
+				}
+				g_diag_sync = {};
+				std::fprintf(stderr, "[diag] buffer sync 2s:%s\n", text.c_str());
+			}
 			std::fprintf(stderr, "[diag] lazy protection 2s: %llu scans (%llu synchronous), %llu bitmap words, %llu "
 			             "written pages protected, %llu ranges joined%s\n",
 			             (unsigned long long)g_diag_lazy.scans, (unsigned long long)g_diag_lazy.sync_scans,
@@ -2043,6 +2065,21 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, bool skip_hot) {
+	const auto diag_start = std::chrono::steady_clock::now();
+	struct DiagSyncScope {
+		std::chrono::steady_clock::time_point start;
+		uint64_t                              size;
+		bool                                  written;
+		~DiagSyncScope() {
+			static constexpr std::array<uint64_t, 5> Edges {64ull << 10u, 1ull << 20u, 16ull << 20u, 256ull << 20u,
+			                                                1ull << 30u};
+			size_t b = 0;
+			while (b < Edges.size() && size >= Edges[b]) ++b;
+			g_diag_sync.calls[written ? 1 : 0][b]++;
+			g_diag_sync.ms[written ? 1 : 0][b] +=
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		}
+	} diag_scope {diag_start, size, is_written};
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	const bool shared = buffer.shared; // the GPU reads the guest's bytes themselves

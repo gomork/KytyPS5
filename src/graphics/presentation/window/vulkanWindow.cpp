@@ -631,7 +631,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    Config::OcclusionQueriesEnabled() && supported12.hostQueryReset;
 	graphics.occlusion_query_precise_enabled =
 	    graphics.occlusion_queries_enabled && supported2.features.occlusionQueryPrecise;
-	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
+	// Also used by the [diag] draw timer. Enabling it only for that would change the device features and
+	// with them every driver-cached pipeline (a full recompile), so it follows the occlusion queries.
+	graphics.host_query_reset_enabled     = graphics.occlusion_queries_enabled;
+	features12.hostQueryReset             = graphics.host_query_reset_enabled;
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",

@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 
 #include "common/assert.h"
+
+#include <cstdio>
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -18,6 +20,9 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], integer_border};
 	if (auto iter = m_samplers.find(key); iter != m_samplers.end()) {
 		return iter->second;
+	}
+	if (const auto count = m_samplers.size() + 1u; (count & (count - 1u)) == 0u && count >= 64u) {
+		std::fprintf(stderr, "[diag] sampler cache: %zu samplers, %zu buckets\n", count, m_samplers.bucket_count());
 	}
 
 	float      aniso_ratio = 1.0f;

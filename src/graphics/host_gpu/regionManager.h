@@ -90,6 +90,14 @@ public:
 		return GetBits<source>().Any(start, end);
 	}
 
+	// One bit of the tracker's CPU-dirty summary (set while this region has CPU-dirty pages), so
+	// bindings spanning many regions skip the clean ones without visiting them.
+	void SetCpuSummary(std::atomic<uint64_t>* word, uint64_t bit) {
+		m_cpu_summary_word = word;
+		m_cpu_summary_bit  = bit;
+		SyncCpuSummary();
+	}
+
 	template <DirtySource source, bool enable>
 	void ChangeState(uint64_t offset, uint64_t size) {
 		const auto [start, end] = GetPageRange(offset, size);
@@ -106,6 +114,7 @@ public:
 			bits.UnsetRange(start, end);
 		}
 		if constexpr (source == DirtySource::Cpu) {
+			SyncCpuSummary();
 			UpdateProtection<!enable, false>(changed);
 		} else {
 			UpdateProtection<enable, true>(changed);
@@ -181,6 +190,7 @@ public:
 		if constexpr (clear) {
 			bits.UnsetRange(start, end);
 			if constexpr (source == DirtySource::Cpu) {
+				SyncCpuSummary();
 				UpdateProtection<true, false>(mask);
 			} else {
 				UpdateProtection<false, true>(mask);
@@ -194,6 +204,15 @@ public:
 	TrackingSpinLock lock;
 
 private:
+	void SyncCpuSummary() {
+		if (m_cpu_summary_word == nullptr) return;
+		if (m_cpu_dirty.None()) {
+			m_cpu_summary_word->fetch_and(~m_cpu_summary_bit, std::memory_order_release);
+		} else {
+			m_cpu_summary_word->fetch_or(m_cpu_summary_bit, std::memory_order_release);
+		}
+	}
+
 	// CPU-dirty pages are not write-watched; GPU-dirty pages are read-watched.
 	template <bool track, bool is_read>
 	void UpdateProtection(RegionBits& changed) {
@@ -237,6 +256,8 @@ private:
 	RegionBits   m_gpu_dirty;
 	RegionBits   m_hot;
 	RegionBits   m_unprotected;
+	std::atomic<uint64_t>* m_cpu_summary_word = nullptr;
+	uint64_t               m_cpu_summary_bit  = 0;
 };
 
 } // namespace Libs::Graphics

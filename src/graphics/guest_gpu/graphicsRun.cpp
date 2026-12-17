@@ -617,6 +617,7 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_state = gpu;
 	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
+	DiagMarkGpuThread();
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));
@@ -708,7 +709,10 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				const auto diag_start = std::chrono::steady_clock::now();
 				command();
+				DiagAddGpuThreadWork(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				    std::chrono::steady_clock::now() - diag_start).count()));
 			}
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
@@ -722,7 +726,11 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
-			return gpu->Process(submission);
+			const auto diag_start = std::chrono::steady_clock::now();
+			const bool done       = gpu->Process(submission);
+			DiagAddGpuThreadWork(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			    std::chrono::steady_clock::now() - diag_start).count()));
+			return done;
 		}();
 
 		Common::LockGuard lock(gpu->m_queue_mutex);

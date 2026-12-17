@@ -17,6 +17,10 @@ bool MasterSemaphoreWaiting();
 void SetMasterWaitService(void (*service)(), bool (*applies)());
 // The same service at other points of the GPU thread where no buffer-cache operation is half done.
 void ServeFastRequests();
+// [diag] Frame breakdown: the GPU thread marks itself, its working time is added up, and its waits
+// in MasterSemaphore::Wait are counted separately ("[diag] frame breakdown 2s").
+void DiagMarkGpuThread();
+void DiagAddGpuThreadWork(uint64_t ns);
 
 class MasterSemaphore {
 public:
