@@ -814,6 +814,37 @@ struct DenseMemo {
 	std::vector<uint32_t>        mapping;    // the mapping words after its length word
 };
 thread_local std::unordered_map<DenseMemoKey, DenseMemo, DenseMemoKeyHash> t_dense_memo;
+
+// Keyed sampler tables (a selector's or a bounded table's keys pick descriptors from a table): their
+// slots are read in one span instead of one guarded read per key, and the result is replayed while
+// the span's words, the keys and the root equal the remembered ones. Draws materialize ~2M keys per
+// 2 s this way in Wolverine's sprint section.
+struct KeyedMemoKey {
+	uint64_t base = 0, size = 0, first = 0;
+	uint32_t span_words = 0, stride = 0, offset = 0, immediate = 0, read_dwords = 0, flags = 0;
+	uint64_t keys_hash = 0;
+	bool     operator==(const KeyedMemoKey&) const = default;
+};
+struct KeyedMemoKeyHash {
+	size_t operator()(const KeyedMemoKey& k) const {
+		uint64_t h = 0xcbf29ce484222325ull;
+		for (const uint64_t v: {k.base, k.size, k.first, uint64_t {k.span_words}, uint64_t {k.stride},
+		                        uint64_t {k.offset}, uint64_t {k.immediate}, uint64_t {k.read_dwords},
+		                        uint64_t {k.flags}, k.keys_hash})
+			h = (h ^ v) * 0x100000001b3ull;
+		return static_cast<size_t>(h);
+	}
+};
+struct KeyedMemo {
+	std::vector<uint32_t>        span;
+	std::vector<uint32_t>        keys;
+	DescriptorValue              root_before;
+	DescriptorValue              root_after;
+	std::vector<DescriptorValue> candidates; // interned children, in ordinal order
+	std::vector<uint32_t>        mapping;    // the mapping's key/ordinal pairs
+};
+thread_local std::unordered_map<KeyedMemoKey, KeyedMemo, KeyedMemoKeyHash> t_keyed_memo;
+thread_local uint64_t t_keyed_hits = 0, t_keyed_misses = 0, t_keyed_slow = 0;
 thread_local uint64_t t_dense_memo_hits = 0, t_dense_memo_misses = 0;
 
 bool DenseMemoEnabled() {
@@ -840,6 +871,51 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
                                    Normalize&& normalize, bool* validate_buffer_keys = nullptr) {
+	// [diag] Sampler tables by path shape: bit 0 selector, 1 byte keys, 2 pointer table, 3 buffered
+	// pointer, 4 explicit sources, 5 indexed pointer; calls and time per shape, every 2 s.
+	struct DiagShape {
+		uint32_t shape = 0;
+		bool     on    = false;
+		std::chrono::steady_clock::time_point start;
+		double   resolve_ms = 0.0, loop_ms = 0.0;
+		uint64_t keys       = 0;
+		~DiagShape() {
+			if (!on) return;
+			thread_local std::array<std::pair<uint64_t, double>, 64> shapes {};
+			thread_local double   resolve_total = 0.0, loop_total = 0.0;
+			thread_local uint64_t keys_total    = 0;
+			resolve_total += resolve_ms;
+			loop_total += loop_ms;
+			keys_total += keys;
+			thread_local auto last = std::chrono::steady_clock::now();
+			const auto now = std::chrono::steady_clock::now();
+			shapes[shape].first++;
+			shapes[shape].second += std::chrono::duration<double, std::milli>(now - start).count();
+			if (now - last > std::chrono::seconds(2)) {
+				std::string text;
+				for (uint32_t i = 0; i < 64u; ++i)
+					if (shapes[i].first != 0u) text += fmt::format(" [{:#x}: {} in {:.1f} ms]", i, shapes[i].first, shapes[i].second);
+				std::fprintf(stderr, "[diag] sampler table shapes 2s:%s; selector resolve %.1f ms, key loop %.1f ms, %llu keys; "
+				             "keyed memo %llu hits, %llu misses, %llu per-key\n",
+				             text.c_str(), resolve_total, loop_total, (unsigned long long)keys_total,
+				             (unsigned long long)t_keyed_hits, (unsigned long long)t_keyed_misses,
+				             (unsigned long long)t_keyed_slow);
+				t_keyed_hits = t_keyed_misses = t_keyed_slow = 0;
+				resolve_total = loop_total = 0.0;
+				keys_total    = 0;
+				shapes = {};
+				last   = now;
+			}
+		}
+	} diag_shape;
+	if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Sampler>) {
+		const auto& ind = *program.descriptor_sources[source_index].indirect_descriptor;
+		diag_shape.on    = Common::DiagTimingOn();
+		diag_shape.start = std::chrono::steady_clock::now();
+		diag_shape.shape = (ind.selector ? 1u : 0u) | (IsBoundedDescriptorTable(program, ind) ? 2u : 0u) |
+		                   (ind.pointer_table ? 4u : 0u) | (ind.pointer_table && ind.pointer_table->buffered ? 8u : 0u) |
+		                   (!ind.sources.empty() ? 16u : 0u) | (ind.pointer_table && ind.pointer_table->indexed ? 32u : 0u);
+	}
 	struct DiagIndirect {
 		bool on = Common::DiagTimingOn();
 		std::chrono::steady_clock::time_point start = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -1405,7 +1481,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				                           table_size >= first_entry + descriptor_bytes;
 				const auto table_entries = bounded_table
 				    ? (table_size - first_entry - descriptor_bytes) / indirect.table_stride + 1u : 0u;
-				if (ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) {
+				const auto diag_resolve = std::chrono::steady_clock::now();
+				const bool diag_resolved = ResolveSelectorKeys(program, indirect, material_value, runtime, keys);
+				diag_shape.resolve_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_resolve).count();
+				if (diag_resolved) {
 					selector_keys->resolved = true;
 				} else if (bounded_table && table_entries <= MaxIndirectDescriptorProbes) {
 					// [diag] KYTY_DIAG_FALLBACK_SINGLE=1 keeps only entry 0, to test whether the
@@ -1464,7 +1543,114 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const auto key_count = sources.empty() ? selected_keys.size() : sources.size();
 	snapshot.flattened_srt.resize(mapping_offset + 1u + key_count * 2u);
 	snapshot.flattened_srt[mapping_offset] = static_cast<uint32_t>(key_count);
-	for (uint32_t entry = 0; entry < key_count; ++entry) {
+	const auto diag_loop = std::chrono::steady_clock::now();
+	struct DiagLoop {
+		DiagShape& shape;
+		std::chrono::steady_clock::time_point start;
+		~DiagLoop() { shape.loop_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); }
+	} diag_loop_scope {diag_shape, diag_loop};
+	diag_shape.keys += key_count;
+	// Samplers keyed into a table: one span read, and a replay while it is unchanged (see KeyedMemo).
+	bool keyed_done = false;
+	if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Sampler>) {
+		if (sources.empty() && key_count >= 2u && DenseMemoEnabled() && descriptors.size() == children_begin) {
+			const auto offset_of = [&](uint32_t key) {
+				return absolute_offsets ? uint64_t {key}
+				                        : uint64_t {(key * indirect.table_stride + indirect.table_offset) & ~3u} +
+				                              (indirect.table_immediate & ~3u);
+			};
+			uint64_t low = UINT64_MAX, high = 0;
+			for (uint32_t entry = 0; entry < key_count; ++entry) {
+				const auto key = selected_keys[entry];
+				if (absolute_offsets && key == UINT32_MAX) continue;
+				const auto offset = offset_of(key);
+				low  = std::min(low, offset);
+				high = std::max(high, offset);
+			}
+			const auto span_bytes = low <= high ? high - low + descriptor_bytes : 0u;
+			thread_local std::vector<uint32_t> span;
+			if (span_bytes != 0u && span_bytes <= 256u * 1024u) {
+				span.assign(span_bytes / 4u, 0u);
+				const auto captured_before = t_capture_ranges != nullptr ? t_capture_ranges->size() : 0u;
+				if (ReadScalarTable(table_base, table_size, low, runtime, span)) {
+					// Record the reads the per-key loop would have: one range per readable key.
+					if (t_capture_ranges != nullptr && t_capture_ranges->size() == captured_before + 1u) {
+						t_capture_ranges->pop_back();
+						const auto base = table_base & AddressMask & ~uint64_t {3};
+						for (uint32_t entry = 0; entry < key_count; ++entry) {
+							const auto key = selected_keys[entry];
+							if (absolute_offsets && key == UINT32_MAX) continue;
+							const auto offset = offset_of(key);
+							const auto words  = offset < table_size
+							                        ? std::min<uint64_t>(read_dwords, (table_size - offset) / 4u)
+							                        : uint64_t {0};
+							if (words != 0u) t_capture_ranges->emplace_back(base + offset, words * 4u);
+						}
+					}
+					uint64_t keys_hash = 0xcbf29ce484222325ull;
+					for (uint32_t entry = 0; entry < key_count; ++entry)
+						keys_hash = (keys_hash ^ selected_keys[entry]) * 0x100000001b3ull;
+					const KeyedMemoKey memo_key {table_base, table_size, low, static_cast<uint32_t>(span.size()),
+					                             indirect.table_stride, indirect.table_offset, indirect.table_immediate,
+					                             read_dwords,
+					                             (absolute_offsets ? 1u : 0u) | (byte_keys ? 2u : 0u) |
+					                                 (buffer_selector ? 4u : 0u) | (dword_count << 8u),
+					                             keys_hash};
+					const auto found = t_keyed_memo.find(memo_key);
+					if (found != t_keyed_memo.end() && found->second.span == span &&
+					    found->second.root_before == descriptors[resource_index] &&
+					    std::ranges::equal(found->second.keys, selected_keys)) {
+						const auto& memo = found->second;
+						descriptors[resource_index] = memo.root_after;
+						for (const auto& candidate: memo.candidates) {
+							descriptors.push_back(candidate);
+							auto child          = root_resource;
+							child.indirect_root = resource_index;
+							specializations.push_back(child);
+						}
+						std::copy(memo.mapping.begin(), memo.mapping.end(),
+						          snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u));
+						++t_keyed_hits;
+					} else {
+						const auto root_before = descriptors[resource_index];
+						for (uint32_t entry = 0; entry < key_count; ++entry) {
+							const auto      key = selected_keys[entry];
+							DescriptorValue candidate;
+							candidate.dword_count = dword_count;
+							if (!(absolute_offsets && key == UINT32_MAX)) {
+								const auto first = (offset_of(key) - low) / 4u;
+								std::copy_n(span.begin() + static_cast<ptrdiff_t>(first), read_dwords, candidate.dwords.begin());
+							}
+							if (!normalize(candidate))
+								return normalization_failed(offset_of(key), key, indirect.table_stride, "key");
+							uint32_t ordinal = 0;
+							if (entry == 0 && !byte_keys) {
+								descriptors[resource_index] = candidate;
+							} else {
+								ordinal = intern_candidate(candidate);
+							}
+							snapshot.flattened_srt[mapping_offset + 1u + entry * 2u] = buffer_selector ? key * 4u : key;
+							snapshot.flattened_srt[mapping_offset + 2u + entry * 2u] = ordinal;
+						}
+						if (t_keyed_memo.size() >= 4096u) t_keyed_memo.clear();
+						auto& memo       = t_keyed_memo[memo_key];
+						memo.span        = span;
+						memo.keys.assign(selected_keys.begin(), selected_keys.end());
+						memo.root_before = root_before;
+						memo.root_after  = descriptors[resource_index];
+						memo.candidates.assign(descriptors.begin() + static_cast<ptrdiff_t>(children_begin), descriptors.end());
+						memo.mapping.assign(snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u),
+						                    snapshot.flattened_srt.begin() +
+						                        static_cast<ptrdiff_t>(mapping_offset + 1u + key_count * 2u));
+						++t_keyed_misses;
+					}
+					keyed_done = true;
+				}
+			}
+			if (!keyed_done) ++t_keyed_slow;
+		}
+	}
+	for (uint32_t entry = 0; !keyed_done && entry < key_count; ++entry) {
 		const auto key = sources.empty() ? selected_keys[entry] : entry;
 		uint64_t table_offset = 0;
 		DescriptorValue candidate;
