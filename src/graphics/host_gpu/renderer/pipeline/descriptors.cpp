@@ -37,6 +37,7 @@
 #endif
 #include <cstdio>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <filesystem>
 #include <chrono>
@@ -1005,6 +1006,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data[dword] |= offset << shift;
 	};
 	if (const auto clock = layout.clock_offset_dword; clock != ShaderRecompiler::IR::PushData::NoStart) {
+		{
+			// [diag] Programs that read the realtime clock (once each).
+			static std::unordered_set<uint64_t> seen;
+			if (seen.size() < 64u && seen.insert(program.shader_hash).second) {
+				std::fprintf(stderr, "[diag] clock reader: program 0x%016llx stage %d\n",
+				             static_cast<unsigned long long>(program.shader_hash), static_cast<int>(program.stage));
+				std::fflush(stderr);
+			}
+		}
 		const auto offset = static_cast<uint64_t>(Sync::ShaderClockOffset());
 		prepared.shader_data[clock]      = static_cast<uint32_t>(offset);
 		prepared.shader_data[clock + 1u] = static_cast<uint32_t>(offset >> 32u);
@@ -1036,6 +1046,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			const auto base = source.address - buffer_offset;
 			prepared.shader_data[track + 2u + 2u * index] = static_cast<uint32_t>(base);
 			prepared.shader_data[track + 3u + 2u * index] = static_cast<uint32_t>(base >> 32u);
+		}
+		{
+			// [diag] Buffer bindings of the program named by KYTY_DIAG_DUMP_HASH (first 64).
+			static const uint64_t dump_hash = [] {
+				const char* value = std::getenv("KYTY_DIAG_DUMP_HASH");
+				return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+			}();
+			static uint32_t logged = 0;
+			if (dump_hash != 0u && program.shader_hash == dump_hash && logged++ < 64u)
+				std::fprintf(stderr, "[diag] binding of 0x%016llx: buffer %u at 0x%llx size 0x%llx written %d stride %u\n",
+				             static_cast<unsigned long long>(dump_hash), index, static_cast<unsigned long long>(source.address),
+				             static_cast<unsigned long long>(source.size), resource.written ? 1 : 0, resource.packed_stride);
 		}
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.

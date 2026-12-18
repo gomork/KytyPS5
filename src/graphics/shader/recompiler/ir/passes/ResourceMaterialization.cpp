@@ -8,6 +8,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <filesystem>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -774,6 +775,62 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	       !image.atomic64 && image.unfiltered_access_only;
 }
 
+// [diag] Time inside MaterializeIndirectDescriptor (accumulated by kind, see DiagMaterializeLinked).
+thread_local double   g_diag_indirect_ms    = 0.0;
+thread_local uint64_t g_diag_indirect_calls = 0;
+thread_local uint32_t g_diag_resource_pc    = 0;          // first use of the resource being materialized
+thread_local uint32_t g_diag_caller_end     = UINT32_MAX; // split passes: end of the caller's code
+thread_local double   g_diag_indirect_caller_ms = 0.0;
+thread_local bool     g_diag_indirect_dense = false; // the call took the buffered dense-table branch
+thread_local double   g_diag_dense_ms = 0.0, g_diag_dense_caller_ms = 0.0;
+thread_local uint64_t g_diag_dense_calls = 0, g_diag_dense_caller_calls = 0;
+thread_local uint64_t g_diag_indirect_caller_calls = 0;
+
+// Dense descriptor tables (a V#'s buffer of samplers or image T#s indexed at run time) are enumerated
+// for every pass of a split material dispatch, which all bind the caller's same tables: about 80
+// identical enumerations per dispatch, most of a pass's materialization. The result depends only on
+// the table's words and how candidates are normalized, so it is kept per table and replayed while
+// the words read now equal the remembered ones (validated by content, also across dispatches).
+// KYTY_DENSE_MEMO=0 turns it off.
+namespace {
+struct DenseMemoKey {
+	uint64_t base = 0, size = 0;
+	uint32_t offset = 0, stride = 0, children = 0, read_dwords = 0, dword_count = 0, normalize = 0;
+	bool     operator==(const DenseMemoKey&) const = default;
+};
+struct DenseMemoKeyHash {
+	size_t operator()(const DenseMemoKey& k) const {
+		uint64_t h = 0xcbf29ce484222325ull;
+		for (const uint64_t v: {k.base, k.size, uint64_t {k.offset}, uint64_t {k.stride}, uint64_t {k.children},
+		                        uint64_t {k.read_dwords}, uint64_t {k.dword_count}, uint64_t {k.normalize}})
+			h = (h ^ v) * 0x100000001b3ull;
+		return static_cast<size_t>(h);
+	}
+};
+struct DenseMemo {
+	std::vector<uint32_t>        span;       // the table words the candidates came from
+	std::vector<DescriptorValue> candidates; // interned children, in ordinal order
+	std::vector<uint32_t>        mapping;    // the mapping words after its length word
+};
+thread_local std::unordered_map<DenseMemoKey, DenseMemo, DenseMemoKeyHash> t_dense_memo;
+thread_local uint64_t t_dense_memo_hits = 0, t_dense_memo_misses = 0;
+
+bool DenseMemoEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DENSE_MEMO");
+		return value == nullptr || value[0] != '0';
+	}();
+	// [diag] Run-time A/B: the file C:/Dev/kyty_densememo_off turns it off.
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = std::filesystem::exists("C:/Dev/kyty_densememo_off");
+	}
+	return enabled && !off;
+}
+} // namespace
+
 template <typename Specialization, typename Normalize>
 bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
                                    uint32_t source_index,
@@ -782,6 +839,25 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
                                    Normalize&& normalize, bool* validate_buffer_keys = nullptr) {
+	struct DiagIndirect {
+		std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+		~DiagIndirect() {
+			const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			g_diag_indirect_ms += ms;
+			g_diag_indirect_calls++;
+			const bool caller = g_diag_resource_pc < g_diag_caller_end;
+			if (caller) {
+				g_diag_indirect_caller_ms += ms;
+				g_diag_indirect_caller_calls++;
+			}
+			if (g_diag_indirect_dense) {
+				g_diag_dense_ms += ms;
+				g_diag_dense_calls++;
+				if (caller) g_diag_dense_caller_ms += ms, g_diag_dense_caller_calls++;
+			}
+			g_diag_indirect_dense = false;
+		}
+	} diag_indirect;
 	const auto& indirect = *program.descriptor_sources[source_index].indirect_descriptor;
 	const auto  descriptor_bytes = read_dwords * sizeof(uint32_t);
 	const auto& sources = indirect.sources;
@@ -931,6 +1007,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			                           : 0u;
 			diag.entries = count;
 			diag.mode    = "dense";
+			g_diag_indirect_dense = true;
 			if (count == 0u) return true;
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto&   image = program.info.images[resource_index];
@@ -978,6 +1055,35 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			thread_local std::vector<uint32_t> span;
 			span.assign(span_words, 0u);
 			const bool bulk = ReadScalarTable(base, size, first_offset, runtime, span);
+			// Samplers are taken as read; image candidates are normalized from the image's own fields.
+			constexpr bool memo_kind = std::is_same_v<Specialization, ResourceSpecialization::Sampler> ||
+			                           std::is_same_v<Specialization, ResourceSpecialization::Image>;
+			uint32_t normalize_signature = 1u;
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
+				const auto& image   = program.info.images[resource_index];
+				normalize_signature = 2u | (image.r128 ? 4u : 0u) | (image.sample_access_only ? 8u : 0u) |
+				                      (image.depth_compare ? 16u : 0u) | (byte_keys ? 32u : 0u) |
+				                      (static_cast<uint32_t>(image.dimension) << 8u);
+			}
+			const bool memo_on = memo_kind && bulk && DenseMemoEnabled();
+			const DenseMemoKey memo_key {base, size, p.offset, p.stride, static_cast<uint32_t>(children), read_dwords,
+			                             dword_count, normalize_signature};
+			bool replayed = false;
+			if (memo_on) {
+				if (const auto found = t_dense_memo.find(memo_key); found != t_dense_memo.end() && found->second.span == span) {
+					const auto& memo = found->second;
+					std::copy(memo.mapping.begin(), memo.mapping.end(),
+					          snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u));
+					for (const auto& candidate: memo.candidates) {
+						descriptors.push_back(candidate);
+						auto child          = root_resource;
+						child.indirect_root = resource_index;
+						specializations.push_back(child);
+					}
+					replayed = true;
+					t_dense_memo_hits++;
+				}
+			}
 			struct CandidateHash {
 				size_t operator()(const DescriptorValue& value) const {
 					uint64_t hash = 0xcbf29ce484222325ull ^ value.dword_count;
@@ -1000,7 +1106,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				}
 				return found->second;
 			};
-			for (uint64_t child = 0; child < children; ++child) {
+			for (uint64_t child = 0; !replayed && child < children; ++child) {
 				const auto      offset = uint64_t {p.offset} + child * p.stride;
 				DescriptorValue candidate {.dword_count = dword_count};
 				if (bulk) {
@@ -1012,6 +1118,15 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (!normalize(candidate)) continue;
 				const auto ordinal = intern(candidate);
 				if (ordinal != 0u) snapshot.flattened_srt[mapping_offset + 1u + offset / sizeof(uint32_t)] = ordinal;
+			}
+			if (memo_on && !replayed) {
+				if (t_dense_memo.size() >= 1024u) t_dense_memo.clear();
+				auto& memo = t_dense_memo[memo_key];
+				memo.span  = span;
+				memo.candidates.assign(descriptors.begin() + static_cast<ptrdiff_t>(children_begin), descriptors.end());
+				memo.mapping.assign(snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u),
+				                    snapshot.flattened_srt.end());
+				t_dense_memo_misses++;
 			}
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Sampler>) {
 				// A sampler table's distinct samplers change as the game loads materials, and each
@@ -2121,8 +2236,72 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
+// [diag] Section times of MaterializeResources for linked programs (set by the pipeline cache).
+thread_local uint32_t g_diag_materialize_linked = 0; // 1 split pass, 2 other linked program
+void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end) {
+	g_diag_materialize_linked = kind;
+	g_diag_caller_end         = caller_end;
+}
+namespace {
+struct DiagMat {
+	uint64_t calls = 0, buffers = 0, images = 0, indirect_images = 0, samplers = 0, indirect_calls = 0, indirect_caller_calls = 0;
+	double   indirect_ms = 0.0, indirect_caller_ms = 0.0;
+	std::array<double, 6> ms {}; // setup+walk, buffers, images, samplers, build, total
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+thread_local std::array<DiagMat, 3> g_diag_mats;
+struct DiagMatScope {
+	bool on;
+	DiagMat& g_diag_mat;
+	const char* name;
+	std::chrono::steady_clock::time_point start, mark;
+	double   indirect_start = 0.0, indirect_caller_start = 0.0;
+	uint64_t indirect_calls_start = 0, indirect_caller_calls_start = 0;
+	explicit DiagMatScope(uint32_t kind): on(kind != 0u), g_diag_mat(g_diag_mats[kind]), name(kind == 1u ? "split pass" : "other linked"),
+	    start(std::chrono::steady_clock::now()), mark(start), indirect_start(g_diag_indirect_ms),
+	    indirect_calls_start(g_diag_indirect_calls), indirect_caller_start(g_diag_indirect_caller_ms),
+	    indirect_caller_calls_start(g_diag_indirect_caller_calls) {}
+	void Section(size_t index) {
+		if (!on) return;
+		const auto now = std::chrono::steady_clock::now();
+		g_diag_mat.ms[index] += std::chrono::duration<double, std::milli>(now - mark).count();
+		mark = now;
+	}
+	~DiagMatScope() {
+		if (!on) return;
+		auto& d = g_diag_mat;
+		const auto now = std::chrono::steady_clock::now();
+		d.ms[5] += std::chrono::duration<double, std::milli>(now - start).count();
+		d.calls++;
+		d.indirect_ms += g_diag_indirect_ms - indirect_start;
+		d.indirect_calls += g_diag_indirect_calls - indirect_calls_start;
+		d.indirect_caller_ms += g_diag_indirect_caller_ms - indirect_caller_start;
+		d.indirect_caller_calls += g_diag_indirect_caller_calls - indirect_caller_calls_start;
+		if (now - d.last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] %s materialize 2s: %llu calls, total %.1f ms: walk %.1f, buffers %.1f (%llu), "
+			             "images %.1f (%llu, %llu indirect), samplers %.1f (%llu), build %.1f; indirect descriptors %.1f ms in %llu (caller's: %.1f ms in %llu)\n",
+			             name, (unsigned long long)d.calls, d.ms[5], d.ms[0], d.ms[1], (unsigned long long)d.buffers, d.ms[2],
+			             (unsigned long long)d.images, (unsigned long long)d.indirect_images, d.ms[3],
+			             (unsigned long long)d.samplers, d.ms[4], d.indirect_ms, (unsigned long long)d.indirect_calls,
+			             d.indirect_caller_ms, (unsigned long long)d.indirect_caller_calls);
+			std::fprintf(stderr, "[diag]   dense-table branch (all kinds, this thread): %.1f ms in %llu, caller's %.1f ms in %llu; "
+			             "memo %llu hits, %llu misses\n",
+			             g_diag_dense_ms, (unsigned long long)g_diag_dense_calls, g_diag_dense_caller_ms,
+			             (unsigned long long)g_diag_dense_caller_calls, (unsigned long long)t_dense_memo_hits,
+			             (unsigned long long)t_dense_memo_misses);
+			t_dense_memo_hits = t_dense_memo_misses = 0;
+			g_diag_dense_ms = g_diag_dense_caller_ms = 0.0;
+			g_diag_dense_calls = g_diag_dense_caller_calls = 0;
+			d = {};
+			d.last = now;
+		}
+	}
+};
+} // namespace
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	DiagMatScope diag_scope(g_diag_materialize_linked);
 	++g_materialize_pass; // Buffered pointer tables record their reads once per pass.
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
@@ -2202,6 +2381,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		return SpecializationFail(fmt::format("indirect {} resource={} source={} candidates={}",
 		    kind, resource, source, candidates));
 	};
+	diag_scope.Section(0);
+	if (diag_scope.on) diag_scope.g_diag_mat.buffers += program.info.buffers.size();
 	bool validate_buffer_keys = false;
 	snapshot.buffers.resize(program.info.buffers.size());
 	// The layouts of the previous refresh, for buffers bound empty this time (see below).
@@ -2218,6 +2399,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if (source->indirect_descriptor.has_value()) {
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
+					g_diag_resource_pc = base.first_use_pc; // [diag]
 					if (!MaterializeIndirectDescriptor(
 					        program, base.source, i, 4u, 4u, observed, snapshot,
 					        snapshot.buffers, specialization.buffers,
@@ -2287,6 +2469,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				return SpecializationFail("buffer write overlaps its descriptor selection");
 		}
 	}
+	diag_scope.Section(1);
+	if (diag_scope.on) diag_scope.g_diag_mat.images += program.info.images.size();
 	snapshot.images.resize(program.info.images.size());
 	specialization.images.resize(program.info.images.size());
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
@@ -2307,12 +2491,14 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			return false;
 		}
 		if (source->indirect_descriptor.has_value()) {
+			if (diag_scope.on) diag_scope.g_diag_mat.indirect_images++;
 			snapshot.images[i] = {.dword_count = 8u};
 			if (!WalkedActive(program, image.source) || !WalkedImageActive(program, i)) {
 				continue;
 			}
 			const auto& indirect = *source->indirect_descriptor;
 			const bool bounded_table = IsBoundedDescriptorTable(program, indirect);
+			g_diag_resource_pc = image.first_use_pc; // [diag]
 			if (!MaterializeIndirectDescriptor(
 			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
 			        specialization.images, [&](DescriptorValue& value) {
@@ -2338,6 +2524,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 		}
 	}
+	diag_scope.Section(2);
+	if (diag_scope.on) diag_scope.g_diag_mat.samplers += program.info.samplers.size();
 	snapshot.samplers.resize(program.info.samplers.size());
 	specialization.samplers.assign(program.info.samplers.size(), {});
 	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
@@ -2351,6 +2539,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			const auto* indirect = descriptor->indirect_descriptor ? &*descriptor->indirect_descriptor : nullptr;
 			if (indirect != nullptr && indirect->sources.empty()) {
 				snapshot.samplers[i] = {.dword_count = 4u};
+				g_diag_resource_pc = program.info.samplers[i].first_use_pc; // [diag]
 				if (WalkedActive(program, source) && !MaterializeIndirectDescriptor(
 				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
 				        specialization.samplers,
@@ -2374,8 +2563,10 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 		}
 	}
+	diag_scope.Section(3);
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 	const bool built = BuildResourceSpecialization(program, snapshot, specialization);
+	diag_scope.Section(4);
 	return built;
 }
 

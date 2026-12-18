@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -594,10 +595,11 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 			if (n % 50u != 1u && ms < 1000.0) return;
 			std::fprintf(stderr,
 			             "[diag] split dispatch #%u: %u passes, %.1f ms total, program lookup %.1f ms "
-			             "(prepare %.1f, get program %.1f: source refresh %.1f, plan restore %.1f, module find %.1f)\n",
+			             "(prepare %.1f, get program %.1f: source refresh %.1f, plan restore %.1f, module find %.1f; "
+			             "pass 0: refresh %.1f, find %.1f)\n",
 			             n, passes, ms, cache.m_split_diag.program, cache.m_split_diag.prepare,
 			             cache.m_split_diag.get_program, cache.m_split_diag.refresh, cache.m_split_diag.restore,
-			             cache.m_split_diag.find);
+			             cache.m_split_diag.find, cache.m_split_diag.refresh0, cache.m_split_diag.find0);
 			std::fflush(stderr);
 		}
 	} diag_report {cache, diag_start, diag_passes};
@@ -876,6 +878,8 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	ResetBindings();
 }
 
+void DiagBindingsNear(uint64_t address, uint64_t size); // [diag] descriptors.cpp
+
 void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                           bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
@@ -891,6 +895,51 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
+	}
+	{
+		// [diag] Thread-dimension indirect dispatches of the program at KYTY_DIAG_DUMP_HASH: the args
+		// address and the recent bindings that wrote it (once per address).
+		static const uint64_t dump_hash = [] {
+			const char* value = std::getenv("KYTY_DIAG_DUMP_HASH");
+			return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+		}();
+		// [diag] KYTY_DIAG_INIT_ARGS=1: thread-dimension dispatches of the init kernels at 0x909973900..0x909974300
+		// read their args back from the GPU; absurd counts are explained (they hang the GPU otherwise).
+		static const bool init_args = [] {
+			const char* value = std::getenv("KYTY_DIAG_INIT_ARGS");
+			return value != nullptr && value[0] == '1';
+		}();
+		const auto cs_address = buffer.GetShaders().GetCs().cs_regs.data_addr;
+		if (init_args && thread_dimensions && cs_address >= 0x909973900ull && cs_address < 0x909974300ull) {
+			auto&                       cache = m_context.GetBufferCache();
+			vk::DispatchIndirectCommand gpu {};
+			if (cache.DiagReadGpuBuffer(args_addr, sizeof(gpu), &gpu)) {
+				const double count = double(gpu.x) * double(gpu.y) * double(gpu.z);
+				static uint64_t checked = 0, absurd = 0;
+				checked++;
+				if (count > 1e9) {
+					absurd++;
+					std::fprintf(stderr, "[diag] ABSURD init args at 0x%llx (cs 0x%llx): GPU (%u, %u, %u) threads; %llu of %llu so far\n",
+					             static_cast<unsigned long long>(args_addr), static_cast<unsigned long long>(cs_address),
+					             gpu.x, gpu.y, gpu.z, (unsigned long long)absurd, (unsigned long long)checked);
+					cache.DiagDescribe(args_addr, sizeof(gpu));
+					DiagBindingsNear(args_addr & ~uint64_t {0x7f}, 0x80);
+					std::fflush(stderr);
+					return; // [diag] only under KYTY_DIAG_INIT_ARGS, so the run survives to log more
+				}
+			}
+		}
+		static std::unordered_set<uint64_t> seen;
+		if (dump_hash != 0u && thread_dimensions && seen.size() < 32u && seen.insert(args_addr).second) {
+			vk::DispatchIndirectCommand cpu {};
+			LibKernel::Memory::TryReadBacking(args_addr, &cpu, sizeof(cpu));
+			std::fprintf(stderr, "[diag] thread-dims indirect args at 0x%llx (cs 0x%llx): CPU copy (%u, %u, %u), gpu dirty %d\n",
+			             static_cast<unsigned long long>(args_addr),
+			             static_cast<unsigned long long>(buffer.GetShaders().GetCs().cs_regs.data_addr), cpu.x, cpu.y, cpu.z,
+			             m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(cpu)) ? 1 : 0);
+			DiagBindingsNear(args_addr, sizeof(cpu));
+			std::fflush(stderr);
+		}
 	}
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;

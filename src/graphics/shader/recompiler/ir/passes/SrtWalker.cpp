@@ -1640,6 +1640,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		static thread_local std::unordered_map<const ResourcePlan*, Entry> by_plan;
 		static thread_local uint64_t last = __rdtsc();
 		static thread_local uint64_t total_walks = 0, total_ticks = 0;
+		static thread_local uint64_t big_walks = 0, big_ticks = 0, big_loads = 0; // plans over 50 KB of code
 		const auto now = __rdtsc();
 		auto& e = by_plan[&plan];
 		e.walks++;
@@ -1649,6 +1650,11 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		if (end != nullptr) e.loads += static_cast<uint64_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
 		total_walks++;
 		total_ticks += now - diag_start;
+		if (plan.srt_code->getSize() > 50'000u) {
+			big_walks++;
+			big_ticks += now - diag_start;
+			if (end != nullptr) big_loads += static_cast<uint64_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+		}
 		constexpr uint64_t TicksPerSecond = 4'700'000'000ull; // 9800X3D TSC ~4.7 GHz (approximate)
 		if (now - last > 2u * TicksPerSecond) {
 			std::vector<std::pair<uint64_t, const ResourcePlan*>> top;
@@ -1664,6 +1670,10 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 			std::fprintf(stderr, "[diag] srt walks 2s: %llu walks %.1f ms on this thread (%zu plans); top:%s\n",
 			             static_cast<unsigned long long>(total_walks),
 			             static_cast<double>(total_ticks) / (TicksPerSecond / 1000u), by_plan.size(), text.c_str());
+			std::fprintf(stderr, "[diag]   big walker plans: %llu walks %.1f ms, %.0f loads/walk\n", (unsigned long long)big_walks,
+			             static_cast<double>(big_ticks) / (TicksPerSecond / 1000u),
+			             big_walks ? static_cast<double>(big_loads) / static_cast<double>(big_walks) : 0.0);
+			big_walks = big_ticks = big_loads = 0;
 			by_plan.clear();
 			total_walks = total_ticks = 0;
 			last = now;

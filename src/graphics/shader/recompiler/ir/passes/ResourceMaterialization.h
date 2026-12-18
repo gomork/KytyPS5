@@ -64,6 +64,8 @@ std::vector<uint8_t> SaveResourcePlan(const ResourcePlan& plan);
 bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
+// [diag] Time the sections of the following MaterializeResources calls on this thread.
+void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end = UINT32_MAX);
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 

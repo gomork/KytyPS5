@@ -227,7 +227,7 @@ public:
 	void PrefetchComputePipeline(const ShaderComputeInputInfo& input_info);
 	// [diag] Where a split dispatch spends its CPU time (milliseconds, reset by the renderer).
 	struct SplitDiag {
-		double program = 0, refresh = 0, find = 0, prepare = 0, get_program = 0, restore = 0, materialize = 0;
+		double program = 0, refresh = 0, find = 0, prepare = 0, get_program = 0, restore = 0, materialize = 0, find0 = 0, refresh0 = 0;
 	} m_split_diag;
 	// KYTY_ASYNC_PASS_COMPILE=1 (off by default; for faster test runs only): a linked material program
 	// whose pipeline is not built yet starts building on a worker and its dispatch is skipped until

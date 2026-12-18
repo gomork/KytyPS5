@@ -267,12 +267,44 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 	return revision != call_source->revision;
 }
 
+// [diag] Set while a split pass (1..N) looks up its program.
+thread_local bool g_diag_in_split_pass = false;
+
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
 	// A cached program whose resources no longer materialize (the game changed its tables) goes
 	// back through translation, which skips or recovers the dispatch like a first failure does.
-	if (!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization)) {
+	uint32_t diag_caller_end = UINT32_MAX;
+	if (HasCalls && call_source) {
+		const auto& tail = call_source->decoded.instructions.back();
+		diag_caller_end  = tail.pc + tail.word_count * 4u;
+	}
+	ShaderRecompiler::IR::DiagMaterializeLinked(!HasCalls ? 0u : g_diag_in_split_pass ? 1u : 2u, diag_caller_end);
+	if (HasCalls && g_diag_in_split_pass && call_source) {
+		// [diag] Resources of split passes by origin: the caller's code, or the linked function's.
+		static uint64_t caller[3] {}, function[3] {}, passes = 0;
+		static auto     last = std::chrono::steady_clock::now();
+		const auto& tail = call_source->decoded.instructions.back();
+		const auto  end  = tail.pc + tail.word_count * 4u;
+		for (const auto& r: resource_plan.info.buffers) (r.first_use_pc < end ? caller : function)[0]++;
+		for (const auto& r: resource_plan.info.images) (r.first_use_pc < end ? caller : function)[1]++;
+		for (const auto& r: resource_plan.info.samplers) (r.first_use_pc < end ? caller : function)[2]++;
+		passes++;
+		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] split pass resources 2s: %llu passes; caller/function: buffers %llu/%llu, images %llu/%llu, "
+			             "samplers %llu/%llu\n", (unsigned long long)passes, (unsigned long long)caller[0],
+			             (unsigned long long)function[0], (unsigned long long)caller[1], (unsigned long long)function[1],
+			             (unsigned long long)caller[2], (unsigned long long)function[2]);
+			for (auto& v: caller) v = 0;
+			for (auto& v: function) v = 0;
+			passes = 0;
+			last   = now;
+		}
+	}
+	const bool materialized = ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization);
+	ShaderRecompiler::IR::DiagMaterializeLinked(0u);
+	if (!materialized) {
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1) < 20u)
 			std::fprintf(stderr, "[diag] cached program no longer materializes: retranslating\n");
@@ -564,6 +596,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const auto diag_find_start = std::chrono::steady_clock::now();
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 			m_split_diag.find += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_find_start).count();
+			if (m_split_pass == 0u) {
+				m_split_diag.find0 += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_find_start).count();
+				m_split_diag.refresh0 += std::chrono::duration<double, std::milli>(diag_restore_start - diag_refresh_start).count();
+			}
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);
 		}
@@ -1236,6 +1272,19 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 		}
 	} diag_program_time {diag_program_start, m_split_diag.program};
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	{
+		// [diag] Compute program lookups per 2 s: all, and those of split passes 1..N.
+		static uint64_t all = 0, passes = 0;
+		static auto     last = std::chrono::steady_clock::now();
+		all++;
+		if (m_split_pass != 0u) passes++;
+		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] compute program lookups 2s: %llu, of split passes %llu\n",
+			             (unsigned long long)all, (unsigned long long)passes);
+			all = passes = 0;
+			last = now;
+		}
+	}
 	const auto diag_prepare_start = std::chrono::steady_clock::now();
 	const auto        params      = PrepareProgram(regs, input_info);
 	m_split_diag.prepare += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_prepare_start).count();
@@ -1273,8 +1322,42 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
 	const auto diag_get_start = std::chrono::steady_clock::now();
+	g_diag_in_split_pass = m_split_pass != 0u;
 	const auto* module = GetProgram(params, input_info, push_data);
+	g_diag_in_split_pass = false;
 	m_split_diag.get_program += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_get_start).count();
+	if (m_split_pass == 0u && module != nullptr) {
+		// [diag] Split dispatches whose user data equals the previous dispatch of the same program
+		// (only those could reuse last frame's pass materialization).
+		static std::unordered_map<uint64_t, std::vector<uint32_t>> last_user;
+		static uint64_t same = 0, different = 0;
+		static std::array<uint64_t, 64> changed_words {};
+		static auto     last = std::chrono::steady_clock::now();
+		const auto entry0 = m_program_cache.find(m_lookup_key);
+		if (entry0 != m_program_cache.end() && entry0->second.call_source && entry0->second.call_source->split_target == 0u &&
+		    !entry0->second.call_source->split_functions.empty()) {
+			const std::vector<uint32_t> now_user(params.user_data.begin(), params.user_data.begin() + params.user_data_count);
+			auto& prev = last_user[params.hash];
+			if (prev == now_user) {
+				same++;
+			} else {
+				different++;
+				for (size_t i = 0; i < std::min(prev.size(), now_user.size()) && i < 64u; ++i)
+					if (prev[i] != now_user[i]) changed_words[i]++;
+			}
+			prev = now_user;
+			if (const auto t = std::chrono::steady_clock::now(); t - last > std::chrono::seconds(2)) {
+				std::string words;
+				for (size_t i = 0; i < 64u; ++i)
+					if (changed_words[i] != 0u) words += fmt::format(" {}:{}", i, changed_words[i]);
+				std::fprintf(stderr, "[diag] split user data 2s: %llu same as last, %llu different; changed dwords:%s\n",
+				             (unsigned long long)same, (unsigned long long)different, words.c_str());
+				same = different = 0;
+				changed_words = {};
+				last = t;
+			}
+		}
+	}
 	if (m_split_pass == 0u) {
 		// Pass 0 of a split table-call program names the passes that follow: one per function.
 		m_split_targets.clear();
