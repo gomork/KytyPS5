@@ -400,10 +400,10 @@ struct DiagGpuTimer {
 	static constexpr uint32_t               Pairs     = 16384;
 	uint32_t                                next      = 0;
 	std::array<int8_t, Pairs>               kinds {};
-	std::array<double, 3>                   ms {}; // material passes, other compute, draws
+	std::array<double, 5>                   ms {}; // material passes, other compute, draws, split pass 0, split passes 1..N
 	std::array<uint64_t, Pairs>             hashes {}; // program of each pair (other compute)
 	std::unordered_map<uint64_t, std::pair<double, uint64_t>> by_program; // other compute: ms, count
-	std::array<uint64_t, 3>                 count {};
+	std::array<uint64_t, 5>                 count {};
 	// Material passes by GPU time: < 0.02, 0.05, 0.1, 0.2, 0.5, 1 ms, and longer.
 	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
 	std::array<uint64_t, 7>                 bucket_count {};
@@ -453,6 +453,15 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 	return true;
 }
 
+// [diag] Timer kind of a compute dispatch: 3 = pass 0 of a split dispatch, 4 = its passes 1..N,
+// 0 = other linked (material) programs, 1 = other compute.
+int DiagTimerKind(const ShaderComputeInputInfo& input_info, uint32_t split_pass) {
+	const auto& module = *input_info.stage.module;
+	if (module.info.split_fingerprint == 1u) return 3;
+	if (split_pass != 0u) return 4;
+	return module.function_code.empty() ? 1 : 0;
+}
+
 int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind, uint64_t hash = 0) {
 	if (!Common::DiagTimingOn()) return -1;
 	// Draws record inside render passes, where a command-buffer reset is not allowed: their queries are
@@ -489,10 +498,12 @@ int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind
 	if (now - t.last > std::chrono::seconds(2)) {
 		const double seconds = std::chrono::duration<double>(now - t.last).count();
 		std::fprintf(stderr, "[diag] gpu compute time: material passes %.0f ms/s (%llu), other compute %.0f ms/s (%llu), "
-		                     "draws %.0f ms/s (%llu)\n",
+		                     "draws %.0f ms/s (%llu); split pass 0 %.0f ms/s (%llu), split passes 1..N %.0f ms/s (%llu)\n",
 		             t.ms[0] / seconds, static_cast<unsigned long long>(t.count[0]), t.ms[1] / seconds,
 		             static_cast<unsigned long long>(t.count[1]), t.ms[2] / seconds,
-		             static_cast<unsigned long long>(t.count[2]));
+		             static_cast<unsigned long long>(t.count[2]), t.ms[3] / seconds,
+		             static_cast<unsigned long long>(t.count[3]), t.ms[4] / seconds,
+		             static_cast<unsigned long long>(t.count[4]));
 		std::string buckets;
 		const char* names[] = {"<0.02", "<0.05", "<0.1", "<0.2", "<0.5", "<1", ">=1"};
 		for (size_t b = 0; b < t.bucket_count.size(); ++b)
@@ -1057,7 +1068,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 			}
 		}
 	} else {
-		const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0,
+		const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, DiagTimerKind(input_info, m_context.GetPipelineCache().SplitPass()),
 		                                         input_info.stage.module->info.shader_hash);
 		{
 			// [diag] Workgroups of the program named by KYTY_DIAG_DUMP_HASH (first 8 dispatches).
@@ -1275,7 +1286,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0,
+	const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, DiagTimerKind(input_info, m_context.GetPipelineCache().SplitPass()),
 		                                         input_info.stage.module->info.shader_hash);
 	const auto crumb = DiagBreadcrumbBegin(vk_buffer, 2u, input_info.stage.module->info.shader_hash, (uint64_t {g_diag_split_id} << 32u | g_diag_split_pass),
 	                                       0u, 0u, 0u);
