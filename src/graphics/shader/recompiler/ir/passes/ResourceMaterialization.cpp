@@ -2245,7 +2245,8 @@ void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end) {
 namespace {
 struct DiagMat {
 	uint64_t calls = 0, buffers = 0, images = 0, indirect_images = 0, samplers = 0, indirect_calls = 0, indirect_caller_calls = 0;
-	double   indirect_ms = 0.0, indirect_caller_ms = 0.0;
+	double   indirect_ms = 0.0, indirect_caller_ms = 0.0, reads_ms = 0.0, walker_ms = 0.0;
+	uint64_t read_entries = 0;
 	std::array<double, 6> ms {}; // setup+walk, buffers, images, samplers, build, total
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
@@ -2261,12 +2262,26 @@ struct DiagMatScope {
 	    start(std::chrono::steady_clock::now()), mark(start), indirect_start(g_diag_indirect_ms),
 	    indirect_calls_start(g_diag_indirect_calls), indirect_caller_start(g_diag_indirect_caller_ms),
 	    indirect_caller_calls_start(g_diag_indirect_caller_calls) {}
+	std::array<double, 2> marks_ms {};
+	void Mark(size_t index) {
+		if (!on) return;
+		const auto now = std::chrono::steady_clock::now();
+		marks_ms[index] += std::chrono::duration<double, std::milli>(now - mark).count();
+		mark = now;
+	}
 	void Section(size_t index) {
 		if (!on) return;
 		const auto now = std::chrono::steady_clock::now();
 		g_diag_mat.ms[index] += std::chrono::duration<double, std::milli>(now - mark).count();
+		if (index == 0u) {
+			g_diag_mat.ms[0] += marks_ms[0] + marks_ms[1];
+			g_diag_mat.reads_ms += marks_ms[0];
+			g_diag_mat.walker_ms += marks_ms[1];
+			g_diag_mat.read_entries += reads_size;
+		}
 		mark = now;
 	}
+	size_t reads_size = 0;
 	~DiagMatScope() {
 		if (!on) return;
 		auto& d = g_diag_mat;
@@ -2279,11 +2294,13 @@ struct DiagMatScope {
 		d.indirect_caller_calls += g_diag_indirect_caller_calls - indirect_caller_calls_start;
 		if (now - d.last > std::chrono::seconds(2)) {
 			std::fprintf(stderr, "[diag] %s materialize 2s: %llu calls, total %.1f ms: walk %.1f, buffers %.1f (%llu), "
-			             "images %.1f (%llu, %llu indirect), samplers %.1f (%llu), build %.1f; indirect descriptors %.1f ms in %llu (caller's: %.1f ms in %llu)\n",
+			             "images %.1f (%llu, %llu indirect), samplers %.1f (%llu), build %.1f; indirect descriptors %.1f ms in %llu (caller's: %.1f ms in %llu); "
+			             "walk = read-list copy %.1f (%.0f entries) + walker %.1f + rest\n",
 			             name, (unsigned long long)d.calls, d.ms[5], d.ms[0], d.ms[1], (unsigned long long)d.buffers, d.ms[2],
 			             (unsigned long long)d.images, (unsigned long long)d.indirect_images, d.ms[3],
 			             (unsigned long long)d.samplers, d.ms[4], d.indirect_ms, (unsigned long long)d.indirect_calls,
-			             d.indirect_caller_ms, (unsigned long long)d.indirect_caller_calls);
+			             d.indirect_caller_ms, (unsigned long long)d.indirect_caller_calls, d.reads_ms,
+			             d.calls ? double(d.read_entries) / double(d.calls) : 0.0, d.walker_ms);
 			std::fprintf(stderr, "[diag]   dense-table branch (all kinds, this thread): %.1f ms in %llu, caller's %.1f ms in %llu; "
 			             "memo %llu hits, %llu misses\n",
 			             g_diag_dense_ms, (unsigned long long)g_diag_dense_calls, g_diag_dense_caller_ms,
@@ -2313,6 +2330,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
+	diag_scope.Mark(0); // [diag] read-list copy
 	struct CaptureScope {
 		std::vector<std::pair<uint64_t, uint64_t>>* saved;
 		~CaptureScope() { t_capture_ranges = saved; }
@@ -2320,6 +2338,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	t_capture_ranges = capture_reads ? &reads : nullptr;
 	SrtWalkerAllowGpuFills(true);
 	const bool walked = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
+	diag_scope.Mark(1); // [diag] walker
 	snapshot.gpu_fills = SrtWalkerTakeGpuFills();
 	SrtWalkerAllowGpuFills(false);
 	if (!walked) {
@@ -2381,6 +2400,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		return SpecializationFail(fmt::format("indirect {} resource={} source={} candidates={}",
 		    kind, resource, source, candidates));
 	};
+	diag_scope.reads_size = reads.size();
 	diag_scope.Section(0);
 	if (diag_scope.on) diag_scope.g_diag_mat.buffers += program.info.buffers.size();
 	bool validate_buffer_keys = false;
