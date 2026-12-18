@@ -86,6 +86,12 @@ bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
 bool WalkedActive(const ResourcePlan& plan, uint32_t source);
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
+// Worker mode (split-pass pre-walks on worker threads): a load that would need the GPU thread (a
+// GPU-written page, a fault) completes as zero and marks the walk as failed instead.
+void SrtWalkerSetWorker(bool on);
+[[nodiscard]] bool SrtWalkerIsWorker();
+void SrtWalkerBail();
+[[nodiscard]] bool SrtWalkerBailed();
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

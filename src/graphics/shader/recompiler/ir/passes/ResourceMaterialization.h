@@ -64,10 +64,19 @@ std::vector<uint8_t> SaveResourcePlan(const ResourcePlan& plan);
 bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
+// An SRT walk done ahead on a worker thread (PrewalkSrt); MaterializeResources then skips its walk.
+// The plan's walk scratch keeps the results, so nothing else may walk the plan in between.
+struct SrtPrewalk {
+	std::vector<uint32_t>                      flat;
+	std::vector<std::pair<uint64_t, uint64_t>> reads; // the walk's captured loads
+	bool                                       ok = false;
+};
+bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out);
 // [diag] Time the sections of the following MaterializeResources calls on this thread.
 void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end = UINT32_MAX);
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
-                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
+                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                          const SrtPrewalk* prewalk = nullptr);
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);

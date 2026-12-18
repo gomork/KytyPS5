@@ -647,6 +647,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// needs no readback. Otherwise the load retries once its fault is handled, or
 			// reads zero.
 			uint32_t value = 0;
+			// A pre-walk on a worker thread cannot wait for the GPU thread (it waits for the workers):
+			// the walk fails and the GPU thread repeats it.
+			if (Libs::Graphics::ShaderRecompiler::IR::SrtWalkerIsWorker()) {
+				Libs::Graphics::ShaderRecompiler::IR::SrtWalkerBail();
+				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, 0u);
+				return true;
+			}
 			// A load whose value only fills flat slots: the renderer copies its GPU-written bytes on
 			// the GPU, so it completes as zero without waiting for them.
 			if (Libs::LibKernel::Memory::SrtGpuCopyCandidate(info->r10, sizeof(value)) &&

@@ -2316,8 +2316,21 @@ struct DiagMatScope {
 };
 } // namespace
 
+bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out) {
+	out.ok = false;
+	out.reads.clear();
+	if (!plan.resource_tracking_complete) return false;
+	SrtWalkerSetWorker(true);
+	const bool walked = WalkSrt(plan, runtime, out.flat, &out.reads);
+	const bool bailed = SrtWalkerBailed();
+	SrtWalkerSetWorker(false);
+	out.ok = walked && !bailed;
+	return out.ok;
+}
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
-                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                          const SrtPrewalk* prewalk) {
 	DiagMatScope diag_scope(g_diag_materialize_linked);
 	++g_materialize_pass; // Buffered pointer tables record their reads once per pass.
 	for (auto& keys: program.selector_keys) keys.resolved = false;
@@ -2336,11 +2349,21 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		~CaptureScope() { t_capture_ranges = saved; }
 	} capture_scope {t_capture_ranges};
 	t_capture_ranges = capture_reads ? &reads : nullptr;
-	SrtWalkerAllowGpuFills(true);
-	const bool walked = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
-	diag_scope.Mark(1); // [diag] walker
-	snapshot.gpu_fills = SrtWalkerTakeGpuFills();
-	SrtWalkerAllowGpuFills(false);
+	bool walked = false;
+	if (prewalk != nullptr && prewalk->ok) {
+		// Walked ahead on a worker thread: same plan, same runtime, no GPU-written loads.
+		snapshot.flattened_srt = prewalk->flat;
+		if (capture_reads) reads.insert(reads.end(), prewalk->reads.begin(), prewalk->reads.end());
+		snapshot.gpu_fills.clear();
+		walked = true;
+		diag_scope.Mark(1);
+	} else {
+		SrtWalkerAllowGpuFills(true);
+		walked = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
+		diag_scope.Mark(1); // [diag] walker
+		snapshot.gpu_fills = SrtWalkerTakeGpuFills();
+		SrtWalkerAllowGpuFills(false);
+	}
 	if (!walked) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));

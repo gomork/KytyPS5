@@ -616,6 +616,16 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 		m_split_prefetch = false;
 	};
 	if (cache.SplitPassCount() > 1u && cache.SplitPrefetchNeeded()) prefetch_from(1u);
+	// The passes' SRT walks, done ahead on worker threads (the GPU thread repeats any that failed).
+	if (cache.SplitPassCount() > 2u && PipelineCache::SplitPrewalkEnabled()) {
+		cache.SetSplitPrewalk(true);
+		for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
+			cache.SetSplitPass(pass);
+			dispatch_pass();
+		}
+		cache.SetSplitPrewalk(false);
+		cache.RunPrewalks();
+	}
 	for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
 		cache.SetSplitPass(pass);
 		g_diag_split_pass = pass;
@@ -694,7 +704,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 		}
 	}
-	m_context.GetImageHeap().BeginDraw();
+	if (!m_context.GetPipelineCache().SplitPrewalkActive()) m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
 	if (m_split_prefetch) {
 		m_context.GetPipelineCache().PrefetchComputePipeline(input_info);
@@ -945,7 +955,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
 	input_info.dispatch_thread_dimensions = thread_dimensions;
-	m_context.GetImageHeap().BeginDraw();
+	if (!m_context.GetPipelineCache().SplitPrewalkActive()) m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
 	if (m_split_prefetch) {
 		m_context.GetPipelineCache().PrefetchComputePipeline(input_info);

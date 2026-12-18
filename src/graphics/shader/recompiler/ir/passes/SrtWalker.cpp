@@ -1740,7 +1740,30 @@ void SrtWalkerSetDirtyTable(const void* regions, size_t words_offset) {
 	g_dirty_words_offset = words_offset;
 }
 
+namespace {
+thread_local bool t_walk_worker = false;
+thread_local bool t_walk_bail   = false;
+} // namespace
+
+void SrtWalkerSetWorker(bool on) {
+	t_walk_worker = on;
+	t_walk_bail   = false;
+}
+bool SrtWalkerIsWorker() {
+	return t_walk_worker;
+}
+void SrtWalkerBail() {
+	t_walk_bail = true;
+}
+bool SrtWalkerBailed() {
+	return t_walk_bail;
+}
+
 uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
+	if (t_walk_worker) {
+		t_walk_bail = true; // the GPU thread walks this one again
+		return 0;
+	}
 	static int64_t checked = 0;
 	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
 		checked           = now;

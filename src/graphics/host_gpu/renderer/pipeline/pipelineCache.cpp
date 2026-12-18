@@ -23,6 +23,9 @@
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
+#include <thread>
+#include <functional>
+#include <condition_variable>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -272,7 +275,8 @@ thread_local bool g_diag_in_split_pass = false;
 
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-                                                 ShaderRecompiler::IR::PushData::Window push_data) {
+                                                 ShaderRecompiler::IR::PushData::Window push_data,
+                                                 const ShaderRecompiler::IR::SrtPrewalk* prewalk) {
 	// A cached program whose resources no longer materialize (the game changed its tables) goes
 	// back through translation, which skips or recovers the dispatch like a first failure does.
 	uint32_t diag_caller_end = UINT32_MAX;
@@ -302,7 +306,8 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 			last   = now;
 		}
 	}
-	const bool materialized = ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization);
+	const bool materialized =
+	    ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization, prewalk);
 	ShaderRecompiler::IR::DiagMaterializeLinked(0u);
 	if (!materialized) {
 		static std::atomic<uint32_t> logged {0};
@@ -593,8 +598,24 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const auto diag_restore_start = std::chrono::steady_clock::now();
 			if (source_changed && cached.RestoreLinkedPlan()) source_changed = false;
 			m_split_diag.restore += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_restore_start).count();
+			if (m_split_prewalk) {
+				// Collecting pre-walks: this pass's walk is queued; it dispatches later as usual.
+				if (!source_changed && m_split_pass != 0u) {
+					auto& job     = m_prewalk_jobs.emplace_back();
+					job.program   = &cached;
+					job.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+					job.runtime   = runtime;
+				}
+				return nullptr;
+			}
+			// A pre-walk of this dispatch with the same user data replaces the walk.
+			const ShaderRecompiler::IR::SrtPrewalk* prewalk = nullptr;
+			if (!source_changed && m_split_pass != 0u && cached.prewalk_generation == m_split_generation &&
+			    cached.prewalk.ok && std::ranges::equal(cached.prewalk_user_data, runtime.user_data))
+				prewalk = &cached.prewalk;
+			cached.prewalk_generation = 0;
 			const auto diag_find_start = std::chrono::steady_clock::now();
-			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
+			if (!source_changed) module = cached.FindModule<true>(runtime, push_data, prewalk);
 			m_split_diag.find += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_find_start).count();
 			if (m_split_pass == 0u) {
 				m_split_diag.find0 += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_find_start).count();
@@ -605,6 +626,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		if (module != nullptr) return bind(*module);
 	}
+	if (m_split_prewalk) return nullptr; // nothing is translated while collecting pre-walks
 
 	options.shader_hash     = params.hash;
 	options.user_data       = user_data;
@@ -1638,6 +1660,107 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	CheckpointDriverCache();
 
 	return pipeline;
+}
+
+bool PipelineCache::SplitPrewalkEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SPLIT_PREWALK");
+		return value == nullptr || value[0] != '0';
+	}();
+	// [diag] Run-time A/B: the file C:/Dev/kyty_prewalk_off turns it off.
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = std::filesystem::exists("C:/Dev/kyty_prewalk_off");
+	}
+	return enabled && !off;
+}
+
+namespace {
+// Worker threads for split-pass pre-walks. The GPU thread queues a batch, works on it too and waits.
+class PrewalkPool {
+public:
+	PrewalkPool() {
+		const auto count = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 3, 1, 6);
+		for (int i = 0; i < count; ++i)
+			std::thread([this] { Work(); }).detach();
+	}
+	void Run(size_t count, const std::function<void(size_t)>& job) {
+		{
+			std::scoped_lock lock(m_mutex);
+			m_job   = &job;
+			m_count = count;
+			m_next.store(0);
+			m_done  = 0;
+			++m_epoch;
+		}
+		m_wake.notify_all();
+		Drain();
+		std::unique_lock lock(m_mutex);
+		m_finished.wait(lock, [this] { return m_done == m_count; });
+		m_job = nullptr;
+	}
+
+private:
+	void Drain() {
+		for (;;) {
+			const auto index = m_next.fetch_add(1);
+			if (index >= m_count) return;
+			(*m_job)(index);
+			std::scoped_lock lock(m_mutex);
+			if (++m_done == m_count) m_finished.notify_all();
+		}
+	}
+	void Work() {
+		uint64_t seen = 0;
+		for (;;) {
+			{
+				std::unique_lock lock(m_mutex);
+				m_wake.wait(lock, [&] { return m_epoch != seen && m_job != nullptr; });
+				seen = m_epoch;
+			}
+			Drain();
+		}
+	}
+	std::mutex                         m_mutex;
+	std::condition_variable            m_wake, m_finished;
+	const std::function<void(size_t)>* m_job   = nullptr;
+	size_t                             m_count = 0, m_done = 0;
+	std::atomic<size_t>                m_next {0};
+	uint64_t                           m_epoch = 0;
+};
+} // namespace
+
+void PipelineCache::RunPrewalks() {
+	if (m_prewalk_jobs.empty()) return;
+	static PrewalkPool pool;
+	// [diag] Pre-walks per 2 s, how many the GPU thread must repeat, and the time the batch took.
+	static uint64_t diag_jobs = 0, diag_failed = 0;
+	static double   diag_ms   = 0.0;
+	static auto     diag_last = std::chrono::steady_clock::now();
+	const auto      start     = std::chrono::steady_clock::now();
+	const auto      generation = m_split_generation;
+	const std::function<void(size_t)> job = [&](size_t index) {
+		auto& j = m_prewalk_jobs[index];
+		j.runtime.user_data = j.user_data;
+		ShaderRecompiler::IR::PrewalkSrt(j.program->resource_plan, j.runtime, j.program->prewalk);
+		j.program->prewalk_user_data = j.user_data;
+		j.program->prewalk_generation = generation;
+	};
+	pool.Run(m_prewalk_jobs.size(), job);
+	const auto now = std::chrono::steady_clock::now();
+	diag_ms += std::chrono::duration<double, std::milli>(now - start).count();
+	diag_jobs += m_prewalk_jobs.size();
+	for (const auto& j: m_prewalk_jobs) diag_failed += j.program->prewalk.ok ? 0u : 1u;
+	m_prewalk_jobs.clear();
+	if (now - diag_last > std::chrono::seconds(2)) {
+		std::fprintf(stderr, "[diag] split pre-walks 2s: %llu walks, %llu left to the GPU thread, %.1f ms waiting\n",
+		             (unsigned long long)diag_jobs, (unsigned long long)diag_failed, diag_ms);
+		diag_jobs = diag_failed = 0;
+		diag_ms   = 0.0;
+		diag_last = now;
+	}
 }
 
 bool PipelineCache::SplitPrefetchNeeded() const {

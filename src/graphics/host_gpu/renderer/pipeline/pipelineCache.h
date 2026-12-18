@@ -217,6 +217,12 @@ public:
 	// table runs once per linked function (see ShaderSource::split_target). The renderer starts
 	// at pass 0; GetComputeProgram for pass 0 records the passes that follow.
 	void     BeginSplitDispatch() { m_split_pass = 0; m_split_targets.clear(); ++m_split_generation; }
+	// Split-pass pre-walks: while collecting, program lookups of passes 1..N queue their SRT walk and
+	// return no program; RunPrewalks then walks them on worker threads.
+	void SetSplitPrewalk(bool on) { m_split_prewalk = on; }
+	[[nodiscard]] bool SplitPrewalkActive() const { return m_split_prewalk; }
+	void RunPrewalks();
+	[[nodiscard]] static bool SplitPrewalkEnabled();
 	void     SetSplitPass(uint32_t pass) { m_split_pass = pass; }
 	[[nodiscard]] uint32_t SplitPassCount() const { return 1u + static_cast<uint32_t>(m_split_targets.size()); }
 	[[nodiscard]] const std::vector<uint64_t>& SplitTargets() const { return m_split_targets; }
@@ -259,6 +265,10 @@ private:
 		// instead of translating the whole linked program again.
 		std::vector<std::pair<std::vector<uint32_t>, ShaderRecompiler::IR::ResourcePlan>> linked_plans;
 		std::vector<uint32_t> active_plan_code; // Linked function code of resource_plan.
+		// Split passes: the SRT walk done ahead on a worker thread for this dispatch and user data.
+		ShaderRecompiler::IR::SrtPrewalk prewalk;
+		std::vector<uint32_t>            prewalk_user_data;
+		uint64_t                         prewalk_generation = 0;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		void RememberLinkedPlan();
@@ -266,7 +276,8 @@ private:
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
-		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		                         ShaderRecompiler::IR::PushData::Window  push_data,
+		                         const ShaderRecompiler::IR::SrtPrewalk* prewalk = nullptr);
 	};
 
 	struct ProgramKey {
@@ -298,6 +309,13 @@ private:
 	ProgramKey                             m_lookup_key;
 	uint32_t                               m_split_pass = 0;
 	uint64_t                               m_split_generation = 0; // Counts compute dispatches.
+	bool                                   m_split_prewalk    = false;
+	struct PrewalkJob {
+		Program*                         program = nullptr;
+		std::vector<uint32_t>            user_data;
+		ShaderRecompiler::IR::SrtRuntime runtime;
+	};
+	std::vector<PrewalkJob> m_prewalk_jobs;
 	std::vector<uint64_t>                  m_split_targets;
 	uint64_t                               m_split_hash = 0; // Shader of the split dispatch.
 	std::set<std::pair<uint64_t, uint64_t>> m_split_ready;   // (shader, target) passes dispatched before.
