@@ -888,6 +888,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	ResetBindings();
 }
 
+extern uint64_t g_diag_span_program; // [diag] descriptors.cpp
 void DiagBindingsNear(uint64_t address, uint64_t size); // [diag] descriptors.cpp
 
 void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
@@ -957,6 +958,40 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	input_info.dispatch_thread_dimensions = thread_dimensions;
 	if (!m_context.GetPipelineCache().SplitPrewalkActive()) m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	{
+		// [diag] Indirect dispatches of the program at KYTY_DIAG_DUMP_HASH: args address, the args as the GPU
+		// holds them (read back), and the recent bindings that wrote them. Absurd sizes are logged always
+		// and skipped (diagnostic only: they hang the GPU).
+		static const uint64_t dump_hash = [] {
+			const char* value = std::getenv("KYTY_DIAG_DUMP_HASH");
+			return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+		}();
+		if (dump_hash != 0u && input_info.stage.module != nullptr &&
+		    input_info.stage.module->info.shader_hash == dump_hash && !m_context.GetPipelineCache().SplitPrewalkActive()) {
+			static uint64_t checked = 0, logged = 0;
+			auto&                       cache = m_context.GetBufferCache();
+			vk::DispatchIndirectCommand gpu {};
+			const bool read = cache.DiagReadGpuBuffer(args_addr, sizeof(gpu), &gpu);
+			const double groups = double(gpu.x) * double(gpu.y) * double(gpu.z);
+			const bool absurd = read && groups > (thread_dimensions ? 1.7e10 : 6.7e7);
+			if (absurd || (++checked % 200u) == 1u || logged < 16u) {
+				++logged;
+				std::fprintf(stderr, "[diag] %sindirect 0x%016llx #%llu args at 0x%llx: GPU (%u, %u, %u)%s mode %s\n",
+				             absurd ? "ABSURD " : "", static_cast<unsigned long long>(dump_hash),
+				             static_cast<unsigned long long>(checked), static_cast<unsigned long long>(args_addr), gpu.x,
+				             gpu.y, gpu.z, read ? "" : " (unreadable)", thread_dimensions ? "threads" : "groups");
+				if (absurd || logged <= 4u) {
+					cache.DiagDescribe(args_addr, sizeof(gpu));
+					DiagBindingsNear(args_addr, sizeof(gpu));
+				}
+				std::fflush(stderr);
+			}
+			if (absurd) {
+				ResetBindings();
+				return;
+			}
+		}
+	}
 	if (m_split_prefetch) {
 		m_context.GetPipelineCache().PrefetchComputePipeline(input_info);
 		return;
@@ -980,6 +1015,20 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
+	if (g_diag_span_program != 0u && g_diag_span_program == input_info.stage.module->info.shader_hash) {
+		// [diag] A dispatch that bound a hole-spanning pool window: its arguments as the GPU holds them.
+		g_diag_span_program = 0;
+		static uint32_t logged = 0;
+		vk::DispatchIndirectCommand gpu {};
+		if (logged < 40u && m_context.GetBufferCache().DiagReadGpuBuffer(args_addr, sizeof(gpu), &gpu)) {
+			++logged;
+			std::fprintf(stderr, "[diag]   its indirect args at 0x%llx: GPU (%u, %u, %u) %s, workgroup %u x %u x %u\n",
+			             static_cast<unsigned long long>(args_addr), gpu.x, gpu.y, gpu.z,
+			             thread_dimensions ? "threads" : "groups", input_info.threads_num[0], input_info.threads_num[1],
+			             input_info.threads_num[2]);
+			std::fflush(stderr);
+		}
+	}
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
@@ -1011,6 +1060,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		}
 		const uint32_t group_size[3] = {input_info.threads_num[0], input_info.threads_num[1],
 		                                input_info.threads_num[2]};
+		m_diag_thread_dims_tag = cs_regs.cs_regs.data_addr;
 		args_offset = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size);
 		args_buffer = m_thread_dims_ring.get();
 	}
@@ -1042,7 +1092,7 @@ uint64_t RenderExecutor::RecordThreadDimsConversion(vk::CommandBuffer command, u
 	constexpr uint32_t Slots = 4096u;
 	auto&              graphics = m_context.GetGraphics();
 	if (m_thread_dims_pipeline == nullptr) {
-		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 32u};
+		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 48u};
 		vk::PipelineLayoutCreateInfo layout_info {};
 		layout_info.pushConstantRangeCount = 1;
 		layout_info.pPushConstantRanges    = &push;
@@ -1063,12 +1113,43 @@ uint64_t RenderExecutor::RecordThreadDimsConversion(vk::CommandBuffer command, u
 	before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader, {}, 1,
 	                        &before, 0, nullptr, 0, nullptr);
+	// [diag] KYTY_DIAG_THREADS_GUARD=1: sizes over 2^26 workgroups run as empty dispatches and are
+	// reported with their thread counts and argument address (diagnostic, not a fix: they hang the GPU).
+	static const bool guard = [] {
+		const char* value = std::getenv("KYTY_DIAG_THREADS_GUARD");
+		return value != nullptr && value[0] == '1';
+	}();
+	static std::unique_ptr<Buffer> report;
+	static uint32_t                reported = 0;
+	if (guard && report == nullptr) {
+		report = std::make_unique<Buffer>(graphics, m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
+		                                  vk::BufferUsageFlagBits::eStorageBuffer |
+		                                      vk::BufferUsageFlagBits::eShaderDeviceAddress |
+		                                      vk::BufferUsageFlagBits::eTransferDst,
+		                                  32u + 64u * 32u);
+		std::memset(report->Mapped().data(), 0, report->Mapped().size());
+	}
+	if (guard) {
+		const auto* words = reinterpret_cast<const volatile uint32_t*>(report->Mapped().data());
+		const auto  count = words[0];
+		for (; reported < count && reported < 64u; ++reported) {
+			const volatile uint32_t* e = words + 8u + reported * 8u;
+			std::fprintf(stderr, "[diag] ABSURD thread-dims dispatch #%u: threads (%u, %u, %u) read at 0x%llx, cs 0x%llx\n",
+			             reported + 1u, e[2], e[3], e[4],
+			             static_cast<unsigned long long>(uint64_t {e[0]} | uint64_t {e[1]} << 32u),
+			             static_cast<unsigned long long>(uint64_t {e[5]} | uint64_t {e[6]} << 32u));
+			std::fflush(stderr);
+		}
+	}
 	struct {
 		uint64_t threads;
 		uint64_t groups;
 		uint32_t size[4];
+		uint64_t report;
+		uint64_t tag;
 	} parameters {threads_address, m_thread_dims_ring->BufferDeviceAddress() + offset,
-	              {group_size[0], group_size[1], group_size[2], 0u}};
+	              {group_size[0], group_size[1], group_size[2], guard ? (1u << 26u) : 0u},
+	              guard ? report->BufferDeviceAddress() : 0u, m_diag_thread_dims_tag};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_thread_dims_pipeline);
 	command.pushConstants(m_thread_dims_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
 	command.dispatch(1, 1, 1);

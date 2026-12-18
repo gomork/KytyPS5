@@ -3,6 +3,7 @@
 // invocation turns them into workgroup counts for vkCmdDispatchIndirect, on the GPU timeline, so the
 // CPU never has to read GPU-written arguments.
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
@@ -12,17 +13,48 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Thr
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Groups {
 	uint count[3];
 };
+// [diag] Absurd sizes (more workgroups than `limit`): events counted in `count`, the first ones
+// recorded as {threads address lo, hi, threads x, y, z, dispatch tag lo, hi, 0}.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Report {
+	uint count;
+	uint pad[7];
+	uint events[];
+};
 
 layout(push_constant, std430) uniform Parameters {
 	Threads threads;
 	Groups  groups;
-	uvec4   group_size; // xyz used
+	uvec4   group_size; // xyz used, w = workgroup limit for the diagnostic (0 = off)
+	Report  report;
+	uint64_t tag;
 } p;
 
 void main() {
+	uint groups[3];
+	float total = 1.0;
 	for (int axis = 0; axis < 3; ++axis) {
 		const uint threads = p.threads.count[axis];
 		const uint size    = max(p.group_size[axis], 1u);
-		p.groups.count[axis] = threads / size + ((threads % size) != 0u ? 1u : 0u);
+		groups[axis]       = threads / size + ((threads % size) != 0u ? 1u : 0u);
+		total *= float(groups[axis]);
 	}
+	if (p.group_size.w != 0u && total > float(p.group_size.w)) {
+		const uint index = atomicAdd(p.report.count, 1u);
+		if (index < 64u) {
+			const uint64_t address = uint64_t(p.threads);
+			const uint     base    = index * 8u;
+			p.report.events[base + 0u] = uint(address);
+			p.report.events[base + 1u] = uint(address >> 32u);
+			p.report.events[base + 2u] = p.threads.count[0];
+			p.report.events[base + 3u] = p.threads.count[1];
+			p.report.events[base + 4u] = p.threads.count[2];
+			p.report.events[base + 5u] = uint(p.tag);
+			p.report.events[base + 6u] = uint(p.tag >> 32u);
+			p.report.events[base + 7u] = 0u;
+		}
+		groups[0] = 0u;
+		groups[1] = 0u;
+		groups[2] = 0u;
+	}
+	for (int axis = 0; axis < 3; ++axis) p.groups.count[axis] = groups[axis];
 }

@@ -117,6 +117,10 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+// [diag] Program that bound a descriptor spanning sparse holes beyond 8 GB (renderCompute.cpp reports
+// that dispatch's indirect arguments).
+uint64_t g_diag_span_program = 0;
+
 // [diag] last program that prepared bindings, for the reset report.
 static uint64_t g_diag_last_bind_program = 0;
 
@@ -955,12 +959,14 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 					size = std::min(spanned, limit);
 				} else {
 					size = Libs::LibKernel::Memory::ClampRangeSize(address, size, false);
+					g_diag_span_program = program.shader_hash; // [diag] the dispatch reports its indirect args
 					static uint32_t logged = 0;
-					if (logged++ < 10u)
+					if (logged++ < 40u)
 						std::fprintf(stderr, "[diag] buffer 0x%llx: descriptor span across holes 0x%llx too large, "
-						             "contiguous 0x%llx bound\n",
+						             "contiguous 0x%llx bound (program 0x%016llx, buffer %u, written %d)\n",
 						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(spanned),
-						             static_cast<unsigned long long>(size));
+						             static_cast<unsigned long long>(size), static_cast<unsigned long long>(program.shader_hash),
+						             resource, program.info.buffers[resource].written ? 1 : 0);
 				}
 			}
 			source = {address, size, cache.FindBuffer(address, size)};

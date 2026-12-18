@@ -244,6 +244,7 @@ private:
 	vk::Pipeline                          m_thread_dims_pipeline   = nullptr;
 	std::unique_ptr<Buffer>               m_thread_dims_ring;
 	uint32_t                              m_thread_dims_next       = 0;
+	uint64_t                              m_diag_thread_dims_tag   = 0; // [diag] CS address of the conversion
 	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in
 	// m_thread_dims_ring.
 	uint64_t RecordThreadDimsConversion(vk::CommandBuffer command, uint64_t threads_address,
