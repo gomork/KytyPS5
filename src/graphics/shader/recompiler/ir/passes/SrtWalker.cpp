@@ -1,3 +1,5 @@
+#include <fmt/format.h>
+#include <intrin.h>
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include "common/abi.h"
@@ -1625,9 +1627,48 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	t_running_walker = plan.srt_code.get();
+	const auto diag_start = __rdtsc();
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
 	                                                     plan.srt_scratch.data(), runtime.shader_base);
 	t_running_walker = nullptr;
+	{
+		// [diag] Walker cost by plan: walks, TSC ticks, code bytes, flat reads, captured loads.
+		struct Entry {
+			uint64_t walks = 0, ticks = 0, loads = 0;
+			size_t   code = 0, flat = 0;
+		};
+		static thread_local std::unordered_map<const ResourcePlan*, Entry> by_plan;
+		static thread_local uint64_t last = __rdtsc();
+		static thread_local uint64_t total_walks = 0, total_ticks = 0;
+		const auto now = __rdtsc();
+		auto& e = by_plan[&plan];
+		e.walks++;
+		e.ticks += now - diag_start;
+		e.code  = plan.srt_code->getSize();
+		e.flat  = plan.srt_reads.size();
+		if (end != nullptr) e.loads += static_cast<uint64_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+		total_walks++;
+		total_ticks += now - diag_start;
+		constexpr uint64_t TicksPerSecond = 4'700'000'000ull; // 9800X3D TSC ~4.7 GHz (approximate)
+		if (now - last > 2u * TicksPerSecond) {
+			std::vector<std::pair<uint64_t, const ResourcePlan*>> top;
+			for (const auto& [key, entry]: by_plan) top.emplace_back(entry.ticks, key);
+			std::sort(top.begin(), top.end(), std::greater<>());
+			std::string text;
+			for (size_t i = 0; i < top.size() && i < 6u; ++i) {
+				const auto& t = by_plan[top[i].second];
+				text += fmt::format(" [{:.1f}ms {}x code {}B flat {} loads/walk {}]",
+				                    static_cast<double>(t.ticks) / (TicksPerSecond / 1000u), t.walks, t.code, t.flat,
+				                    t.loads / std::max<uint64_t>(t.walks, 1u));
+			}
+			std::fprintf(stderr, "[diag] srt walks 2s: %llu walks %.1f ms on this thread (%zu plans); top:%s\n",
+			             static_cast<unsigned long long>(total_walks),
+			             static_cast<double>(total_ticks) / (TicksPerSecond / 1000u), by_plan.size(), text.c_str());
+			by_plan.clear();
+			total_walks = total_ticks = 0;
+			last = now;
+		}
+	}
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.

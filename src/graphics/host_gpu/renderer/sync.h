@@ -15,7 +15,13 @@ namespace Sync {
 
 [[nodiscard]] bool     ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency,
                                            uint64_t& value);
+// The guest's GPU reference clock (100 MHz): the host CPU clock, as the game's CPU-side timing expects.
 [[nodiscard]] uint64_t ReadReferenceClock();
+[[nodiscard]] uint64_t ReadHostReferenceClock();
+// Reference clock minus the host GPU's device clock, in 100 MHz ticks (CommandScheduler measures it);
+// shaders add it to S_MEMREALTIME so their timestamps compare with the reference clock's.
+void SetShaderClockOffset(int64_t offset);
+[[nodiscard]] int64_t ShaderClockOffset();
 
 [[nodiscard]] uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index,
                                            int flip_mode, int64_t flip_arg);

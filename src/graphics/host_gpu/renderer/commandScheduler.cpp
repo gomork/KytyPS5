@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/sync.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <deque>
 #include <mutex>
@@ -76,6 +78,206 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 		f.last_end      = std::max(f.last_end, data[2]);
 		f.buffers++;
 	}
+}
+
+// Epoch of shader clocks. Shaders' S_MEMREALTIME reads the host GPU's device clock (100 MHz), while
+// RELEASE_MEM/COPY_DATA reference-clock values come from the CPU clock; their epochs differ, so a
+// deadline the game derives from a CPU-side timestamp looked far in the future to a shader (Wolverine's
+// frame pacer CS 0x46a9dd4051711346 then spun its whole cap, 8-33 ms per frame). Moving the reference
+// clock to the GPU epoch instead stalled the level load (CPU-side code relates it to CPU time), so
+// shaders add the offset (shader data, Bindings::clock_offset_dword). Every
+// command buffer starts with a timestamp; the reference clock just before its submission minus that
+// timestamp is a lower bound of (reference - GPU clock), within microseconds when the GPU was idle. The
+// offset is the maximum over the last 30 s, which follows drift. KYTY_CLOCK_SYNC=0 turns it off.
+struct ClockSync {
+	vk::Device                                    device;
+	vk::QueryPool                                 pool;
+	double                                        ticks_per_timestamp = 1.0; // 100 MHz ticks per GPU tick
+	static constexpr uint32_t                     Slots               = 256;
+	uint32_t                                      next                = 0;
+	struct Pending {
+		uint32_t                   slot = 0;
+		uint64_t                   host = 0; // host reference clock at submission
+		uint64_t                   tick = 0; // timeline tick of the submission
+		const MasterSemaphore*     master = nullptr;
+	};
+	std::deque<Pending>                           pending;
+	std::unordered_map<VkCommandBuffer, uint32_t> open;
+	static constexpr uint32_t                     Windows = 15; // of 2 s
+	std::array<int64_t, Windows>                  window_max {};
+	std::array<bool, Windows>                     window_set {};
+	uint32_t                                      window  = 0;
+	std::chrono::steady_clock::time_point         started = std::chrono::steady_clock::now();
+	bool                                          logged  = false;
+	int64_t                                       last_gpu = 0; // newest timestamp accepted
+};
+std::mutex g_clock_mutex;
+ClockSync* g_clock = nullptr;
+
+bool ClockSyncOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CLOCK_SYNC");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+
+void ClockSyncCollect(ClockSync& c) {
+	bool changed = false;
+	while (!c.pending.empty()) {
+		const auto [slot, host, tick, master] = c.pending.front();
+		// Before its submission completes, the slot may still hold its previous use's timestamp.
+		if (!master->IsFree(tick)) break;
+		std::array<uint64_t, 2> data {}; // timestamp, availability
+		const auto result = c.device.getQueryPoolResults(c.pool, slot, 1u, sizeof(data), data.data(), sizeof(data),
+		                                                 vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+		if ((result != vk::Result::eSuccess && result != vk::Result::eNotReady) || data[1] == 0u) break;
+		c.pending.pop_front();
+		const auto gpu    = static_cast<int64_t>(static_cast<double>(data[0]) * c.ticks_per_timestamp);
+		const auto sample = static_cast<int64_t>(host) - gpu;
+		// Buffers run in submission order, so timestamps only grow; an older value is a recycled slot read
+		// before its reset ran. A sample over 1 s from the calibration is not drift either.
+		if (gpu <= c.last_gpu || std::llabs(sample - Sync::ShaderClockOffset()) > 100'000'000) continue;
+		c.last_gpu = gpu;
+		const auto now    = std::chrono::steady_clock::now();
+		const auto window =
+		    static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(now - c.started).count() / 2);
+		while (c.window != window) {
+			c.window++;
+			c.window_set[c.window % ClockSync::Windows] = false;
+		}
+		auto& window_max = c.window_max[window % ClockSync::Windows];
+		auto& window_set = c.window_set[window % ClockSync::Windows];
+		if (!window_set || sample > window_max) {
+			window_max = sample;
+			window_set = true;
+			changed    = true;
+		}
+	}
+	if (!changed) return;
+	// Only once the window ring is full: before that the calibration (ClockSyncCalibrate) stands.
+	if (c.window + 1u < ClockSync::Windows) return;
+	int64_t offset = INT64_MIN;
+	for (uint32_t i = 0; i < ClockSync::Windows; ++i)
+		if (c.window_set[i]) offset = std::max(offset, c.window_max[i]);
+	const auto previous = Sync::ShaderClockOffset();
+	Sync::SetShaderClockOffset(offset);
+	if (!c.logged || std::llabs(offset - previous) > 100'000) {
+		c.logged = true;
+		std::fprintf(stderr, "[clock] reference clock offset now %lld ticks (%+.3f ms)\n", static_cast<long long>(offset),
+		             static_cast<double>(offset - previous) / 1e5);
+	}
+}
+
+void ClockSyncBegin(GraphicContext& graphics, vk::CommandBuffer buffer) {
+	if (!ClockSyncOn()) return;
+	std::lock_guard lock(g_clock_mutex);
+	if (g_clock == nullptr) {
+		const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
+		auto*       c      = new ClockSync;
+		c->device          = graphics.device;
+		// timestampPeriod nanoseconds per GPU tick; the reference clock ticks every 10 ns.
+		c->ticks_per_timestamp = static_cast<double>(limits.timestampPeriod) / 10.0;
+		vk::QueryPoolCreateInfo info {};
+		info.queryType  = vk::QueryType::eTimestamp;
+		info.queryCount = ClockSync::Slots;
+		if (c->device.createQueryPool(&info, nullptr, &c->pool) != vk::Result::eSuccess) {
+			delete c;
+			return;
+		}
+		g_clock = c;
+	}
+	auto& c = *g_clock;
+	ClockSyncCollect(c);
+	if (c.pending.size() + c.open.size() >= ClockSync::Slots - 1u) return; // GPU far behind: skip this one
+	const auto slot = c.next++ % ClockSync::Slots;
+	buffer.resetQueryPool(c.pool, slot, 1u);
+	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, c.pool, slot);
+	c.open[static_cast<VkCommandBuffer>(buffer)] = slot;
+}
+
+// Right before vkQueueSubmit (under the queue lock).
+void ClockSyncSubmit(vk::CommandBuffer buffer, const MasterSemaphore& master, uint64_t tick) {
+	if (!ClockSyncOn()) return;
+	std::lock_guard lock(g_clock_mutex);
+	if (g_clock == nullptr) return;
+	auto& c  = *g_clock;
+	auto  it = c.open.find(static_cast<VkCommandBuffer>(buffer));
+	if (it == c.open.end()) return;
+	c.pending.push_back({it->second, Sync::ReadHostReferenceClock(), tick, &master});
+	c.open.erase(it);
+}
+
+// Measured once before the guest sees any reference-clock value, so the clock never jumps: a few
+// one-time command buffers that only write a timestamp, each bracketed by host reference-clock reads.
+// The narrowest bracket gives the offset to within its width (microseconds on an idle GPU).
+void ClockSyncCalibrate(GraphicContext& graphics) {
+	if (!ClockSyncOn()) return;
+	const auto device = graphics.device;
+	vk::CommandPoolCreateInfo pool_info {};
+	pool_info.queueFamilyIndex = graphics.queue_family;
+	vk::CommandPool pool;
+	if (device.createCommandPool(&pool_info, nullptr, &pool) != vk::Result::eSuccess) return;
+	vk::QueryPoolCreateInfo query_info {};
+	query_info.queryType  = vk::QueryType::eTimestamp;
+	query_info.queryCount = 1;
+	vk::QueryPool queries;
+	if (device.createQueryPool(&query_info, nullptr, &queries) != vk::Result::eSuccess) {
+		device.destroyCommandPool(pool);
+		return;
+	}
+	vk::CommandBufferAllocateInfo alloc {};
+	alloc.commandPool        = pool;
+	alloc.level              = vk::CommandBufferLevel::ePrimary;
+	alloc.commandBufferCount = 1;
+	vk::CommandBuffer buffer;
+	vk::Fence         fence;
+	vk::FenceCreateInfo fence_info {};
+	const double ticks_per_timestamp = static_cast<double>(graphics.GetPhysicalDeviceProperties().limits.timestampPeriod) / 10.0;
+	bool         have  = false;
+	int64_t      best  = 0;
+	uint64_t     width = UINT64_MAX;
+	if (device.allocateCommandBuffers(&alloc, &buffer) == vk::Result::eSuccess &&
+	    device.createFence(&fence_info, nullptr, &fence) == vk::Result::eSuccess) {
+		for (int attempt = 0; attempt < 8; ++attempt) {
+			vk::CommandBufferBeginInfo begin {};
+			begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+			if (buffer.begin(&begin) != vk::Result::eSuccess) break;
+			buffer.resetQueryPool(queries, 0, 1);
+			buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, queries, 0);
+			if (buffer.end() != vk::Result::eSuccess) break;
+			vk::SubmitInfo submit {};
+			submit.commandBufferCount = 1;
+			submit.pCommandBuffers    = &buffer;
+			uint64_t before = 0;
+			{
+				Common::LockGuard lock(graphics.queue_mutex);
+				before = Sync::ReadHostReferenceClock();
+				if (graphics.queue.submit(1, &submit, fence) != vk::Result::eSuccess) break;
+			}
+			if (device.waitForFences(1, &fence, VK_TRUE, 1'000'000'000ull) != vk::Result::eSuccess) break;
+			const auto after = Sync::ReadHostReferenceClock();
+			std::array<uint64_t, 2> data {};
+			if (device.getQueryPoolResults(queries, 0, 1, sizeof(data), data.data(), sizeof(data),
+			                               vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability) ==
+			        vk::Result::eSuccess && data[1] != 0u && after - before < width) {
+				const auto gpu = static_cast<int64_t>(static_cast<double>(data[0]) * ticks_per_timestamp);
+				width          = after - before;
+				// The timestamp lies within [before, after]: the midpoint errs by at most half the width.
+				best = static_cast<int64_t>(before + (after - before) / 2u) - gpu;
+				have = true;
+			}
+			(void)device.resetFences(1, &fence);
+			(void)device.resetCommandPool(pool, {});
+		}
+	}
+	if (fence) device.destroyFence(fence);
+	device.destroyQueryPool(queries);
+	device.destroyCommandPool(pool);
+	if (!have) return;
+	Sync::SetShaderClockOffset(best);
+	std::fprintf(stderr, "[clock] calibrated: reference clock minus GPU device clock %lld ticks (%.3f s), +-%.1f us\n",
+	             static_cast<long long>(best), static_cast<double>(best) / 1e8, static_cast<double>(width) / 200.0);
 }
 
 void DiagFrameBegin(GraphicContext& graphics, vk::CommandBuffer buffer) {
@@ -214,7 +416,9 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	ClockSyncCalibrate(graphics);
+}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
@@ -434,6 +638,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
 	DiagFrameBegin(m_graphics, m_command.m_buffer);
+	ClockSyncBegin(m_graphics, m_command.m_buffer);
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -603,6 +808,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
+		ClockSyncSubmit(buffer, m_master, tick);
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);

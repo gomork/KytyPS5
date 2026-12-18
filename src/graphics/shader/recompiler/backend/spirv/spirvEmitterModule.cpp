@@ -270,6 +270,10 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	if (info.uses_realtime_clock) {
+		bindings.clock_offset_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u;
+	}
 	if (std::ranges::any_of(info.buffers, [](const auto& buffer) {
 		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
 	    })) {

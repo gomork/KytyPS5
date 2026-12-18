@@ -1,4 +1,7 @@
 #include "common/assert.h"
+#include <algorithm>
+#include <functional>
+#include <unordered_map>
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -394,6 +397,8 @@ struct DiagGpuTimer {
 	uint32_t                                next      = 0;
 	std::array<int8_t, Pairs>               kinds {};
 	std::array<double, 3>                   ms {}; // material passes, other compute, draws
+	std::array<uint64_t, Pairs>             hashes {}; // program of each pair (other compute)
+	std::unordered_map<uint64_t, std::pair<double, uint64_t>> by_program; // other compute: ms, count
 	std::array<uint64_t, 3>                 count {};
 	// Material passes by GPU time: < 0.02, 0.05, 0.1, 0.2, 0.5, 1 ms, and longer.
 	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
@@ -422,6 +427,11 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 		const double ms = static_cast<double>(data[2] - data[0]) * t.period_ns / 1e6;
 		t.ms[t.kinds[pair]] += ms;
 		t.count[t.kinds[pair]]++;
+		if (t.kinds[pair] == 1) {
+			auto& entry = t.by_program[t.hashes[pair]];
+			entry.first += ms;
+			entry.second++;
+		}
 		if (t.kinds[pair] == 0 && g_diag_pair_pass[pair].first % 50u == 0u && g_diag_pair_pass[pair].first != 0u) {
 			std::fprintf(stderr, "[diag] split %u pass %u: %.3f ms\n", g_diag_pair_pass[pair].first,
 			             g_diag_pair_pass[pair].second, ms);
@@ -439,7 +449,7 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 	return true;
 }
 
-int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind) {
+int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind, uint64_t hash = 0) {
 	// Draws record inside render passes, where a command-buffer reset is not allowed: their queries are
 	// reset from the host, so without that feature draws are not timed. Dispatches reset in the buffer.
 	const bool host_reset = context.GetGraphics().host_query_reset_enabled;
@@ -468,6 +478,7 @@ int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind
 	}
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t.pool, pair * 2u);
 	t.kinds[pair] = static_cast<int8_t>(kind);
+	t.hashes[pair] = hash;
 	g_diag_pair_pass[pair] = {g_diag_split_id, g_diag_split_pass};
 	const auto now = std::chrono::steady_clock::now();
 	if (now - t.last > std::chrono::seconds(2)) {
@@ -482,6 +493,15 @@ int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind
 		for (size_t b = 0; b < t.bucket_count.size(); ++b)
 			buckets += fmt::format(" {}ms:{}/{:.0f}ms", names[b], t.bucket_count[b], t.bucket_ms[b]);
 		std::fprintf(stderr, "[diag] material pass times (count/total over %.1f s):%s\n", seconds, buckets.c_str());
+		std::vector<std::pair<double, uint64_t>> top;
+		for (const auto& [hash, entry]: t.by_program) top.emplace_back(entry.first, hash);
+		std::sort(top.begin(), top.end(), std::greater<>());
+		std::string programs;
+		for (size_t i = 0; i < top.size() && i < 12u; ++i)
+			programs += fmt::format(" 0x{:016x}:{:.0f}ms/{}x", top[i].second, top[i].first / seconds,
+			                        t.by_program[top[i].second].second);
+		std::fprintf(stderr, "[diag] other compute by program (ms/s, dispatches over %.1f s):%s\n", seconds, programs.c_str());
+		t.by_program.clear();
 		t.ms    = {};
 		t.count = {};
 		t.bucket_count = {};
@@ -827,7 +847,21 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 			}
 		}
 	} else {
-		const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0);
+		const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0,
+		                                         input_info.stage.module->info.shader_hash);
+		{
+			// [diag] Workgroups of the program named by KYTY_DIAG_DUMP_HASH (first 8 dispatches).
+			static const uint64_t dump_hash = [] {
+				const char* value = std::getenv("KYTY_DIAG_DUMP_HASH");
+				return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+			}();
+			static uint32_t logged = 0;
+			if (dump_hash != 0u && input_info.stage.module->info.shader_hash == dump_hash && logged++ < 8u)
+				std::fprintf(stderr, "[diag] dispatch 0x%016llx: groups %u x %u x %u, threads %u x %u x %u, wave %u, lds %u dw, scratch %u dw\n",
+				             static_cast<unsigned long long>(dump_hash), thread_group_x, thread_group_y, thread_group_z,
+				             input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2],
+				             input_info.wave_size, input_info.lds_size_dwords, input_info.scratch_size_dwords);
+		}
 		const auto crumb = DiagBreadcrumbBegin(vk_buffer, 1u, input_info.stage.module->info.shader_hash,
 		                                       (uint64_t {g_diag_split_id} << 32u | g_diag_split_pass), thread_group_x, thread_group_y, thread_group_z);
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
@@ -929,7 +963,8 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0);
+	const int diag_timer = DiagGpuTimerBegin(m_context, vk_buffer, input_info.stage.module->function_code.empty() ? 1 : 0,
+		                                         input_info.stage.module->info.shader_hash);
 	const auto crumb = DiagBreadcrumbBegin(vk_buffer, 2u, input_info.stage.module->info.shader_hash, (uint64_t {g_diag_split_id} << 32u | g_diag_split_pass),
 	                                       0u, 0u, 0u);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);

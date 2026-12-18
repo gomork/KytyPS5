@@ -1062,7 +1062,7 @@ uint32_t EmitGetShaderBase(ValueEmitContext& ctx) {
 	return ctx.Def(IR::Value(uint64_t {0}));
 }
 
-uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
+static uint32_t EmitDeviceClock100MHz(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state  = ctx.state;
 	const auto period = state.profile.device_clock_period_ps;
 	if (period == 0u) {
@@ -1084,6 +1084,18 @@ uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto magic   = ConstantU64(state, ~uint64_t {0} / divisor + 1u);
 	const auto product = Binary(state, spv::OpUMulExtended, pair, clock, magic);
 	return EmitNative<spv::OpCompositeExtract, IR::Type::U64>(state, product, 1u);
+}
+
+// The guest reference clock: RELEASE_MEM/COPY_DATA timestamps come from the CPU clock, so a shader that
+// compares S_MEMREALTIME with one (Wolverine's frame pacer) needs the device clock moved to that epoch;
+// the host writes the measured offset into shader data.
+uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	const auto clock = EmitDeviceClock100MHz(ctx, inst);
+	const auto dword = state.program.bindings.clock_offset_dword;
+	if (dword == IR::PushData::NoStart) return clock;
+	const auto offset = PackU64(state, EmitShaderDataDwordLoad(state, dword), EmitShaderDataDwordLoad(state, dword + 1u));
+	return Binary(state, spv::OpIAdd, TypeU64(state), clock, offset);
 }
 
 void EmitUnreachable(ValueEmitContext& ctx, const IR::Inst& inst) {

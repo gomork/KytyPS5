@@ -10,6 +10,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_defs.h"
+#include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -914,15 +915,35 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				const auto  limit =
 				    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
 				    (graphics.StorageMinAlignment() - 1);
-				size = Libs::LibKernel::Memory::ClampRangeSize(
+				size = Libs::LibKernel::Memory::TryClampRangeSize(
 				    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
+				if (size == 0) {
+					// Garbage descriptor whose base is not mapped (Wolverine level load: 0x8be5361e8be0).
+					static uint32_t logged = 0;
+					if (logged++ < 10u)
+						std::fprintf(stderr, "[diag] buffer 0x%llx (sentinel size): base not mapped, bound as null (program 0x%016llx)\n",
+						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(program.shader_hash));
+					source = {};
+					continue;
+				}
 			} else if (size >= (uint64_t {1} << 30u)) {
 				//  PPSA18026
 				// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
 				// in pieces, so they end at their last committed range. A span across holes larger
 				// than any host buffer can be (Wolverine level load: 90 GB) ends at the first hole.
 				constexpr uint64_t MaximumSpan = uint64_t {8} << 30u;
-				const auto         spanned     = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
+				const auto         spanned     = Libs::LibKernel::Memory::TryClampRangeSize(address, size, true);
+				if (spanned == 0) {
+					// A garbage descriptor (base not mapped at all, e.g. 0x11cc8b601d + 8 GB in Wolverine's
+					// sprint section): bound as null, like an unset one, instead of a fatal exit.
+					static uint32_t logged = 0;
+					if (logged++ < 10u)
+						std::fprintf(stderr, "[diag] buffer 0x%llx size 0x%llx: base not mapped, bound as null (program 0x%016llx)\n",
+						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+						             static_cast<unsigned long long>(program.shader_hash));
+					source = {};
+					continue;
+				}
 				if (spanned <= MaximumSpan) {
 					// Bound at the device's storage range (4 GB on RDNA3): a 5.8 GB span (Wolverine sprint
 					// section, written by CS 0x3944fc78b5864fe9) exited "storage buffer range is unsupported".
@@ -983,6 +1004,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	if (const auto clock = layout.clock_offset_dword; clock != ShaderRecompiler::IR::PushData::NoStart) {
+		const auto offset = static_cast<uint64_t>(Sync::ShaderClockOffset());
+		prepared.shader_data[clock]      = static_cast<uint32_t>(offset);
+		prepared.shader_data[clock + 1u] = static_cast<uint32_t>(offset >> 32u);
+	}
 	const auto track = layout.write_track_dword;
 	if (track != ShaderRecompiler::IR::PushData::NoStart) {
 		const auto bitmap = m_context.GetBufferCache().WriteTrackAddress();

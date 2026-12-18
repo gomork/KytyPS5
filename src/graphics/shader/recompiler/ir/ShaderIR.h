@@ -520,6 +520,8 @@ struct Bindings {
 	uint32_t push_data_start_dword = PushData::NoStart;
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
+	// 64-bit offset (100 MHz ticks) from the host GPU's device clock to the guest reference clock.
+	uint32_t clock_offset_dword    = PushData::NoStart;
 	// Write-tracking bitmap address, then per buffer binding the guest address of its first byte
 	// (0 = untracked), each 2 dwords.
 	uint32_t write_track_dword     = PushData::NoStart;
@@ -584,6 +586,7 @@ struct ShaderInfo {
 	bool                            bvh8                          = false;
 	bool                            bvh_stack                     = false;
 	bool                            ray_query                     = false;
+	bool                            uses_realtime_clock           = false; // S_MEMREALTIME
 	bool                            subgroup_ballot               = false;
 	bool                            subgroup_vote                 = false;
 	bool                            subgroup_barrier              = false;

@@ -317,6 +317,25 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	{
+		// [diag] KYTY_DIAG_DUMP_HASH=<hex program hash>: SPIR-V text of that program's modules,
+		// _diag/<stage>_<hash>_<id>.spvasm.
+		static const uint64_t dump_hash = [] {
+			const char* value = std::getenv("KYTY_DIAG_DUMP_HASH");
+			return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+		}();
+		std::string text;
+		if (dump_hash != 0u && key.hash == dump_hash &&
+		    spvtools::SpirvTools(SPV_ENV_VULKAN_1_3).Disassemble(result.spirv, &text,
+		                                                         SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES)) {
+			std::error_code ec;
+			std::filesystem::create_directories("_diag", ec);
+			if (auto* file = std::fopen(fmt::format("_diag/{}_{:016x}_{:016x}.spvasm", stage, key.hash, id).c_str(), "w")) {
+				std::fputs(text.c_str(), file);
+				std::fclose(file);
+			}
+		}
+	}
 	if (key.stage == ShaderType::Mesh) {
 		// [diag] KYTY_DIAG_DUMP_MESH_SPV=1: SPIR-V text of each mesh module, _diag/MS_<hash>_<id>.spvasm.
 		static const bool dump_mesh = [] {

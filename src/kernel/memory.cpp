@@ -854,17 +854,35 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	}
 }
 
-uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
+uint64_t TryClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
 	if (size <= (uint64_t {1} << 24u) && g_guest_address_space->IsBacked(vaddr, size)) {
 		return size;
 	}
-
 	std::shared_lock state(g_memory_state_mutex);
-	const auto       clamped_size = g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
-	state.unlock();
+	return g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
+}
+
+uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
+	const auto clamped_size = TryClampRangeSize(vaddr, size, span_holes);
 	if (clamped_size == 0) {
+		{
+			// [diag] Who asked: native stack as offsets from the executable's base.
+			void*      frames[16] {};
+			const auto count = CaptureStackBackTrace(0, 16, frames, nullptr);
+			const auto base  = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+			std::string text;
+			for (USHORT i = 0; i < count; ++i) {
+				char item[32];
+				std::snprintf(item, sizeof(item), " +0x%llx",
+				              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(frames[i]) - base));
+				text += item;
+			}
+			std::fprintf(stderr, "[diag] invalid range 0x%016llx size 0x%llx; stack:%s\n",
+			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size), text.c_str());
+			std::fflush(stderr);
+		}
 		EXIT("Memory: attempted to access invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64
 		     "\n",
 		     vaddr, size);

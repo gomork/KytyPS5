@@ -9,6 +9,7 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
+#include <atomic>
 #include <cstring>
 #include <limits>
 
@@ -38,7 +39,21 @@ bool ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency, uint64_t&
 	return true;
 }
 
+static std::atomic<int64_t> g_shader_clock_offset {0};
+
+void SetShaderClockOffset(int64_t offset) {
+	g_shader_clock_offset.store(offset, std::memory_order_relaxed);
+}
+
+int64_t ShaderClockOffset() {
+	return g_shader_clock_offset.load(std::memory_order_relaxed);
+}
+
 uint64_t ReadReferenceClock() {
+	return ReadHostReferenceClock();
+}
+
+uint64_t ReadHostReferenceClock() {
 	const auto host_frequency = LibKernel::KernelGetTscFrequency();
 	const auto host_ticks     = LibKernel::KernelReadTsc();
 	uint64_t   value          = 0;
