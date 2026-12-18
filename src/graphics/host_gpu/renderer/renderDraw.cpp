@@ -1416,6 +1416,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
 	}
 	ResetBindings();
+	SubmitPeriodically();
 	return emit.has_value();
 }
 
@@ -1495,6 +1496,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}
 	ResetBindings();
+	SubmitPeriodically();
 	return emit.has_value();
 }
 

@@ -226,6 +226,7 @@ public:
 	void     SetSplitPass(uint32_t pass) { m_split_pass = pass; }
 	[[nodiscard]] uint32_t SplitPassCount() const { return 1u + static_cast<uint32_t>(m_split_targets.size()); }
 	[[nodiscard]] const std::vector<uint64_t>& SplitTargets() const { return m_split_targets; }
+	[[nodiscard]] uint64_t SplitHash() const { return m_split_hash; }
 	// Whether a pass after the first may still need its pipeline built (it has not dispatched yet).
 	[[nodiscard]] bool SplitPrefetchNeeded() const;
 	// Starts building the pipeline of this program's module on a worker thread, so the passes of

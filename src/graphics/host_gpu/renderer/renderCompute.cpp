@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/diagSwitch.h"
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -660,6 +661,41 @@ bool RenderExecutor::SplitPassesInUse(std::vector<uint8_t>& run) {
 	scheduler.Wait(scheduler.CurrentTick());
 	scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1u);
 	if (words[8] != 0u) return false; // more workgroups than fingerprints: run them all
+	{
+		// [diag] Would a prediction from this program's last 8 censuses have covered this one? Counts
+		// censuses with bits outside that union (a predicted dispatch would miss those functions).
+		struct History {
+			std::array<std::array<uint32_t, 8>, 8> bits {};
+			uint32_t                               next = 0, filled = 0;
+		};
+		static std::unordered_map<uint64_t, History> histories;
+		static uint64_t censuses = 0, misses = 0, missed_bits = 0, used_bits = 0;
+		static auto     last = std::chrono::steady_clock::now();
+		auto&           h    = histories[m_context.GetPipelineCache().SplitHash()];
+		std::array<uint32_t, 8> now_bits {};
+		for (uint32_t i = 0; i < 8u; ++i) now_bits[i] = words[i];
+		if (h.filled >= 8u) {
+			++censuses;
+			uint32_t missing = 0;
+			for (uint32_t w = 0; w < 8u; ++w) {
+				uint32_t predicted = 0;
+				for (const auto& past: h.bits) predicted |= past[w];
+				missing += static_cast<uint32_t>(std::popcount(now_bits[w] & ~predicted));
+				used_bits += static_cast<uint32_t>(std::popcount(now_bits[w]));
+			}
+			if (missing != 0u) ++misses;
+			missed_bits += missing;
+		}
+		h.bits[h.next++ % 8u] = now_bits;
+		h.filled = std::min(h.filled + 1u, 8u);
+		if (const auto t = std::chrono::steady_clock::now(); t - last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] split census prediction 2s: %llu censuses, %llu with functions outside the last 8 "
+			             "(%llu of %llu used bits)\n", (unsigned long long)censuses, (unsigned long long)misses,
+			             (unsigned long long)missed_bits, (unsigned long long)used_bits);
+			censuses = misses = missed_bits = used_bits = 0;
+			last = t;
+		}
+	}
 	const auto& targets = m_context.GetPipelineCache().SplitTargets();
 	run.assign(targets.size() + 1u, 1u);
 	for (size_t i = 0; i < targets.size(); ++i) {
@@ -668,6 +704,32 @@ bool RenderExecutor::SplitPassesInUse(std::vector<uint8_t>& run) {
 		run[i + 1u] = static_cast<uint8_t>((words[bit >> 5] >> (bit & 31)) & 1u);
 	}
 	return true;
+}
+
+void RenderExecutor::SubmitPeriodically() {
+	// KYTY_PERIODIC_SUBMIT=N: every N draws/dispatches (default 48, 0 = off); the file
+	// C:/Dev/kyty_periodic_off turns it off at run time (A/B).
+	static const uint32_t every = [] {
+		const char* value = std::getenv("KYTY_PERIODIC_SUBMIT");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 48u;
+	}();
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = std::filesystem::exists("C:/Dev/kyty_periodic_off");
+	}
+	if (every == 0u || off) return;
+	auto&      scheduler = m_context.GetCommandScheduler();
+	const auto tick      = scheduler.CurrentTick();
+	if (tick != m_periodic_tick) {
+		m_periodic_tick  = tick;
+		m_periodic_count = 0;
+	}
+	if (++m_periodic_count < every) return;
+	scheduler.Flush();
+	m_periodic_tick  = scheduler.CurrentTick();
+	m_periodic_count = 0;
 }
 
 void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) {
@@ -1022,6 +1084,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
+	SubmitPeriodically();
 }
 
 extern uint64_t g_diag_span_program; // [diag] descriptors.cpp
@@ -1223,6 +1286,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
+	SubmitPeriodically();
 }
 
 

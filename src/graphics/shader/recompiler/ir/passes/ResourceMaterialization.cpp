@@ -2253,7 +2253,7 @@ struct DiagMat {
 	std::array<double, 6> ms {}; // setup+walk, buffers, images, samplers, build, total
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
-thread_local std::array<DiagMat, 3> g_diag_mats;
+thread_local std::array<DiagMat, 5> g_diag_mats;
 struct DiagMatScope {
 	bool on;
 	DiagMat& g_diag_mat;
@@ -2261,7 +2261,7 @@ struct DiagMatScope {
 	std::chrono::steady_clock::time_point start, mark;
 	double   indirect_start = 0.0, indirect_caller_start = 0.0;
 	uint64_t indirect_calls_start = 0, indirect_caller_calls_start = 0;
-	explicit DiagMatScope(uint32_t kind): on(kind != 0u), g_diag_mat(g_diag_mats[kind]), name(kind == 1u ? "split pass" : "other linked"),
+	explicit DiagMatScope(uint32_t kind): on(kind != 0u), g_diag_mat(g_diag_mats[kind]), name(kind == 1u ? "split pass" : kind == 2u ? "other linked" : kind == 3u ? "draw (plain)" : "compute (plain)"),
 	    start(std::chrono::steady_clock::now()), mark(start), indirect_start(g_diag_indirect_ms),
 	    indirect_calls_start(g_diag_indirect_calls), indirect_caller_start(g_diag_indirect_caller_ms),
 	    indirect_caller_calls_start(g_diag_indirect_caller_calls) {}

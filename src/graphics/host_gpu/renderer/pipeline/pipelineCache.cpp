@@ -284,7 +284,9 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		const auto& tail = call_source->decoded.instructions.back();
 		diag_caller_end  = tail.pc + tail.word_count * 4u;
 	}
-	ShaderRecompiler::IR::DiagMaterializeLinked(!HasCalls ? 0u : g_diag_in_split_pass ? 1u : 2u, diag_caller_end);
+	ShaderRecompiler::IR::DiagMaterializeLinked(!HasCalls ? (resource_plan.stage == ShaderType::Compute ? 4u : 3u)
+	                                                      : g_diag_in_split_pass ? 1u : 2u,
+	                                            diag_caller_end);
 	if (HasCalls && g_diag_in_split_pass && call_source) {
 		// [diag] Resources of split passes by origin: the caller's code, or the linked function's.
 		static uint64_t caller[3] {}, function[3] {}, passes = 0;

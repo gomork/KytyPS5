@@ -254,6 +254,11 @@ private:
 	vk::Pipeline            m_fp_or_pipeline = nullptr;
 	std::unique_ptr<Buffer> m_fp_summary;
 	bool                    SplitPassesInUse(std::vector<uint8_t>& run);
+	// Submits the command buffer every few draws and dispatches, so the GPU works while the rest of a
+	// frame is recorded and a wait for its results (split-pass census, readbacks) finds little queued.
+	void                    SubmitPeriodically();
+	uint64_t                m_periodic_tick  = 0;
+	uint32_t                m_periodic_count = 0;
 	uint32_t                              m_thread_dims_next       = 0;
 	uint64_t                              m_diag_thread_dims_tag   = 0; // [diag] CS address of the conversion
 	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in
