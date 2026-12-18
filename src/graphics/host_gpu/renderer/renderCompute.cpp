@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/diagSwitch.h"
 #include <algorithm>
 #include <functional>
 #include <unordered_map>
@@ -49,6 +50,7 @@
 #include <vector>
 
 #include "gpu_blit_shaders/gpu_dispatch_threads_spv.h"
+#include "gpu_blit_shaders/gpu_fingerprint_or_spv.h"
 
 namespace Libs::Graphics {
 
@@ -451,6 +453,7 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 }
 
 int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind, uint64_t hash = 0) {
+	if (!Common::DiagTimingOn()) return -1;
 	// Draws record inside render passes, where a command-buffer reset is not allowed: their queries are
 	// reset from the host, so without that feature draws are not timed. Dispatches reset in the buffer.
 	const bool host_reset = context.GetGraphics().host_query_reset_enabled;
@@ -572,6 +575,101 @@ void UpdateSplitFingerprintTable(Buffer& buffer, const std::vector<uint64_t>& ta
 }
 } // namespace
 
+// The fingerprint bit of a split-pass target, or -1 if it has none (not registered).
+int SplitFingerprintBit(uint64_t target) {
+	auto&      t     = g_fp_table;
+	const auto key   = static_cast<uint32_t>((target >> 8u) & (ShaderRecompiler::SplitFingerprintTableEntries - 1u));
+	const auto found = t.exact.find(key);
+	if (found == t.exact.end()) return -1;
+	return static_cast<int>(t.buckets ? (key & 63u) : found->second);
+}
+
+// Passes whose function no workgroup of pass 0 calls exit at their first instruction on every
+// workgroup, so they need not be recorded at all (most passes of a material dispatch: ~99% of them
+// ran for under 20 us). The workgroups' fingerprints are ORed on the GPU into 256 bits read back
+// here, which waits for pass 0 to finish. KYTY_SPLIT_SKIP=0 or the file C:/Dev/kyty_splitskip_off
+// records every pass instead.
+static bool SplitSkipEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SPLIT_SKIP");
+		return value == nullptr || value[0] != '0';
+	}();
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		// Without fingerprints (their own A/B switch) nothing is recorded to skip by.
+		off = std::filesystem::exists("C:/Dev/kyty_splitskip_off") || std::filesystem::exists("C:/Dev/kyty_fingerprint_off");
+	}
+	return enabled && !off;
+}
+
+bool RenderExecutor::SplitPassesInUse(std::vector<uint8_t>& run) {
+	auto* fingerprints = m_context.GetSplitFingerprints();
+	if (fingerprints == nullptr) return false;
+	auto& graphics = m_context.GetGraphics();
+	if (m_fp_or_pipeline == nullptr) {
+		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 48u};
+		vk::PipelineLayoutCreateInfo layout_info {};
+		layout_info.pushConstantRangeCount = 1;
+		layout_info.pPushConstantRanges    = &push;
+		RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr, &m_fp_or_layout),
+		                     "create fingerprint census pipeline layout");
+		m_fp_or_pipeline = CreateComputePipeline(graphics.device, GPU_FINGERPRINT_OR_SPV, m_fp_or_layout,
+		                                         "create fingerprint census pipeline");
+		m_fp_summary = std::make_unique<Buffer>(graphics, m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
+		                                        vk::BufferUsageFlagBits::eStorageBuffer |
+		                                            vk::BufferUsageFlagBits::eShaderDeviceAddress |
+		                                            vk::BufferUsageFlagBits::eTransferDst,
+		                                        64u);
+	}
+	auto* words = reinterpret_cast<volatile uint32_t*>(m_fp_summary->Mapped().data());
+	for (uint32_t i = 0; i < 16u; ++i) words[i] = 0u; // the last census has completed (it was waited for)
+	auto& scheduler = m_context.GetCommandScheduler();
+	auto& buffer    = scheduler.Current();
+	buffer.EndRendering();
+	const auto command = buffer.Handle();
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader, {}, 1,
+	                        &before, 0, nullptr, 0, nullptr);
+	struct {
+		uint64_t fingerprints;
+		uint64_t summary;
+		uint64_t arguments;
+		uint64_t pad; // the uvec4 is 16-byte aligned
+		uint32_t direct[4];
+	} parameters {};
+	static_assert(sizeof(parameters) == 48u);
+	parameters.fingerprints = fingerprints->BufferDeviceAddress();
+	parameters.summary      = m_fp_summary->BufferDeviceAddress();
+	parameters.arguments    = m_split_fp.arguments;
+	parameters.direct[0]    = m_split_fp.groups[0];
+	parameters.direct[1]    = m_split_fp.groups[1];
+	parameters.direct[2]    = m_split_fp.groups[2];
+	parameters.direct[3]    = ShaderRecompiler::SplitFingerprintWorkgroups;
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_fp_or_pipeline);
+	command.pushConstants(m_fp_or_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
+	command.dispatch(64, 1, 1);
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1, &after,
+	                        0, nullptr, 0, nullptr);
+	scheduler.Wait(scheduler.CurrentTick());
+	scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1u);
+	if (words[8] != 0u) return false; // more workgroups than fingerprints: run them all
+	const auto& targets = m_context.GetPipelineCache().SplitTargets();
+	run.assign(targets.size() + 1u, 1u);
+	for (size_t i = 0; i < targets.size(); ++i) {
+		const int bit = SplitFingerprintBit(targets[i]);
+		if (bit <= 0) continue; // no bit of its own: keep it
+		run[i + 1u] = static_cast<uint8_t>((words[bit >> 5] >> (bit & 31)) & 1u);
+	}
+	return true;
+}
+
 void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) {
 	auto& cache = m_context.GetPipelineCache();
 	cache.m_split_diag = {};
@@ -605,11 +703,43 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 	} diag_report {cache, diag_start, diag_passes};
 	diag_passes = cache.SplitPassCount();
 	if (diag_passes > 1u) ++g_diag_multi_pass;
+	// Only the passes whose function a workgroup of pass 0 calls (see SplitPassesInUse).
+	std::vector<uint8_t> run;
+	{
+		static uint64_t diag_dispatches = 0, diag_census = 0, diag_passes_total = 0, diag_skipped = 0;
+		static double   diag_wait_ms    = 0.0;
+		static auto     diag_last       = std::chrono::steady_clock::now();
+		if (cache.SplitPassCount() > 3u) {
+			++diag_dispatches;
+			diag_passes_total += cache.SplitPassCount() - 1u;
+			if (m_split_fp.recorded && SplitSkipEnabled()) {
+				const auto start = std::chrono::steady_clock::now();
+				if (SplitPassesInUse(run)) {
+					++diag_census;
+					for (size_t i = 1; i < run.size(); ++i) diag_skipped += run[i] == 0u ? 1u : 0u;
+				} else {
+					run.clear();
+				}
+				diag_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			}
+		}
+		if (const auto now = std::chrono::steady_clock::now(); now - diag_last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] split pass skip 2s: %llu dispatches, %llu with a census (%.1f ms waiting), %llu of %llu passes skipped\n",
+			             (unsigned long long)diag_dispatches, (unsigned long long)diag_census, diag_wait_ms,
+			             (unsigned long long)diag_skipped, (unsigned long long)diag_passes_total);
+			diag_dispatches = diag_census = diag_passes_total = diag_skipped = 0;
+			diag_wait_ms = 0.0;
+			diag_last    = now;
+		}
+	}
+	m_split_fp = {};
+	const auto skipped = [&](uint32_t pass) { return pass < run.size() && run[pass] == 0u; };
 	// Looks up the programs of the passes from `first` on and starts their missing pipeline
 	// builds in parallel, before any of them dispatches.
 	const auto prefetch_from = [&](uint32_t first) {
 		m_split_prefetch = true;
 		for (uint32_t pass = first; pass < cache.SplitPassCount(); ++pass) {
+			if (skipped(pass)) continue;
 			cache.SetSplitPass(pass);
 			dispatch_pass();
 		}
@@ -620,6 +750,7 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 	if (cache.SplitPassCount() > 2u && PipelineCache::SplitPrewalkEnabled()) {
 		cache.SetSplitPrewalk(true);
 		for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
+			if (skipped(pass)) continue;
 			cache.SetSplitPass(pass);
 			dispatch_pass();
 		}
@@ -627,6 +758,7 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 		cache.RunPrewalks();
 	}
 	for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
+		if (skipped(pass)) continue;
 		cache.SetSplitPass(pass);
 		g_diag_split_pass = pass;
 		// A pass whose module has no pipeline yet (a new specialization of a pass seen before)
@@ -741,13 +873,17 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	}
 
 	buffer.EndRendering();
+	bool records_fingerprints = false;
 	if (input_info.stage.module->info.split_fingerprint == 1u) {
 		// Pass 0 of a split dispatch records each workgroup's call targets from a clear buffer.
 		if (auto* fingerprints = m_context.GetSplitFingerprints()) {
 			UpdateSplitFingerprintTable(*fingerprints, m_context.GetPipelineCache().SplitTargets());
 			fingerprints->Fill(0, ShaderRecompiler::SplitFingerprintTableOffset, 0);
+			records_fingerprints = true;
 		}
 	}
+	if (records_fingerprints)
+		m_split_fp = {.recorded = true, .arguments = 0, .groups = {thread_group_x, thread_group_y, thread_group_z}};
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -1005,11 +1141,13 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		return;
 	}
 	buffer.EndRendering();
+	bool records_fingerprints = false;
 	if (input_info.stage.module->info.split_fingerprint == 1u) {
 		// Pass 0 of a split dispatch records each workgroup's call targets from a clear buffer.
 		if (auto* fingerprints = m_context.GetSplitFingerprints()) {
 			UpdateSplitFingerprintTable(*fingerprints, m_context.GetPipelineCache().SplitTargets());
 			fingerprints->Fill(0, ShaderRecompiler::SplitFingerprintTableOffset, 0);
+			records_fingerprints = true;
 		}
 	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
@@ -1064,6 +1202,8 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		args_offset = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size);
 		args_buffer = m_thread_dims_ring.get();
 	}
+	if (records_fingerprints)
+		m_split_fp = {.recorded = true, .arguments = args_buffer->BufferDeviceAddress() + args_offset, .groups = {}};
 	RebindBuffers(bindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});

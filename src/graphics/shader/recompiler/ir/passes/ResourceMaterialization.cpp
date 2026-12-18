@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "common/diagSwitch.h"
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -840,8 +841,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    std::vector<Specialization>&  specializations,
                                    Normalize&& normalize, bool* validate_buffer_keys = nullptr) {
 	struct DiagIndirect {
-		std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+		bool on = Common::DiagTimingOn();
+		std::chrono::steady_clock::time_point start = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		~DiagIndirect() {
+			if (!on) return;
 			const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 			g_diag_indirect_ms += ms;
 			g_diag_indirect_calls++;
@@ -2331,7 +2334,7 @@ bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk&
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                           const SrtPrewalk* prewalk) {
-	DiagMatScope diag_scope(g_diag_materialize_linked);
+	DiagMatScope diag_scope(Common::DiagTimingOn() ? g_diag_materialize_linked : 0u);
 	++g_materialize_pass; // Buffered pointer tables record their reads once per pass.
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "common/diagSwitch.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -237,7 +238,7 @@ void ClockSyncCalibrate(GraphicContext& graphics) {
 }
 
 void DiagFrameBegin(GraphicContext& graphics, vk::CommandBuffer buffer) {
-	if (!DiagFrameOn()) return;
+	if (!DiagFrameOn() || !Common::DiagTimingOn()) return;
 	std::lock_guard lock(g_frame_mutex);
 	if (g_frame == nullptr) {
 		auto* f      = new DiagFrame;

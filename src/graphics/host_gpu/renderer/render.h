@@ -243,6 +243,17 @@ private:
 	vk::PipelineLayout                    m_thread_dims_layout     = nullptr;
 	vk::Pipeline                          m_thread_dims_pipeline   = nullptr;
 	std::unique_ptr<Buffer>               m_thread_dims_ring;
+	// Split passes: the workgroup count of the pass 0 just recorded (direct counts, or the device
+	// address of the indirect arguments), for the census of the call targets its workgroups use.
+	struct SplitFingerprintDispatch {
+		bool     recorded  = false;
+		uint64_t arguments = 0;
+		uint32_t groups[3] {};
+	} m_split_fp;
+	vk::PipelineLayout      m_fp_or_layout   = nullptr;
+	vk::Pipeline            m_fp_or_pipeline = nullptr;
+	std::unique_ptr<Buffer> m_fp_summary;
+	bool                    SplitPassesInUse(std::vector<uint8_t>& run);
 	uint32_t                              m_thread_dims_next       = 0;
 	uint64_t                              m_diag_thread_dims_tag   = 0; // [diag] CS address of the conversion
 	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in

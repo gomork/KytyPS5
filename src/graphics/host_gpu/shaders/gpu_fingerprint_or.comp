@@ -1,0 +1,47 @@
+#version 460
+// Split passes: ORs the call-target fingerprints that pass 0 recorded for each workgroup (256 bits,
+// eight dwords each) into one 256-bit summary, so the renderer records only the passes whose
+// function some workgroup calls. The workgroup count comes from the dispatch's own arguments; a
+// dispatch with more workgroups than the fingerprints cover sets `overflow` (nothing may be skipped).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Fingerprints {
+	uint words[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Summary {
+	uint bits[8];
+	uint overflow;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Arguments {
+	uint count[3];
+};
+
+layout(push_constant, std430) uniform Parameters {
+	Fingerprints fingerprints;
+	Summary      summary;
+	Arguments    arguments; // workgroup counts of an indirect dispatch, or 0
+	uvec4        direct;    // xyz: workgroup counts of a direct dispatch; w: fingerprint capacity
+} p;
+
+void main() {
+	uvec3 groups = p.direct.xyz;
+	if (uint64_t(p.arguments) != 0ul) groups = uvec3(p.arguments.count[0], p.arguments.count[1], p.arguments.count[2]);
+	const uint64_t total64 = uint64_t(groups.x) * uint64_t(groups.y) * uint64_t(groups.z);
+	const uint     capacity = p.direct.w;
+	if (total64 > uint64_t(capacity)) {
+		if (gl_GlobalInvocationID.x == 0u) atomicOr(p.summary.overflow, 1u);
+		return;
+	}
+	const uint total  = uint(total64);
+	const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+	uint       bits[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+	for (uint group = gl_GlobalInvocationID.x; group < total; group += stride) {
+		for (uint word = 0u; word < 8u; ++word) bits[word] |= p.fingerprints.words[group * 8u + word];
+	}
+	for (uint word = 0u; word < 8u; ++word) {
+		if (bits[word] != 0u) atomicOr(p.summary.bits[word], bits[word]);
+	}
+}

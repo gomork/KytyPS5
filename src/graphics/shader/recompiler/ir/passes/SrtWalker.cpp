@@ -1,6 +1,7 @@
 #include <fmt/format.h>
 #include <intrin.h>
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "common/diagSwitch.h"
 
 #include "common/abi.h"
 #include "common/assert.h"
@@ -1631,7 +1632,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
 	                                                     plan.srt_scratch.data(), runtime.shader_base);
 	t_running_walker = nullptr;
-	{
+	if (Common::DiagTimingOn()) {
 		// [diag] Walker cost by plan: walks, TSC ticks, code bytes, flat reads, captured loads.
 		struct Entry {
 			uint64_t walks = 0, ticks = 0, loads = 0;
