@@ -472,13 +472,14 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (module.info.info.uses_gds) {
 		info.flags = vk::PipelineCreateFlagBits::eDispatchBase;
 	}
-	// Programs with linked call targets (material table calls) produce very large, branchy
-	// shaders whose driver compile time grows far faster than their size (Wolverine on AMD: 34 s
-	// for one linked function, over 30 min for 14). Skipping driver optimization keeps it bounded.
-	// KYTY_CALL_PIPELINE_OPTIMIZE=1 restores normal optimization.
+	// Programs with linked call targets (material table calls) were compiled without driver
+	// optimization while one program linked every function (34 s for one, over 30 min for 14,
+	// with or without it). Split passes link one function each and compile in ~5-8 s either way,
+	// and optimized passes run much faster (Wolverine sprint section: ~0.5 vs ~0.75 ms per pass,
+	// 8 vs 6-7 fps). KYTY_CALL_PIPELINE_OPTIMIZE=0 compiles them unoptimized again.
 	static const bool optimize_call_pipelines = [] {
 		const char* value = std::getenv("KYTY_CALL_PIPELINE_OPTIMIZE");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
 	if (!module.function_code.empty() && !optimize_call_pipelines) {
 		info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
