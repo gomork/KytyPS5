@@ -1177,6 +1177,66 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			thread_local std::vector<uint32_t> span;
 			span.assign(span_words, 0u);
 			const bool bulk = ReadScalarTable(base, size, first_offset, runtime, span);
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Sampler>) {
+				// Sampler heap: each slot's mapping word is its sampler group, and the root has no
+				// candidates. Without it a table of N slots brought bit_ceil(N) padded candidates into
+				// the stage (64, 128 ... 65536 samplers per pass), and the shader changed with N's
+				// power of two. The root stays the null sampler (group 0), also for unreadable slots.
+				if (bulk && SamplerHeapEnabled() && runtime.image_heap != nullptr &&
+				    resource_index < program.info.samplers.size() && !program.info.samplers[resource_index].gather_lod) {
+					const DenseMemoKey heap_key {base, size, p.offset, p.stride, static_cast<uint32_t>(children), read_dwords,
+					                             dword_count, 1u | 64u};
+					bool mapped = false;
+					if (DenseMemoEnabled()) {
+						if (const auto found = t_dense_memo.find(heap_key);
+						    found != t_dense_memo.end() && found->second.span == span) {
+							std::copy(found->second.mapping.begin(), found->second.mapping.end(),
+							          snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u));
+							mapped = true;
+							t_dense_memo_hits++;
+						}
+					}
+					if (!mapped) {
+						bool refused = false;
+						for (uint64_t child = 0; child < children && !refused; ++child) {
+							const auto      offset = uint64_t {p.offset} + child * p.stride;
+							const auto      first  = ((offset & ~uint64_t {3}) - first_offset) / sizeof(uint32_t);
+							DescriptorValue candidate {.dword_count = dword_count};
+							std::copy_n(span.begin() + static_cast<ptrdiff_t>(first), read_dwords, candidate.dwords.begin());
+							if (!normalize(candidate) || candidate == descriptors[resource_index]) continue;
+							uint32_t group = 0;
+							if (!runtime.image_heap->SamplerGroup(candidate, group)) refused = true;
+							else snapshot.flattened_srt[mapping_offset + 1u + offset / sizeof(uint32_t)] = group;
+						}
+						if (refused) {
+							// The heap is full: this table keeps candidates (below).
+							++t_sampler_heap_refused;
+							std::fill(snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u),
+							          snapshot.flattened_srt.end(), 0u);
+						} else {
+							mapped = true;
+							if (DenseMemoEnabled()) {
+								if (t_dense_memo.size() >= 1024u) t_dense_memo.clear();
+								auto& memo = t_dense_memo[heap_key];
+								memo.span  = span;
+								memo.candidates.clear();
+								memo.mapping.assign(snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u),
+								                    snapshot.flattened_srt.end());
+								t_dense_memo_misses++;
+							}
+						}
+					}
+					if (mapped) {
+						++t_sampler_heap_dense;
+						auto& root                      = specializations[resource_index];
+						root.indirect_root              = resource_index;
+						root.indirect_mapping_offset    = static_cast<uint32_t>(mapping_offset);
+						root.indirect_search_iterations = 0u;
+						root.heap                       = true;
+						return true;
+					}
+				}
+			}
 			// Samplers are taken as read; image candidates are normalized from the image's own fields.
 			constexpr bool memo_kind = std::is_same_v<Specialization, ResourceSpecialization::Sampler> ||
 			                           std::is_same_v<Specialization, ResourceSpecialization::Image>;
