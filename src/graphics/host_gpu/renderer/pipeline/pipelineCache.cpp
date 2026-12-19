@@ -826,6 +826,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	std::vector<uint32_t> linked_user_data;
 	const auto use_link_constants = [&](const ShaderRecompiler::ShaderSource* source) {
 		runtime.user_data = user_data;
+		if (source != nullptr && source->linked && !source->decoded.instructions.empty()) {
+			const auto& tail      = source->decoded.instructions.back();
+			runtime.caller_end_pc = tail.pc + tail.word_count * 4u;
+		}
 		if (source == nullptr || !source->linked || source->linked->link_constants.empty()) return;
 		linked_user_data.assign(user_data.begin(), user_data.end());
 		linked_user_data.insert(linked_user_data.end(), source->linked->link_constants.begin(),
@@ -1054,6 +1058,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
+	LoadBufferLayouts();
 	WarmUp(shader_store);
 }
 
@@ -1179,7 +1184,49 @@ void PipelineCache::InitializeDriverCache() {
 	}
 }
 
+void PipelineCache::LoadBufferLayouts() {
+	const auto title_id = PipelineCacheTitleId();
+	if (title_id.empty() || KYTY_BUILD != KYTY_BUILD_RELEASE) return;
+	m_layouts_path = std::filesystem::path("_PipelineCache") / (title_id + ".layouts");
+	using Record = ShaderRecompiler::IR::BufferLayoutRecord;
+	std::vector<Record> records;
+	if (Common::File::IsFileExisting(m_layouts_path)) {
+		Common::File file(m_layouts_path, Common::File::Mode::Read);
+		const auto   size = file.IsInvalid() ? 0 : file.Size();
+		if (size != 0 && size % sizeof(Record) == 0 && size <= (64u << 20u)) {
+			records.resize(size / sizeof(Record));
+			uint32_t read = 0;
+			file.Read(records.data(), static_cast<uint32_t>(size), &read);
+			if (read != size) records.clear();
+		}
+		file.Close();
+	}
+	ShaderRecompiler::IR::ImportBufferLayouts(records);
+	PipelineCacheLog("Buffer layout memory: {} records from {}", records.size(), Common::PathToString(m_layouts_path));
+}
+
+void PipelineCache::SaveBufferLayouts(bool force) {
+	if (m_layouts_path.empty()) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (!force && now < m_next_layouts_save) return;
+	m_next_layouts_save = now + std::chrono::seconds(5);
+	std::vector<ShaderRecompiler::IR::BufferLayoutRecord> records;
+	if (!ShaderRecompiler::IR::ExportBufferLayouts(records) || records.empty()) return;
+	if (!Common::File::CreateDirectories(m_layouts_path.parent_path())) return;
+	auto temp_path = m_layouts_path;
+	temp_path += ".tmp";
+	Common::File file;
+	uint32_t     written = 0;
+	const auto   bytes   = static_cast<uint32_t>(records.size() * sizeof(records[0]));
+	if (file.Create(temp_path)) file.Write(records.data(), bytes, &written);
+	const bool flushed = !file.IsInvalid() && file.Flush();
+	file.Close();
+	std::error_code error;
+	if (written == bytes && flushed) std::filesystem::rename(temp_path, m_layouts_path, error);
+}
+
 void PipelineCache::CheckpointDriverCache() {
+	SaveBufferLayouts(false);
 	if (m_driver_cache == nullptr) {
 		return;
 	}
@@ -1193,6 +1240,7 @@ void PipelineCache::CheckpointDriverCache() {
 }
 
 void PipelineCache::Save() {
+	SaveBufferLayouts(true);
 	m_store.Finish();
 	if (m_driver_cache_dirty) {
 		m_driver_cache_dirty = false;

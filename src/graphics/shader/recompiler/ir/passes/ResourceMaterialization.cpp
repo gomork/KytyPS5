@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <unordered_map>
 #include <bit>
@@ -2758,6 +2759,65 @@ struct DiagMatScope {
 };
 } // namespace
 
+namespace {
+// Buffer layout memory (see BufferLayoutRecord). Written by the GPU thread, exported by the
+// host's store thread.
+struct LayoutKey {
+	uint64_t shader_hash  = 0;
+	uint32_t first_use_pc = 0;
+	bool     operator==(const LayoutKey&) const = default;
+};
+struct LayoutKeyHash {
+	size_t operator()(const LayoutKey& key) const {
+		return static_cast<size_t>((key.shader_hash ^ (uint64_t {key.first_use_pc} * 0x9e3779b97f4a7c15ull)));
+	}
+};
+struct LayoutMemory {
+	std::mutex                                                          mutex;
+	std::unordered_map<LayoutKey, BufferLayoutRecord, LayoutKeyHash> records;
+	bool                                                                dirty = false;
+	std::atomic<uint64_t>                                               applied {0}, learned {0};
+};
+LayoutMemory& Layouts() {
+	static LayoutMemory memory;
+	return memory;
+}
+// KYTY_LAYOUT_MEMORY=0 or the file C:/Dev/kyty_layoutmemory_off: an empty buffer keeps only the
+// layout its own module bound before.
+bool LayoutMemoryEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LAYOUT_MEMORY");
+		return value == nullptr || value[0] != '0';
+	}();
+	static std::atomic<int64_t> checked {0};
+	static std::atomic<bool>    off {false};
+	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	if (auto last = checked.load(std::memory_order_relaxed);
+	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		std::error_code ec;
+		off.store(std::filesystem::exists("C:/Dev/kyty_layoutmemory_off", ec), std::memory_order_relaxed);
+	}
+	return enabled && !off.load(std::memory_order_relaxed);
+}
+} // namespace
+
+void ImportBufferLayouts(std::span<const BufferLayoutRecord> records) {
+	auto&           memory = Layouts();
+	std::scoped_lock lock(memory.mutex);
+	for (const auto& record: records) memory.records[{record.shader_hash, record.first_use_pc}] = record;
+}
+
+bool ExportBufferLayouts(std::vector<BufferLayoutRecord>& records) {
+	auto&           memory = Layouts();
+	std::scoped_lock lock(memory.mutex);
+	records.clear();
+	if (!memory.dirty) return false;
+	memory.dirty = false;
+	records.reserve(memory.records.size());
+	for (const auto& [key, record]: memory.records) records.push_back(record);
+	return true;
+}
+
 bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out, bool own_scratch) {
 	out.ok = false;
 	out.reads.clear();
@@ -2877,6 +2937,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	// The layouts of the previous refresh, for buffers bound empty this time (see below).
 	const auto previous_buffers = specialization.buffers;
 	specialization.buffers.assign(program.info.buffers.size(), {});
+	const bool layout_memory = LayoutMemoryEnabled();
 	// Buffers read only by scalar loads: those address by byte offset, so stride, format, swizzle and
 	// bounds mode do not change the code, and with null bindings reading 0 neither does emptiness.
 	// Their layout is canonical then; empty and real tables share one module.
@@ -2958,6 +3019,43 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		                      buffer.indirect_root == BufferResource::NoIndirectBuffer && i < program.info.buffers.size() &&
 		                      WriteTrackingEnabled() && descriptor.GetSize() >= WriteTrackMinBytes &&
 		                      descriptor.Base48() + descriptor.GetSize() <= WriteTrackCoverage;
+		// Layout memory: a root buffer of the caller's own code, by shader and first use.
+		const bool remembered_kind = layout_memory && i < program.info.buffers.size() &&
+		                             base.first_use_pc < runtime.caller_end_pc &&
+		                             buffer.indirect_root == BufferResource::NoIndirectBuffer &&
+		                             base.indirect_root == BufferResource::NoIndirectBuffer;
+		if (descriptor.GetSize() == 0u && (!base.scalar || EmptyScalarBufferKeepsLayout()) &&
+		    i >= previous_buffers.size() && remembered_kind) {
+			// This module's first binding of the buffer, and it is empty: take the layout the buffer
+			// had in any other module of the shader (or in an earlier run).
+			auto&           memory = Layouts();
+			std::scoped_lock lock(memory.mutex);
+			if (const auto found = memory.records.find({program.shader_hash, base.first_use_pc});
+			    found != memory.records.end()) {
+				const auto& record        = found->second;
+				buffer.packed_stride      = record.packed_stride;
+				buffer.descriptor_format  = static_cast<Prospero::BufferFormat>(record.format);
+				buffer.descriptor_swizzle = record.swizzle;
+				buffer.zero_stride_oob    = (record.flags & 1u) != 0u;
+				buffer.scalar_empty       = (record.flags & 2u) != 0u;
+				memory.applied.fetch_add(1, std::memory_order_relaxed);
+			}
+		} else if (descriptor.GetSize() != 0u && remembered_kind &&
+		           (i >= previous_buffers.size() || previous_buffers[i] != buffer)) {
+			// A real binding whose layout this module did not have before: remember it.
+			const BufferLayoutRecord record {program.shader_hash, base.first_use_pc, buffer.packed_stride,
+			                                 static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle,
+			                                 (buffer.zero_stride_oob ? 1u : 0u) | (buffer.scalar_empty ? 2u : 0u)};
+			auto&           memory = Layouts();
+			std::scoped_lock lock(memory.mutex);
+			auto&            slot = memory.records[{program.shader_hash, base.first_use_pc}];
+			if (slot.shader_hash == 0u || slot.packed_stride != record.packed_stride || slot.format != record.format ||
+			    slot.swizzle != record.swizzle || slot.flags != record.flags) {
+				slot         = record;
+				memory.dirty = true;
+				memory.learned.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
 		if (descriptor.GetSize() == 0u && (!base.scalar || EmptyScalarBufferKeepsLayout()) &&
 		    i < previous_buffers.size() && previous_buffers[i].indirect_root == buffer.indirect_root) {
 			// Every access to an empty buffer is out of bounds whatever its stride or format, so it

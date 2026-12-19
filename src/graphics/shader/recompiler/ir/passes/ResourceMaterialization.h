@@ -55,6 +55,22 @@ struct ResourceSpecialization {
 
 uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferResource& descriptor);
 
+// Buffer layout memory: the layout a shader's buffer resource had when it was last bound non-empty,
+// by shader and first use. A module that first meets the buffer empty takes it instead of
+// specializing for "empty" (which made a second module, and a second driver compile, as soon as the
+// real buffer arrived). The host keeps the records across runs.
+struct BufferLayoutRecord {
+	uint64_t shader_hash   = 0;
+	uint32_t first_use_pc  = 0;
+	uint32_t packed_stride = 0;
+	uint32_t format        = 0;
+	uint32_t swizzle       = 0;
+	uint32_t flags         = 0; // 1 zero_stride_oob, 2 scalar_empty
+};
+void ImportBufferLayouts(std::span<const BufferLayoutRecord> records);
+// The records, if any changed since the last export (else empty and false).
+bool ExportBufferLayouts(std::vector<BufferLayoutRecord>& records);
+
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
 // its values and is independent of the translated shader CFG.
 ResourcePlan ExtractResourcePlan(const Program& program);

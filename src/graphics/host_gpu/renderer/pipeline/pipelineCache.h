@@ -359,6 +359,11 @@ private:
 	std::unordered_map<uint64_t, std::future<Pipeline>> m_pending_compute; // By module id.
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
+	// Buffer layout memory (ShaderRecompiler::IR::BufferLayoutRecord), kept across runs.
+	std::filesystem::path                 m_layouts_path;
+	std::chrono::steady_clock::time_point m_next_layouts_save;
+	void LoadBufferLayouts();
+	void SaveBufferLayouts(bool force);
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	size_t                        m_driver_cache_loaded_size = 0; // bytes loaded at start

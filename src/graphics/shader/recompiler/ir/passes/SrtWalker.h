@@ -52,6 +52,9 @@ struct SrtRuntime {
 	bool                      indirect_thread_dimensions = false;
 	std::array<uint32_t, 3>   indirect_group_size {1u, 1u, 1u};
 	ImageHeapSource*          image_heap            = nullptr;
+	// Linked call programs: the end of the caller's own code. Resources first used before it are
+	// the caller's (the same in every linked version), later ones the linked functions'.
+	uint32_t                  caller_end_pc         = UINT32_MAX;
 	// Nonzero within one dispatch: the passes of a split table-call dispatch then share their
 	// reads of the call table and the checks of its functions.
 	uint64_t                  call_table_generation = 0;
