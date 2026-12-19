@@ -216,6 +216,9 @@ struct SamplerResource {
 	bool     depth_compare         = false;
 	bool     integer_border        = false;
 	bool     gather_lod            = false;
+	// Table-selected through the sampler heap: its mapping words are sampler groups, and no
+	// candidate samplers are bound for it (see SamplerHeapBinding).
+	bool     heap                  = false;
 
 	bool operator==(const SamplerResource& other) const = default;
 };
@@ -361,6 +364,18 @@ inline constexpr uint32_t ImageHeapKindShift          = 20u;
 // Lazy element (its image is created once a shader reads it): the shader marks the element in
 // the heap's feedback bitmap and reads the null descriptor meanwhile.
 inline constexpr uint32_t ImageHeapLazyBit            = 1u << 19u;
+// Samplers a shader selects from a table share one sampler array at binding 1 of the heap set.
+// A mapping word is a sampler group (0: the null descriptor); the array holds every group's
+// variants, so the index is group * SamplerHeapVariants + the using sampler's variant.
+inline constexpr uint32_t SamplerHeapBinding          = 1u;
+inline constexpr uint32_t SamplerHeapVariants         = 8u;
+inline constexpr uint32_t SamplerHeapGroups           = 2048u;
+inline constexpr uint32_t SamplerHeapCapacity         = SamplerHeapGroups * SamplerHeapVariants;
+// The variant a compiled sampler resource reads: how the host adjusts the guest descriptor for it.
+[[nodiscard]] constexpr uint32_t SamplerHeapVariant(bool integer_border, bool force_point_filtering,
+                                                    bool depth_compare) {
+	return (integer_border ? 1u : 0u) | (force_point_filtering ? 2u : 0u) | (depth_compare ? 4u : 0u);
+}
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,

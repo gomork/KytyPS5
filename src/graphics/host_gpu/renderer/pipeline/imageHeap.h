@@ -39,6 +39,9 @@ public:
 	void BeginDraw() { ++m_draw; }
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
+	// Sampler heap (binding IR::SamplerHeapBinding of the heap set): the group of a guest sampler
+	// descriptor; a new group's IR::SamplerHeapVariants samplers are written at once.
+	bool SamplerGroup(const ShaderRecompiler::IR::DescriptorValue& value, uint32_t& group) override;
 	// Image discovery: resolves new elements and rediscovers changed images.
 	void Rebind(RenderExecutor& executor);
 	// Recording: uploads slots, moves resident images to their read layout and binds the array.
@@ -159,6 +162,16 @@ private:
 	vk::DescriptorPool                                m_pool   = nullptr;
 	vk::DescriptorSet                                 m_set    = nullptr;
 	std::unique_ptr<Buffer>                           m_feedback; // Bitmap of lazy elements read.
+	// Sampler heap: descriptor words -> group. Empty when the device's limits do not allow it.
+	struct SamplerWords {
+		std::array<uint32_t, 4> words {};
+		bool operator==(const SamplerWords&) const = default;
+	};
+	struct SamplerWordsHash {
+		size_t operator()(const SamplerWords& key) const noexcept;
+	};
+	std::unordered_map<SamplerWords, uint32_t, SamplerWordsHash> m_sampler_groups;
+	bool                                                         m_sampler_heap = false;
 	uint64_t                                          m_feedback_tick = 0; // GPU tick at the last read.
 	uint32_t                                          m_lazy_elements = 0;
 

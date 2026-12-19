@@ -33,6 +33,9 @@ class ImageHeapSource {
 public:
 	// False when the host does not keep the table resident.
 	virtual bool Acquire(const ImageHeapRequest& request, ImageHeapView& view) = 0;
+	// The sampler heap group of a guest sampler descriptor (the host keeps its variants in the
+	// heap's sampler array). False when the host has no sampler heap or it is full.
+	virtual bool SamplerGroup(const DescriptorValue& /*value*/, uint32_t& /*group*/) { return false; }
 
 protected:
 	~ImageHeapSource() = default;

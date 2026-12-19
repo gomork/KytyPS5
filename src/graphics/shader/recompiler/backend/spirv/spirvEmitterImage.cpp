@@ -838,6 +838,26 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 		}
 		uint32_t array_index = 0;
 		const auto& candidates = samplers[index].indirect_resources;
+		if (samplers[index].heap) {
+			// The key's mapping word is a sampler group; the heap holds each group's variants.
+			const auto* handle = inst.Arg(1).ResolveInstruction();
+			if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetSamplerResource)
+				ctx.Fail(inst, "has invalid heap sampler key provenance");
+			const auto group = EmitSamplerHeapGroup(state, ctx.Def(handle->Arg(0)),
+			                                        samplers[index].indirect_mapping_offset,
+			                                        samplers[index].indirect_search_iterations);
+			const auto variant = IR::SamplerHeapVariant(samplers[index].integer_border,
+			                                            samplers[index].force_point_filtering,
+			                                            samplers[index].depth_compare);
+			const auto slot = Binary(
+			    state, spv::OpIAdd, TypeU32(state),
+			    Binary(state, spv::OpIMul, TypeU32(state), group, ConstantU32(state, IR::SamplerHeapVariants)),
+			    ConstantU32(state, variant));
+			const bool                   uniform = UniformBufferedSource(state, samplers[index].source);
+			const UniformDescriptorScope uniform_scope(state, uniform);
+			sampler = {LoadHeapSampler(state, slot), !uniform};
+			return;
+		}
 		if (!candidates.empty()) {
 			const auto* handle = inst.Arg(1).ResolveInstruction();
 			if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetSamplerResource)

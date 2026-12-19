@@ -132,30 +132,40 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	                               limits.maxPerStageUpdateAfterBindResources}) <
 	                     IR::ImageHeapCapacity);
 
-	const vk::DescriptorBindingFlags binding_flags =
-	    vk::DescriptorBindingFlagBits::ePartiallyBound |
-	    vk::DescriptorBindingFlagBits::eUpdateAfterBind |
-	    vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending;
+	// The sampler heap is a second binding of the set, where the device allows that many
+	// update-after-bind samplers beside the images.
+	m_sampler_heap = std::min(limits.maxDescriptorSetUpdateAfterBindSamplers,
+	                          limits.maxPerStageDescriptorUpdateAfterBindSamplers) >= IR::SamplerHeapCapacity &&
+	                 limits.maxPerStageUpdateAfterBindResources >= IR::ImageHeapCapacity + IR::SamplerHeapCapacity;
+	const uint32_t binding_count = m_sampler_heap ? 2u : 1u;
+	const std::array<vk::DescriptorBindingFlags, 2> binding_flags {
+	    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eUpdateAfterBind |
+	        vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending,
+	    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eUpdateAfterBind |
+	        vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending};
 	vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_info {};
-	flags_info.bindingCount  = 1;
-	flags_info.pBindingFlags = &binding_flags;
-	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eSampledImage,
-	                                              IR::ImageHeapCapacity,
-	                                              vk::ShaderStageFlagBits::eAll, nullptr};
+	flags_info.bindingCount  = binding_count;
+	flags_info.pBindingFlags = binding_flags.data();
+	const std::array<vk::DescriptorSetLayoutBinding, 2> bindings {
+	    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eSampledImage, IR::ImageHeapCapacity,
+	                                    vk::ShaderStageFlagBits::eAll, nullptr},
+	    vk::DescriptorSetLayoutBinding {IR::SamplerHeapBinding, vk::DescriptorType::eSampler,
+	                                    IR::SamplerHeapCapacity, vk::ShaderStageFlagBits::eAll, nullptr}};
 	vk::DescriptorSetLayoutCreateInfo layout_info {};
 	layout_info.pNext        = &flags_info;
 	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
-	layout_info.bindingCount = 1;
-	layout_info.pBindings    = &binding;
+	layout_info.bindingCount = binding_count;
+	layout_info.pBindings    = bindings.data();
 	EXIT_IF(graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_layout) !=
 	        vk::Result::eSuccess);
-	const vk::DescriptorPoolSize pool_size {vk::DescriptorType::eSampledImage,
-	                                        IR::ImageHeapCapacity};
+	const std::array<vk::DescriptorPoolSize, 2> pool_sizes {
+	    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, IR::ImageHeapCapacity},
+	    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, IR::SamplerHeapCapacity}};
 	vk::DescriptorPoolCreateInfo pool_info {};
 	pool_info.flags         = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind;
 	pool_info.maxSets       = 1;
-	pool_info.poolSizeCount = 1;
-	pool_info.pPoolSizes    = &pool_size;
+	pool_info.poolSizeCount = binding_count;
+	pool_info.pPoolSizes    = pool_sizes.data();
 	EXIT_IF(graphics.device.createDescriptorPool(&pool_info, nullptr, &m_pool) !=
 	        vk::Result::eSuccess);
 	vk::DescriptorSetAllocateInfo allocate {};
@@ -179,6 +189,50 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	m_elements.emplace_back();
 	m_writes.push_back({0u, {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal}});
 	WriteDescriptors();
+	if (m_sampler_heap) {
+		// Group 0 is the null sampler descriptor.
+		uint32_t null_group = 0;
+		SamplerGroup({.dword_count = 4u}, null_group);
+		EXIT_IF(null_group != 0u);
+	}
+	std::fprintf(stderr, "[diag] sampler heap: %s (%u groups of %u variants)\n", m_sampler_heap ? "on" : "not supported",
+	             IR::SamplerHeapGroups, IR::SamplerHeapVariants);
+}
+
+size_t ImageHeap::SamplerWordsHash::operator()(const SamplerWords& key) const noexcept {
+	return XXH3_64bits(key.words.data(), sizeof(key.words));
+}
+
+bool ImageHeap::SamplerGroup(const DescriptorValue& value, uint32_t& group) {
+	if (!m_sampler_heap) return false;
+	SamplerWords key;
+	std::copy_n(value.dwords.begin(), key.words.size(), key.words.begin());
+	if (const auto found = m_sampler_groups.find(key); found != m_sampler_groups.end()) {
+		group = found->second;
+		return true;
+	}
+	if (m_sampler_groups.size() >= IR::SamplerHeapGroups) return false;
+	group = static_cast<uint32_t>(m_sampler_groups.size());
+	m_sampler_groups.emplace(key, group);
+	// The variants a compiled sampler may read (IR::SamplerHeapVariant), adjusted as
+	// RenderExecutor::PrepareBindings adjusts a stage's own samplers.
+	std::array<vk::DescriptorImageInfo, IR::SamplerHeapVariants> infos {};
+	for (uint32_t variant = 0; variant < IR::SamplerHeapVariants; ++variant) {
+		ShaderSamplerResource descriptor;
+		std::copy_n(key.words.begin(), key.words.size(), descriptor.fields);
+		if ((variant & 4u) == 0u) descriptor.fields[0] &= ~(0x7u << 12u); // no depth compare
+		if ((variant & 2u) != 0u) descriptor.SetPointFiltering();
+		infos[variant].sampler = m_context.GetSamplerCache().GetSampler(descriptor, (variant & 1u) != 0u);
+	}
+	vk::WriteDescriptorSet write {};
+	write.dstSet          = m_set;
+	write.dstBinding      = IR::SamplerHeapBinding;
+	write.dstArrayElement = group * IR::SamplerHeapVariants;
+	write.descriptorCount = IR::SamplerHeapVariants;
+	write.descriptorType  = vk::DescriptorType::eSampler;
+	write.pImageInfo      = infos.data();
+	m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
+	return true;
 }
 
 ImageHeap::~ImageHeap() {

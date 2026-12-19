@@ -196,6 +196,31 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 	return sampler_id;
 }
 
+uint32_t LoadHeapSampler(EmitterState& state, uint32_t slot) {
+	if (state.sampler_type == 0) {
+		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Samplers, 0u,
+		                             "sampler heap used without a sampler type");
+	}
+	if (state.sampler_heap_variable == 0) {
+		const auto array = state.builder.Type(spv::OpTypeArray, state.sampler_type,
+		                                      ConstantU32(state, IR::SamplerHeapCapacity));
+		state.sampler_heap_variable = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassUniformConstant, array), spv::StorageClassUniformConstant);
+		state.builder.AddAnnotation(spv::OpDecorate, state.sampler_heap_variable, spv::DecorationDescriptorSet,
+		                            IR::ImageHeapSet);
+		state.builder.AddAnnotation(spv::OpDecorate, state.sampler_heap_variable, spv::DecorationBinding,
+		                            IR::SamplerHeapBinding);
+		state.builder.AddName(state.sampler_heap_variable, "sampler_heap");
+	}
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, state.sampler_pointer_type, pointer, state.sampler_heap_variable,
+	                          slot);
+	const auto sampler_id = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, state.sampler_type, sampler_id, pointer);
+	DecorateNonUniformDescriptor(state, sampler_id, spv::CapabilitySampledImageArrayNonUniformIndexing);
+	return sampler_id;
+}
+
 uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id, uint32_t mip,
                           uint32_t array_index, bool sampler_dynamic) {
 	const auto& image_resource = state.program.info.images.at(resource);

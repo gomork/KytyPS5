@@ -93,8 +93,23 @@ uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_
 	return entry;
 }
 
+uint32_t EmitSamplerHeapGroup(EmitterState& state, uint32_t key, uint32_t mapping_offset,
+                              uint32_t search_iterations) {
+	// A dense mapping gives group 0 (the null descriptor) past its end; a keyed one ends with the
+	// group for keys it does not list: count, count (key, group) pairs, default group.
+	uint32_t default_id = 0;
+	if (search_iterations != 0u) {
+		const auto count = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset));
+		default_id = LoadFlattenedSrt(
+		    state, Binary(state, spv::OpIAdd, TypeU32(state),
+		                  Binary(state, spv::OpShiftLeftLogical, TypeU32(state), count, ConstantU32(state, 1u)),
+		                  ConstantU32(state, mapping_offset + 1u)));
+	}
+	return EmitIndirectResourceIndex(state, key, mapping_offset, search_iterations, 0u, default_id);
+}
+
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
-                                   uint32_t search_iterations, uint32_t default_resource) {
+                                   uint32_t search_iterations, uint32_t default_resource, uint32_t default_id) {
 	const auto mapping = ConstantU32(state, mapping_offset);
 	const auto count = LoadFlattenedSrt(state, mapping);
 	if (search_iterations == 0u) {
@@ -137,7 +152,8 @@ uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t m
 	                                 LoadFlattenedSrt(state, entry), key));
 	const auto resource = LoadFlattenedSrt(
 	    state, Binary(state, spv::OpIAdd, TypeU32(state), entry, ConstantU32(state, 1u)));
-	return Select(state, TypeU32(state), match, resource, ConstantU32(state, default_resource));
+	return Select(state, TypeU32(state), match, resource,
+	              default_id != 0u ? default_id : ConstantU32(state, default_resource));
 }
 
 uint32_t StorageBufferPackedStride(const EmitterState& state, const IR::MemoryInfo& mem) {

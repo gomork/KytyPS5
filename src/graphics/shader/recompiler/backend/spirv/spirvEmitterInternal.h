@@ -146,6 +146,7 @@ struct EmitterState {
 	std::array<ImageDefinition, IR::ImageBindingCount> images {};
 	std::array<ImageDefinition, IR::ImageBindingCount> heap_images {};
 	uint32_t                   sampler_variable                      = 0;
+	uint32_t                   sampler_heap_variable                 = 0; // IR::SamplerHeapBinding
 	uint32_t                   sampler_type                          = 0;
 	uint32_t                   sampler_pointer_type                  = 0;
 	uint32_t                   main_func                             = 0;
@@ -377,6 +378,8 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
                              uint32_t array_index = 0);
 
 uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index = 0);
+// The sampler at `slot` (a value id) of the sampler heap array.
+uint32_t LoadHeapSampler(EmitterState& state, uint32_t slot);
 
 uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id,
                           uint32_t mip = 0, uint32_t array_index = 0,
@@ -462,8 +465,13 @@ struct MemoryResourceAccess {
 void RecordTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, uint32_t index);
 void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte);
 
+// default_id, when nonzero, is the value id for keys the mapping does not list.
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
-                                   uint32_t search_iterations, uint32_t default_resource);
+                                   uint32_t search_iterations, uint32_t default_resource,
+                                   uint32_t default_id = 0);
+// The sampler heap group a table-selected sampler's key maps to (IR::SamplerResource::heap).
+uint32_t EmitSamplerHeapGroup(EmitterState& state, uint32_t key, uint32_t mapping_offset,
+                              uint32_t search_iterations);
 // Slot word of an image heap byte offset; offsets past the heap select the null element.
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 // A lazy slot word marks its element in the feedback bitmap; returns the word without the lazy bit.

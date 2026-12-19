@@ -842,7 +842,48 @@ struct KeyedMemo {
 	DescriptorValue              root_after;
 	std::vector<DescriptorValue> candidates; // interned children, in ordinal order
 	std::vector<uint32_t>        mapping;    // the mapping's key/ordinal pairs
+	// Sampler heap: the pairs hold sampler groups and a default group follows them; false when
+	// every key selects the root's own sampler (no mapping is kept then).
+	bool                         heap_mapped = false;
 };
+// Dense sampler tables (every row of a bounded table) on the sampler heap: the rows are read in one
+// span, and their groups replayed while the span's words are unchanged.
+struct DenseSamplerKey {
+	uint64_t base = 0, size = 0, first = 0, step = 0, count = 0;
+	bool     operator==(const DenseSamplerKey&) const = default;
+};
+struct DenseSamplerKeyHash {
+	size_t operator()(const DenseSamplerKey& k) const {
+		uint64_t h = 0xcbf29ce484222325ull;
+		for (const uint64_t v: {k.base, k.size, k.first, k.step, k.count}) h = (h ^ v) * 0x100000001b3ull;
+		return static_cast<size_t>(h);
+	}
+};
+struct DenseSamplerMemo {
+	std::vector<uint32_t> span;
+	std::vector<uint32_t> groups; // one per row; empty when every row is the null descriptor
+};
+thread_local std::unordered_map<DenseSamplerKey, DenseSamplerMemo, DenseSamplerKeyHash> t_dense_sampler_memo;
+thread_local uint64_t t_sampler_heap_keyed = 0, t_sampler_heap_dense = 0, t_sampler_heap_refused = 0;
+
+// Table-selected samplers through the sampler heap (IR::SamplerResource::heap). KYTY_SAMPLER_HEAP=0
+// or the file C:/Dev/kyty_samplerheap_off binds candidate samplers per stage instead (other shader
+// code: switching recompiles the shaders that select samplers).
+bool SamplerHeapEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SAMPLER_HEAP");
+		return value == nullptr || value[0] != '0';
+	}();
+	static std::atomic<int64_t> checked {0};
+	static std::atomic<bool>    off {false};
+	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	if (auto last = checked.load(std::memory_order_relaxed);
+	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		std::error_code ec;
+		off.store(std::filesystem::exists("C:/Dev/kyty_samplerheap_off", ec), std::memory_order_relaxed);
+	}
+	return enabled && !off.load(std::memory_order_relaxed);
+}
 thread_local std::unordered_map<KeyedMemoKey, KeyedMemo, KeyedMemoKeyHash> t_keyed_memo;
 thread_local uint64_t t_keyed_hits = 0, t_keyed_misses = 0, t_keyed_slow = 0;
 thread_local uint64_t t_dense_memo_hits = 0, t_dense_memo_misses = 0;
@@ -896,10 +937,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				for (uint32_t i = 0; i < 64u; ++i)
 					if (shapes[i].first != 0u) text += fmt::format(" [{:#x}: {} in {:.1f} ms]", i, shapes[i].first, shapes[i].second);
 				std::fprintf(stderr, "[diag] sampler table shapes 2s:%s; selector resolve %.1f ms, key loop %.1f ms, %llu keys; "
-				             "keyed memo %llu hits, %llu misses, %llu per-key\n",
+				             "keyed memo %llu hits, %llu misses, %llu per-key; sampler heap: %llu keyed, %llu dense, %llu refused\n",
 				             text.c_str(), resolve_total, loop_total, (unsigned long long)keys_total,
 				             (unsigned long long)t_keyed_hits, (unsigned long long)t_keyed_misses,
-				             (unsigned long long)t_keyed_slow);
+				             (unsigned long long)t_keyed_slow, (unsigned long long)t_sampler_heap_keyed,
+				             (unsigned long long)t_sampler_heap_dense, (unsigned long long)t_sampler_heap_refused);
+				t_sampler_heap_keyed = t_sampler_heap_dense = t_sampler_heap_refused = 0;
 				t_keyed_hits = t_keyed_misses = t_keyed_slow = 0;
 				resolve_total = loop_total = 0.0;
 				keys_total    = 0;
@@ -1363,6 +1406,80 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					return true;
 				}
 			}
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Sampler>) {
+				// Sampler heap: each row's mapping word is its sampler group; no candidates.
+				const auto row_step  = affine ? step : uint64_t {4};
+				const auto row_first = affine ? first : uint64_t {0};
+				const auto span_bytes = count != 0u ? (count - 1u) * row_step + descriptor_bytes : uint64_t {0};
+				if (pointer == nullptr && count != 0u && span_bytes <= 1024u * 1024u && (row_step & 3u) == 0u &&
+				    (row_first & 3u) == 0u && SamplerHeapEnabled() && runtime.image_heap != nullptr &&
+				    resource_index < program.info.samplers.size() && !program.info.samplers[resource_index].gather_lod) {
+					thread_local std::vector<uint32_t> span;
+					span.assign(span_bytes / 4u, 0u);
+					const auto captured_before = t_capture_ranges != nullptr ? t_capture_ranges->size() : 0u;
+					if (ReadScalarTable(table_base, table_size, row_first, runtime, span)) {
+						// Record the reads the per-row loop would have: one range per readable row.
+						if (t_capture_ranges != nullptr && t_capture_ranges->size() == captured_before + 1u) {
+							t_capture_ranges->pop_back();
+							const auto base = table_base & AddressMask & ~uint64_t {3};
+							for (uint64_t word = 0; word < count; ++word) {
+								const auto offset = row_first + word * row_step;
+								const auto words  = offset < table_size
+								                        ? std::min<uint64_t>(read_dwords, (table_size - offset) / 4u)
+								                        : uint64_t {0};
+								if (words != 0u) t_capture_ranges->emplace_back(base + offset, words * 4u);
+							}
+						}
+						const DenseSamplerKey memo_key {table_base, table_size, row_first, row_step, count};
+						auto                  found = t_dense_sampler_memo.find(memo_key);
+						bool                  usable = found != t_dense_sampler_memo.end() && found->second.span == span;
+						if (!usable) {
+							std::vector<uint32_t> groups(count, 0u);
+							bool                  any = false, refused = false;
+							for (uint64_t word = 0; word < count && !refused; ++word) {
+								DescriptorValue candidate {.dword_count = dword_count};
+								const auto      first_word = word * row_step / 4u;
+								std::copy_n(span.begin() + static_cast<ptrdiff_t>(first_word),
+								            std::min<size_t>(read_dwords, span.size() - first_word), candidate.dwords.begin());
+								if (!normalize(candidate))
+									return normalization_failed(row_first + word * row_step, static_cast<uint32_t>(word), step,
+									                            indirect.table_maximum ? "key" : "probe");
+								if (candidate == descriptors[resource_index]) continue; // the null root: group 0
+								uint32_t group = 0;
+								if (!runtime.image_heap->SamplerGroup(candidate, group)) refused = true;
+								groups[word] = group;
+								any |= group != 0u;
+							}
+							if (refused) {
+								++t_sampler_heap_refused;
+							} else {
+								if (t_dense_sampler_memo.size() >= 4096u) t_dense_sampler_memo.clear();
+								auto& memo = t_dense_sampler_memo[memo_key];
+								memo.span  = span;
+								if (any) memo.groups = std::move(groups);
+								else memo.groups.clear();
+								found  = t_dense_sampler_memo.find(memo_key);
+								usable = true;
+							}
+						}
+						if (usable) {
+							++t_sampler_heap_dense;
+							const auto& groups = found->second.groups;
+							if (!groups.empty()) {
+								const auto mapping_offset = snapshot.flattened_srt.size();
+								snapshot.flattened_srt.push_back(static_cast<uint32_t>(groups.size()));
+								snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), groups.begin(), groups.end());
+								auto& root                      = specializations[resource_index];
+								root.indirect_root              = resource_index;
+								root.indirect_mapping_offset    = static_cast<uint32_t>(mapping_offset);
+								root.indirect_search_iterations = 0u;
+								root.heap                       = true;
+							}
+							return true;
+						}
+					}
+				}
+			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
 			auto& heap_words = program.material_keys;
@@ -1590,11 +1707,19 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					uint64_t keys_hash = 0xcbf29ce484222325ull;
 					for (uint32_t entry = 0; entry < key_count; ++entry)
 						keys_hash = (keys_hash ^ selected_keys[entry]) * 0x100000001b3ull;
+					// Sampler heap: the pairs hold each key's sampler group, a default group follows
+					// them, and no candidates are bound. The heap can refuse a group when it is full:
+					// the table is then materialized with candidates (second round).
+					bool use_heap = SamplerHeapEnabled() && runtime.image_heap != nullptr &&
+					                resource_index < program.info.samplers.size() &&
+					                !program.info.samplers[resource_index].gather_lod;
+					bool heap_mapped = false;
+					for (;;) {
 					const KeyedMemoKey memo_key {table_base, table_size, low, static_cast<uint32_t>(span.size()),
 					                             indirect.table_stride, indirect.table_offset, indirect.table_immediate,
 					                             read_dwords,
 					                             (absolute_offsets ? 1u : 0u) | (byte_keys ? 2u : 0u) |
-					                                 (buffer_selector ? 4u : 0u) | (dword_count << 8u),
+					                                 (buffer_selector ? 4u : 0u) | (use_heap ? 8u : 0u) | (dword_count << 8u),
 					                             keys_hash};
 					const auto found = t_keyed_memo.find(memo_key);
 					if (found != t_keyed_memo.end() && found->second.span == span &&
@@ -1608,9 +1733,61 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 							child.indirect_root = resource_index;
 							specializations.push_back(child);
 						}
+						snapshot.flattened_srt.resize(mapping_offset + 1u + memo.mapping.size());
 						std::copy(memo.mapping.begin(), memo.mapping.end(),
 						          snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u));
+						heap_mapped = memo.heap_mapped;
 						++t_keyed_hits;
+					} else if (use_heap) {
+						const auto root_before = descriptors[resource_index];
+						snapshot.flattened_srt.resize(mapping_offset + 2u + key_count * 2u);
+						uint32_t default_group = 0;
+						bool     varied = false, refused = false;
+						for (uint32_t entry = 0; entry < key_count; ++entry) {
+							const auto      key = selected_keys[entry];
+							DescriptorValue candidate;
+							candidate.dword_count = dword_count;
+							if (!(absolute_offsets && key == UINT32_MAX)) {
+								const auto first = (offset_of(key) - low) / 4u;
+								std::copy_n(span.begin() + static_cast<ptrdiff_t>(first), read_dwords, candidate.dwords.begin());
+							}
+							if (!normalize(candidate))
+								return normalization_failed(offset_of(key), key, indirect.table_stride, "key");
+							uint32_t group = 0;
+							if (!runtime.image_heap->SamplerGroup(candidate, group)) {
+								refused = true;
+								break;
+							}
+							// As without the heap: the first key's sampler is the root's own (keys the
+							// mapping does not list select it); a bounded table's root stays null.
+							if (entry == 0 && !byte_keys) {
+								descriptors[resource_index] = candidate;
+								default_group               = group;
+							}
+							varied |= group != default_group;
+							snapshot.flattened_srt[mapping_offset + 1u + entry * 2u] = buffer_selector ? key * 4u : key;
+							snapshot.flattened_srt[mapping_offset + 2u + entry * 2u] = group;
+						}
+						if (refused) {
+							++t_sampler_heap_refused;
+							descriptors[resource_index] = root_before;
+							snapshot.flattened_srt.resize(mapping_offset + 1u + key_count * 2u);
+							use_heap = false;
+							continue;
+						}
+						snapshot.flattened_srt[mapping_offset + 1u + key_count * 2u] = default_group;
+						heap_mapped = varied;
+						if (t_keyed_memo.size() >= 4096u) t_keyed_memo.clear();
+						auto& memo       = t_keyed_memo[memo_key];
+						memo.span        = span;
+						memo.keys.assign(selected_keys.begin(), selected_keys.end());
+						memo.root_before = root_before;
+						memo.root_after  = descriptors[resource_index];
+						memo.candidates.clear();
+						memo.mapping.assign(snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u),
+						                    snapshot.flattened_srt.end());
+						memo.heap_mapped = heap_mapped;
+						++t_keyed_misses;
 					} else {
 						const auto root_before = descriptors[resource_index];
 						for (uint32_t entry = 0; entry < key_count; ++entry) {
@@ -1642,9 +1819,25 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						memo.mapping.assign(snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping_offset + 1u),
 						                    snapshot.flattened_srt.begin() +
 						                        static_cast<ptrdiff_t>(mapping_offset + 1u + key_count * 2u));
+						memo.heap_mapped = false;
 						++t_keyed_misses;
 					}
+					break;
+					}
 					keyed_done = true;
+					if (use_heap) {
+						++t_sampler_heap_keyed;
+						if (heap_mapped) {
+							auto& root                      = specializations[resource_index];
+							root.indirect_root              = resource_index;
+							root.indirect_mapping_offset    = static_cast<uint32_t>(mapping_offset);
+							root.indirect_search_iterations = std::bit_width(key_count);
+							root.heap                       = true;
+						} else {
+							snapshot.flattened_srt.resize(mapping_offset);
+						}
+						return true;
+					}
 				}
 			}
 			if (!keyed_done) ++t_keyed_slow;
@@ -2955,6 +3148,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		samplers[index].indirect_root = source.indirect_root;
 		samplers[index].indirect_mapping_offset = source.indirect_mapping_offset;
 		samplers[index].indirect_search_iterations = source.indirect_search_iterations;
+		samplers[index].heap = source.heap;
 	}
 	for (uint32_t index = 0; index < samplers.size(); ++index) {
 		const auto root = samplers[index].indirect_root;

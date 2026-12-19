@@ -42,6 +42,7 @@ struct ResourceSpecialization {
 		uint32_t indirect_root = SamplerResource::NoIndirectSampler;
 		uint32_t indirect_mapping_offset = 0;
 		uint32_t indirect_search_iterations = 0;
+		bool     heap = false; // The mapping selects sampler heap groups, not candidates.
 		bool operator==(const Sampler&) const = default;
 	};
 
