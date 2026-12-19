@@ -683,6 +683,17 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	return {id, nullptr, std::move(desc)};
 }
 
+// The file C:/Dev/kyty_samplermemo_off resolves every sampler of every binding again (A/B at run time).
+static bool SamplerMemoEnabled() {
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = std::filesystem::exists("C:/Dev/kyty_samplermemo_off");
+	}
+	return !off;
+}
+
 static vk::Sampler NativeSampler(RenderContext&                       context,
                                  const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                  uint32_t index,
@@ -863,10 +874,38 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			             target_bytes / 1073741824.0, shared, per_address.size());
 		}
 	}
-	prepared.samplers.reserve(program.info.samplers.size());
-	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
-		prepared.samplers.push_back(NativeSampler(
-		    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+	if (const auto count = program.info.samplers.size(); count != 0) {
+		// A stage binds its whole list of sampler candidates (Wolverine: ~47 per stage, ~160k per
+		// frame, the same descriptors frame after frame), and each one cost a sampler-cache lookup.
+		// Per module: the descriptors and samplers of its last binding, reused while they match.
+		struct SamplerMemo {
+			std::vector<ShaderRecompiler::IR::DescriptorValue> values;
+			std::vector<vk::Sampler>                           handles;
+		};
+		static std::unordered_map<uint64_t, SamplerMemo> memos; // by module id; GPU thread only
+		static uint64_t diag_hits = 0, diag_misses = 0, diag_samplers = 0;
+		static auto     diag_last = std::chrono::steady_clock::now();
+		auto&      memo = memos[runtime.module->id];
+		const bool same = SamplerMemoEnabled() && memo.handles.size() == count && memo.values == snapshot.samplers;
+		if (!same) {
+			memo.handles.clear();
+			memo.handles.reserve(count);
+			for (uint32_t i = 0; i < count; i++) {
+				memo.handles.push_back(NativeSampler(
+				    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+			}
+			memo.values = snapshot.samplers;
+		}
+		prepared.samplers.assign(memo.handles.begin(), memo.handles.end());
+		(same ? diag_hits : diag_misses)++;
+		diag_samplers += count;
+		if (const auto now = std::chrono::steady_clock::now(); now - diag_last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] sampler lists 2s: %llu bound (%llu samplers), %llu resolved again, %zu modules remembered\n",
+			             (unsigned long long)(diag_hits + diag_misses), (unsigned long long)diag_samplers,
+			             (unsigned long long)diag_misses, memos.size());
+			diag_hits = diag_misses = diag_samplers = 0;
+			diag_last = now;
+		}
 	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.info.user_data_registers) {
