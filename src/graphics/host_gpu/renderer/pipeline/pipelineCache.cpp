@@ -1079,6 +1079,36 @@ PipelineCache::~PipelineCache() {
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 }
 
+namespace {
+// The driver cache passes 4 GiB (Wolverine: 4.28 GB after ten days of changing shader code), and
+// Common::File reads and writes at most 4 GiB - 1 per call.
+constexpr size_t DriverCacheChunk = size_t {1} << 30u;
+
+size_t ReadDriverCacheBytes(Common::File& file, void* data, size_t size) {
+	size_t done = 0;
+	while (done < size) {
+		const auto part = static_cast<uint32_t>(std::min(size - done, DriverCacheChunk));
+		uint32_t   read = 0;
+		file.Read(static_cast<uint8_t*>(data) + done, part, &read);
+		done += read;
+		if (read != part) break;
+	}
+	return done;
+}
+
+size_t WriteDriverCacheBytes(Common::File& file, const void* data, size_t size) {
+	size_t done = 0;
+	while (done < size) {
+		const auto part    = static_cast<uint32_t>(std::min(size - done, DriverCacheChunk));
+		uint32_t   written = 0;
+		file.Write(static_cast<const uint8_t*>(data) + done, part, &written);
+		done += written;
+		if (written != part) break;
+	}
+	return done;
+}
+} // namespace
+
 void PipelineCache::InitializeDriverCache() {
 	const auto title_id = PipelineCacheTitleId();
 	if (title_id.empty()) {
@@ -1101,19 +1131,13 @@ void PipelineCache::InitializeDriverCache() {
 		Common::File file(m_driver_cache_path, Common::File::Mode::Read);
 		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
 		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-		if (file_size >= signature.size() + sizeof(uint64_t) &&
-		    file_size <= std::numeric_limits<uint32_t>::max()) {
+		if (file_size >= signature.size() + sizeof(uint64_t)) {
 			std::string cached_signature(signature.size(), '\0');
 			uint64_t    payload_hash = 0;
 			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
-			uint32_t signature_read = 0;
-			uint32_t hash_read      = 0;
-			uint32_t payload_read   = 0;
-			file.Read(cached_signature.data(), static_cast<uint32_t>(cached_signature.size()),
-			          &signature_read);
-			file.Read(&payload_hash, sizeof(payload_hash), &hash_read);
-			file.Read(initial_data.data(), static_cast<uint32_t>(initial_data.size()),
-			          &payload_read);
+			const auto signature_read = ReadDriverCacheBytes(file, cached_signature.data(), cached_signature.size());
+			const auto hash_read      = ReadDriverCacheBytes(file, &payload_hash, sizeof(payload_hash));
+			const auto payload_read   = ReadDriverCacheBytes(file, initial_data.data(), initial_data.size());
 			file.Close();
 			if (signature_read != cached_signature.size() || hash_read != sizeof(payload_hash) ||
 			    payload_read != initial_data.size() || cached_signature != signature ||
@@ -1183,8 +1207,7 @@ void PipelineCache::WriteDriverCache() const {
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
 		size   = 0;
 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
-		if (result != vk::Result::eSuccess || size == 0 ||
-		    size > std::numeric_limits<uint32_t>::max()) {
+		if (result != vk::Result::eSuccess || size == 0) {
 			break;
 		}
 		payload.resize(size);
@@ -1193,8 +1216,7 @@ void PipelineCache::WriteDriverCache() const {
 			break;
 		}
 	}
-	if (result != vk::Result::eSuccess || size == 0 ||
-	    size > std::numeric_limits<uint32_t>::max()) {
+	if (result != vk::Result::eSuccess || size == 0) {
 		PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {:.2f} MB)",
 		                 vk::to_string(result), static_cast<double>(size) / 1'000'000.0);
 		return;
@@ -1210,11 +1232,11 @@ void PipelineCache::WriteDriverCache() const {
 	auto temp_path = m_driver_cache_path;
 	temp_path += ".tmp";
 	Common::File file;
-	uint32_t     prefix_written  = 0;
-	uint32_t     payload_written = 0;
+	size_t       prefix_written  = 0;
+	size_t       payload_written = 0;
 	if (file.Create(temp_path)) {
-		file.Write(prefix.data(), static_cast<uint32_t>(prefix.size()), &prefix_written);
-		file.Write(payload.data(), static_cast<uint32_t>(payload.size()), &payload_written);
+		prefix_written  = WriteDriverCacheBytes(file, prefix.data(), prefix.size());
+		payload_written = WriteDriverCacheBytes(file, payload.data(), payload.size());
 	}
 	const bool flushed = !file.IsInvalid() && file.Flush();
 	file.Close();
