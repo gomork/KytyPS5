@@ -463,7 +463,7 @@ int DiagTimerKind(const ShaderComputeInputInfo& input_info, uint32_t split_pass)
 }
 
 int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind, uint64_t hash = 0) {
-	if (!Common::DiagTimingOn()) return -1;
+	if (!Common::DiagGpuTimersOn()) return -1;
 	// Draws record inside render passes, where a command-buffer reset is not allowed: their queries are
 	// reset from the host, so without that feature draws are not timed. Dispatches reset in the buffer.
 	const bool host_reset = context.GetGraphics().host_query_reset_enabled;
