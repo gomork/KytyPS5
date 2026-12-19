@@ -130,6 +130,10 @@ bool     SplitFingerprintEnabled();
 inline constexpr uint64_t WriteTrackCoverage = uint64_t {1} << 40u; // 2^28 pages, 32 MB bitmap
 inline constexpr uint64_t WriteTrackMinBytes = uint64_t {16} << 20u;
 bool WriteTrackingEnabled(); // KYTY_WRITE_TRACK=0 compiles without it
+// The device reads 0 from null-bound buffers (robustBufferAccess2 with nullDescriptor): an empty
+// scalar buffer then need not fold its reads to 0, it can keep the layout it was last bound with.
+void SetNullBufferReadsZero(bool value);
+bool EmptyScalarBufferKeepsLayout(); // false without null reads, or with the file C:/Dev/kyty_emptykeep_off
 uint64_t DiagMeshCounterAddress();
 [[nodiscard]] TranslateResult TranslateProgram(const Decoder::Program& decoded,
 	                                           const CompileOptions& options);

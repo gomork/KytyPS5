@@ -18,6 +18,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -567,6 +568,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.robust_buffer_access_enabled =
 	    robustness2.robustBufferAccess2 &&
 	    robustness2_props.robustStorageBufferAccessSizeAlignment == 1u;
+	ShaderRecompiler::SetNullBufferReadsZero(robustness2.robustBufferAccess2 && robustness2.nullDescriptor);
 	graphics.r8_srgb_views   = graphics.SamplesFiltered(vk::Format::eR8Srgb);
 	graphics.r8g8_srgb_views = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
 	constexpr auto blended_target = vk::FormatFeatureFlagBits::eColorAttachment |

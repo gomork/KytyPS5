@@ -459,6 +459,64 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 					summary += fmt::format(" S{}/{}/{}", m.indirect_root, m.indirect_mapping_offset, m.indirect_search_iterations);
 				std::fprintf(stderr, "[diag] pass 0x%llx specialization: %s\n",
 				             static_cast<unsigned long long>(key.split_target), summary.c_str());
+				// [diag] Fields that differ from the specialization of this pass's latest module with the
+				// same function code (why one function compiles several times).
+				for (auto m = program.modules.rbegin(); m != program.modules.rend(); ++m) {
+					if (m->diag_split_target != key.split_target ||
+					    !std::ranges::equal(m->function_code, function_code)) {
+						continue;
+					}
+					const auto& old = m->specialization;
+					std::string diff;
+					if (old.buffers.size() != spec.buffers.size() || old.images.size() != spec.images.size() ||
+					    old.samplers.size() != spec.samplers.size()) {
+						diff = fmt::format(" counts b{}/{} i{}/{} s{}/{}", old.buffers.size(), spec.buffers.size(),
+						                   old.images.size(), spec.images.size(), old.samplers.size(), spec.samplers.size());
+					}
+					const auto field = [&](const char* kind, size_t index, const char* name, uint64_t a, uint64_t b) {
+						if (a != b) diff += fmt::format(" {}{}.{} {}->{}", kind, index, name, a, b);
+					};
+					for (size_t k = 0; k < std::min(old.buffers.size(), spec.buffers.size()); ++k) {
+						const auto& a = old.buffers[k];
+						const auto& c = spec.buffers[k];
+						field("B", k, "stride", a.packed_stride, c.packed_stride);
+						field("B", k, "format", static_cast<uint64_t>(a.descriptor_format), static_cast<uint64_t>(c.descriptor_format));
+						field("B", k, "swizzle", a.descriptor_swizzle, c.descriptor_swizzle);
+						field("B", k, "zero_stride_oob", a.zero_stride_oob, c.zero_stride_oob);
+						field("B", k, "scalar_empty", a.scalar_empty, c.scalar_empty);
+						field("B", k, "track_writes", a.track_writes, c.track_writes);
+						field("B", k, "root", a.indirect_root, c.indirect_root);
+						field("B", k, "map", a.indirect_mapping_offset, c.indirect_mapping_offset);
+						field("B", k, "iter", a.indirect_search_iterations, c.indirect_search_iterations);
+					}
+					for (size_t k = 0; k < std::min(old.images.size(), spec.images.size()); ++k) {
+						const auto& a = old.images[k];
+						const auto& c = spec.images[k];
+						field("I", k, "class", static_cast<uint64_t>(a.numeric_class), static_cast<uint64_t>(c.numeric_class));
+						field("I", k, "dim", static_cast<uint64_t>(a.dimension), static_cast<uint64_t>(c.dimension));
+						field("I", k, "mips", a.mip_count, c.mip_count);
+						field("I", k, "conv", static_cast<uint64_t>(a.conversion_format), static_cast<uint64_t>(c.conversion_format));
+						field("I", k, "swizzle", a.shader_swizzle, c.shader_swizzle);
+						field("I", k, "srgb", static_cast<uint64_t>(a.srgb_decode), static_cast<uint64_t>(c.srgb_decode));
+						field("I", k, "root", a.indirect_root, c.indirect_root);
+						field("I", k, "map", a.indirect_mapping_offset, c.indirect_mapping_offset);
+						field("I", k, "iter", a.indirect_search_iterations, c.indirect_search_iterations);
+						field("I", k, "cube", a.cube, c.cube);
+						field("I", k, "skip_degamma", a.skip_degamma, c.skip_degamma);
+						field("I", k, "fmask", a.fmask, c.fmask);
+						field("I", k, "heap", a.heap, c.heap);
+					}
+					for (size_t k = 0; k < std::min(old.samplers.size(), spec.samplers.size()); ++k) {
+						const auto& a = old.samplers[k];
+						const auto& c = spec.samplers[k];
+						field("S", k, "root", a.indirect_root, c.indirect_root);
+						field("S", k, "map", a.indirect_mapping_offset, c.indirect_mapping_offset);
+						field("S", k, "iter", a.indirect_search_iterations, c.indirect_search_iterations);
+					}
+					std::fprintf(stderr, "[diag] pass 0x%llx specialization change:%s\n",
+					             static_cast<unsigned long long>(key.split_target), diff.empty() ? " none" : diff.c_str());
+					break;
+				}
 			}
 		}
 		std::error_code ec;

@@ -2620,6 +2620,26 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	// The layouts of the previous refresh, for buffers bound empty this time (see below).
 	const auto previous_buffers = specialization.buffers;
 	specialization.buffers.assign(program.info.buffers.size(), {});
+	// Buffers read only by scalar loads: those address by byte offset, so stride, format, swizzle and
+	// bounds mode do not change the code, and with null bindings reading 0 neither does emptiness.
+	// Their layout is canonical then; empty and real tables share one module.
+	std::vector<bool> scalar_only;
+	if (EmptyScalarBufferKeepsLayout()) {
+		scalar_only.assign(program.info.buffers.size(), false);
+		std::vector<bool> other(program.info.buffers.size(), false);
+		for (const auto& memory: program.memory_info) {
+			if (memory.resource >= scalar_only.size()) continue;
+			if (memory.kind == ResourceKind::ScalarBuffer) scalar_only[memory.resource] = true;
+			else if (memory.kind == ResourceKind::Buffer || memory.kind == ResourceKind::IndirectBuffer)
+				other[memory.resource] = true;
+		}
+		for (size_t k = 0; k < scalar_only.size(); ++k) {
+			const auto& resource = program.info.buffers[k];
+			scalar_only[k] = scalar_only[k] && !other[k] && resource.scalar &&
+			                 resource.indirect_root == BufferResource::NoIndirectBuffer &&
+			                 resource.indirect_resources.empty();
+		}
+	}
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
@@ -2669,21 +2689,32 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		buffer.descriptor_swizzle = base.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7);
 		buffer.zero_stride_oob    = descriptor.OutOfBounds() == 0u && stride == 0u;
 		buffer.scalar_empty       = base.scalar && descriptor.GetSize() == 0u;
+		if (i < scalar_only.size() && scalar_only[i] && buffer.indirect_root == BufferResource::NoIndirectBuffer) {
+			buffer.packed_stride      = 0;
+			buffer.descriptor_format  = Prospero::BufferFormat::kInvalid;
+			buffer.descriptor_swizzle = DstSel(4, 5, 6, 7);
+			buffer.zero_stride_oob    = false;
+			buffer.scalar_empty       = false;
+		}
 		// Indirect groups pick their buffer at run time: they keep whole-range marking.
 		buffer.track_writes = base.written && !base.scalar && base.indirect_root == BufferResource::NoIndirectBuffer &&
 		                      buffer.indirect_root == BufferResource::NoIndirectBuffer && i < program.info.buffers.size() &&
 		                      WriteTrackingEnabled() && descriptor.GetSize() >= WriteTrackMinBytes &&
 		                      descriptor.Base48() + descriptor.GetSize() <= WriteTrackCoverage;
-		if (descriptor.GetSize() == 0u && !base.scalar && i < previous_buffers.size() &&
-		    previous_buffers[i].indirect_root == buffer.indirect_root) {
+		if (descriptor.GetSize() == 0u && (!base.scalar || EmptyScalarBufferKeepsLayout()) &&
+		    i < previous_buffers.size() && previous_buffers[i].indirect_root == buffer.indirect_root) {
 			// Every access to an empty buffer is out of bounds whatever its stride or format, so it
 			// keeps the layout it was last bound with: dispatches that bind a null descriptor in
 			// place of a real buffer then share one module instead of compiling a second one.
+			// Scalar buffers too when null bindings read 0: their reads then stay instead of folding
+			// to 0 (Wolverine's material passes bind an empty or a 16-byte-stride table at B3 and
+			// B20, which compiled each material function 3-4 times, ~7 s each).
 			const auto& previous      = previous_buffers[i];
 			buffer.packed_stride      = previous.packed_stride;
 			buffer.descriptor_format  = previous.descriptor_format;
 			buffer.descriptor_swizzle = previous.descriptor_swizzle;
 			buffer.zero_stride_oob    = previous.zero_stride_oob;
+			buffer.scalar_empty       = previous.scalar_empty;
 			static std::atomic<uint32_t> diag_kept {0};
 			if (const auto count = diag_kept.fetch_add(1) + 1u; count <= 3u || (count & (count - 1u)) == 0u) {
 				std::fprintf(stderr, "[diag] empty buffer %u keeps its layout (stride word 0x%x), #%u\n", i,

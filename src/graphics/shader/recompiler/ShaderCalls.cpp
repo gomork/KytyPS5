@@ -424,6 +424,19 @@ uint64_t SplitFingerprintAddress() {
 	return g_split_fingerprint_address;
 }
 
+namespace {
+std::atomic<bool> g_null_buffer_reads_zero {false};
+} // namespace
+
+void SetNullBufferReadsZero(bool value) {
+	g_null_buffer_reads_zero = value;
+}
+
+bool EmptyScalarBufferKeepsLayout() {
+	static const bool off = std::filesystem::exists("C:/Dev/kyty_emptykeep_off");
+	return g_null_buffer_reads_zero && !off;
+}
+
 bool WriteTrackingEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_WRITE_TRACK");
