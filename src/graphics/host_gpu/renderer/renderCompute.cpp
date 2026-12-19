@@ -616,7 +616,26 @@ static bool SplitSkipEnabled() {
 	return enabled && !off;
 }
 
-bool RenderExecutor::SplitPassesInUse(std::vector<uint8_t>& run) {
+// The census waits for the GPU; the passes of functions used by one of the program's last N
+// censuses can be recorded meanwhile (those not used after all exit at once, as every pass did
+// before the census existed). Opt-in, KYTY_SPLIT_PREDICT=N or the file C:/Dev/kyty_splitpredict_on
+// (N = 16): in Wolverine gameplay it halves the census wait (~230 -> 120-165 ms per 2 s) but ~40%
+// of the passes recorded ahead are unused, and the frame rate does not change (A/B 8.6 vs 8.7 fps).
+static uint64_t SplitPredictWindow() {
+	static const uint64_t window = [] {
+		const char* value = std::getenv("KYTY_SPLIT_PREDICT");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+	}();
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_splitpredict_on");
+	}
+	return window != 0u ? window : on ? 16u : 0u;
+}
+
+bool RenderExecutor::SplitCensusRecord() {
 	auto* fingerprints = m_context.GetSplitFingerprints();
 	if (fingerprints == nullptr) return false;
 	auto& graphics = m_context.GetGraphics();
@@ -669,8 +688,14 @@ bool RenderExecutor::SplitPassesInUse(std::vector<uint8_t>& run) {
 	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1, &after,
 	                        0, nullptr, 0, nullptr);
-	scheduler.Wait(scheduler.CurrentTick());
-	scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1u);
+	return true;
+}
+
+bool RenderExecutor::SplitCensusRead(uint64_t tick, std::vector<uint8_t>& run) {
+	auto& scheduler = m_context.GetCommandScheduler();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	auto* words = reinterpret_cast<volatile uint32_t*>(m_fp_summary->Mapped().data());
 	if (words[8] != 0u) return false; // more workgroups than fingerprints: run them all
 	{
 		// [diag] Would a prediction from this program's last 8 censuses have covered this one? Counts
@@ -699,12 +724,64 @@ bool RenderExecutor::SplitPassesInUse(std::vector<uint8_t>& run) {
 		}
 		h.bits[h.next++ % 8u] = now_bits;
 		h.filled = std::min(h.filled + 1u, 8u);
+		{
+			// [diag] The same for longer memories: a function counts as predicted if one of this
+			// program's last W censuses used it. Per W: censuses with a function outside, missed
+			// functions, and the predicted functions (what a predicting dispatch would record).
+			struct Sticky {
+				std::array<uint64_t, 256> seen {}; // census number + 1 of the last use
+				uint64_t                  count = 0;
+			};
+			static constexpr std::array<uint64_t, 4> Windows {8u, 32u, 128u, 512u};
+			static std::unordered_map<uint64_t, Sticky> stickies;
+			static std::array<uint64_t, 4> miss_census {}, miss_bits {}, predicted {};
+			static uint64_t sticky_censuses = 0, sticky_used = 0;
+			static auto     sticky_last = std::chrono::steady_clock::now();
+			auto& sticky = stickies[m_context.GetPipelineCache().SplitHash()];
+			++sticky.count;
+			if (sticky.count > 8u) {
+				++sticky_censuses;
+				for (size_t w = 0; w < Windows.size(); ++w) {
+					uint32_t missing = 0;
+					for (uint32_t bit = 1; bit < 256u; ++bit) {
+						const bool used = ((now_bits[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
+						const bool known = sticky.seen[bit] != 0u && sticky.count - sticky.seen[bit] <= Windows[w];
+						missing += used && !known ? 1u : 0u;
+						predicted[w] += known ? 1u : 0u;
+						if (w == 0u) sticky_used += used ? 1u : 0u;
+					}
+					miss_bits[w] += missing;
+					miss_census[w] += missing != 0u ? 1u : 0u;
+				}
+			}
+			for (uint32_t bit = 1; bit < 256u; ++bit) {
+				if (((now_bits[bit >> 5u] >> (bit & 31u)) & 1u) != 0u) sticky.seen[bit] = sticky.count;
+			}
+			if (const auto t = std::chrono::steady_clock::now(); t - sticky_last > std::chrono::seconds(2)) {
+				std::string text;
+				for (size_t w = 0; w < Windows.size(); ++w)
+					text += fmt::format(" [last {}: {} censuses miss, {} functions missed, {} predicted]", Windows[w],
+					                    miss_census[w], miss_bits[w], predicted[w]);
+				std::fprintf(stderr, "[diag] split census memory 2s: %llu censuses, %llu functions used;%s\n",
+				             (unsigned long long)sticky_censuses, (unsigned long long)sticky_used, text.c_str());
+				miss_census = miss_bits = predicted = {};
+				sticky_censuses = sticky_used = 0;
+				sticky_last = t;
+			}
+		}
 		if (const auto t = std::chrono::steady_clock::now(); t - last > std::chrono::seconds(2)) {
 			std::fprintf(stderr, "[diag] split census prediction 2s: %llu censuses, %llu with functions outside the last 8 "
 			             "(%llu of %llu used bits)\n", (unsigned long long)censuses, (unsigned long long)misses,
 			             (unsigned long long)missed_bits, (unsigned long long)used_bits);
 			censuses = misses = missed_bits = used_bits = 0;
 			last = t;
+		}
+	}
+	{
+		auto& memory = m_split_memory[m_context.GetPipelineCache().SplitHash()];
+		++memory.count;
+		for (uint32_t bit = 1; bit < 256u; ++bit) {
+			if (((words[bit >> 5u] >> (bit & 31u)) & 1u) != 0u) memory.seen[bit] = memory.count;
 		}
 	}
 	const auto& targets = m_context.GetPipelineCache().SplitTargets();
@@ -776,76 +853,130 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 	} diag_report {cache, diag_start, diag_passes};
 	diag_passes = cache.SplitPassCount();
 	if (diag_passes > 1u) ++g_diag_multi_pass;
-	// Only the passes whose function a workgroup of pass 0 calls (see SplitPassesInUse).
-	std::vector<uint8_t> run;
-	{
-		static uint64_t diag_dispatches = 0, diag_census = 0, diag_passes_total = 0, diag_skipped = 0;
-		static double   diag_wait_ms    = 0.0;
-		static auto     diag_last       = std::chrono::steady_clock::now();
-		if (cache.SplitPassCount() > 3u) {
-			++diag_dispatches;
-			diag_passes_total += cache.SplitPassCount() - 1u;
-			if (m_split_fp.recorded && SplitSkipEnabled()) {
-				const auto start = std::chrono::steady_clock::now();
-				if (SplitPassesInUse(run)) {
-					++diag_census;
-					for (size_t i = 1; i < run.size(); ++i) diag_skipped += run[i] == 0u ? 1u : 0u;
-				} else {
-					run.clear();
+	// Only the passes whose function a workgroup of pass 0 calls (see SplitCensusRecord). The census
+	// needs the GPU to finish pass 0 and everything before it. Meanwhile the passes of the functions
+	// this program's last censuses used are recorded and submitted; after it, the used ones left.
+	auto&                scheduler   = m_context.GetCommandScheduler();
+	const auto           count       = cache.SplitPassCount();
+	if (count <= 1u) { // not a split dispatch
+		m_split_fp = {};
+		cache.BeginSplitDispatch();
+		return;
+	}
+	std::vector<uint8_t> done(count, 0u);
+	uint64_t             census_tick = 0;
+	bool                 census      = false;
+	if (count > 3u && m_split_fp.recorded && SplitSkipEnabled() && SplitCensusRecord()) {
+		census      = true;
+		census_tick = scheduler.CurrentTick();
+		scheduler.Flush();
+	}
+	m_split_fp = {};
+	// Records the passes of `want` that are not recorded yet.
+	const auto record = [&](const std::vector<uint8_t>& want) {
+		const auto wanted = [&](uint32_t pass) { return want[pass] != 0u && done[pass] == 0u; };
+		// Looks up the programs of the passes from `first` on and starts their missing pipeline
+		// builds in parallel, before any of them dispatches.
+		const auto prefetch_from = [&](uint32_t first) {
+			m_split_prefetch = true;
+			for (uint32_t pass = first; pass < count; ++pass) {
+				if (!wanted(pass)) continue;
+				cache.SetSplitPass(pass);
+				dispatch_pass();
+			}
+			m_split_prefetch = false;
+		};
+		if (count > 1u && cache.SplitPrefetchNeeded()) prefetch_from(1u);
+		// The passes' SRT walks, done ahead on worker threads (the GPU thread repeats any that failed).
+		if (count > 2u && PipelineCache::SplitPrewalkEnabled()) {
+			cache.SetSplitPrewalk(true);
+			for (uint32_t pass = 1; pass < count; ++pass) {
+				if (!wanted(pass)) continue;
+				cache.SetSplitPass(pass);
+				dispatch_pass();
+			}
+			cache.SetSplitPrewalk(false);
+			cache.RunPrewalks();
+		}
+		for (uint32_t pass = 1; pass < count; ++pass) {
+			if (!wanted(pass)) continue;
+			cache.SetSplitPass(pass);
+			g_diag_split_pass = pass;
+			// A pass whose module has no pipeline yet (a new specialization of a pass seen before)
+			// stops here, so it and the passes after it build in parallel instead of one by one.
+			m_split_check_stall = true;
+			dispatch_pass();
+			m_split_check_stall = false;
+			if (m_split_stalled) {
+				m_split_stalled = false;
+				prefetch_from(pass);
+				cache.SetSplitPass(pass);
+				dispatch_pass();
+			}
+			done[pass] = 1u;
+		}
+	};
+	std::vector<uint8_t> want(count, 1u);
+	std::vector<uint8_t> predicted;
+	uint32_t             predicted_count = 0;
+	if (const auto window = SplitPredictWindow(); census && window != 0u) {
+		if (const auto found = m_split_memory.find(cache.SplitHash()); found != m_split_memory.end()) {
+			const auto& memory  = found->second;
+			const auto& targets = cache.SplitTargets();
+			predicted.assign(count, 0u);
+			for (size_t i = 0; i < targets.size(); ++i) {
+				const int bit = SplitFingerprintBit(targets[i]);
+				if (bit > 0 && memory.seen[bit] != 0u && memory.count - memory.seen[bit] < window) {
+					predicted[i + 1u] = 1u;
+					++predicted_count;
 				}
-				diag_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			}
+			if (predicted_count != 0u) {
+				record(predicted);
+				scheduler.Flush();
 			}
 		}
+	}
+	{
+		// [diag] Per 2 s: censuses, the time waiting for them, and the passes by fate.
+		static uint64_t diag_dispatches = 0, diag_census = 0, diag_passes_total = 0, diag_skipped = 0;
+		static uint64_t diag_predicted = 0, diag_predicted_unused = 0, diag_late = 0;
+		static double   diag_wait_ms   = 0.0;
+		static auto     diag_last      = std::chrono::steady_clock::now();
+		if (count > 3u) {
+			++diag_dispatches;
+			diag_passes_total += count - 1u;
+		}
+		if (census) {
+			const auto           start = std::chrono::steady_clock::now();
+			std::vector<uint8_t> run;
+			if (SplitCensusRead(census_tick, run) && run.size() == count) {
+				++diag_census;
+				want = std::move(run);
+				for (uint32_t pass = 1; pass < count; ++pass) {
+					const bool ahead = predicted_count != 0u && predicted[pass] != 0u;
+					diag_skipped += want[pass] == 0u && !ahead ? 1u : 0u;
+					diag_predicted_unused += want[pass] == 0u && ahead ? 1u : 0u;
+					diag_late += want[pass] != 0u && !ahead ? 1u : 0u;
+				}
+				diag_predicted += predicted_count;
+			}
+			diag_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		}
 		if (const auto now = std::chrono::steady_clock::now(); now - diag_last > std::chrono::seconds(2)) {
-			std::fprintf(stderr, "[diag] split pass skip 2s: %llu dispatches, %llu with a census (%.1f ms waiting), %llu of %llu passes skipped\n",
+			std::fprintf(stderr, "[diag] split pass skip 2s: %llu dispatches, %llu with a census (%.1f ms waiting), %llu of %llu passes skipped; "
+			             "%llu recorded ahead (%llu of them unused), %llu after the census\n",
 			             (unsigned long long)diag_dispatches, (unsigned long long)diag_census, diag_wait_ms,
-			             (unsigned long long)diag_skipped, (unsigned long long)diag_passes_total);
+			             (unsigned long long)diag_skipped, (unsigned long long)diag_passes_total,
+			             (unsigned long long)diag_predicted, (unsigned long long)diag_predicted_unused,
+			             (unsigned long long)diag_late);
 			diag_dispatches = diag_census = diag_passes_total = diag_skipped = 0;
+			diag_predicted = diag_predicted_unused = diag_late = 0;
 			diag_wait_ms = 0.0;
 			diag_last    = now;
 		}
 	}
-	m_split_fp = {};
-	const auto skipped = [&](uint32_t pass) { return pass < run.size() && run[pass] == 0u; };
-	// Looks up the programs of the passes from `first` on and starts their missing pipeline
-	// builds in parallel, before any of them dispatches.
-	const auto prefetch_from = [&](uint32_t first) {
-		m_split_prefetch = true;
-		for (uint32_t pass = first; pass < cache.SplitPassCount(); ++pass) {
-			if (skipped(pass)) continue;
-			cache.SetSplitPass(pass);
-			dispatch_pass();
-		}
-		m_split_prefetch = false;
-	};
-	if (cache.SplitPassCount() > 1u && cache.SplitPrefetchNeeded()) prefetch_from(1u);
-	// The passes' SRT walks, done ahead on worker threads (the GPU thread repeats any that failed).
-	if (cache.SplitPassCount() > 2u && PipelineCache::SplitPrewalkEnabled()) {
-		cache.SetSplitPrewalk(true);
-		for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
-			if (skipped(pass)) continue;
-			cache.SetSplitPass(pass);
-			dispatch_pass();
-		}
-		cache.SetSplitPrewalk(false);
-		cache.RunPrewalks();
-	}
-	for (uint32_t pass = 1; pass < cache.SplitPassCount(); ++pass) {
-		if (skipped(pass)) continue;
-		cache.SetSplitPass(pass);
-		g_diag_split_pass = pass;
-		// A pass whose module has no pipeline yet (a new specialization of a pass seen before)
-		// stops here, so it and the passes after it build in parallel instead of one by one.
-		m_split_check_stall = true;
-		dispatch_pass();
-		m_split_check_stall = false;
-		if (m_split_stalled) {
-			m_split_stalled = false;
-			prefetch_from(pass);
-			cache.SetSplitPass(pass);
-			dispatch_pass();
-		}
-	}
+	record(want);
 	cache.BeginSplitDispatch();
 }
 

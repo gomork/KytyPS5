@@ -256,7 +256,17 @@ private:
 	vk::PipelineLayout      m_fp_or_layout   = nullptr;
 	vk::Pipeline            m_fp_or_pipeline = nullptr;
 	std::unique_ptr<Buffer> m_fp_summary;
-	bool                    SplitPassesInUse(std::vector<uint8_t>& run);
+	// The census of a split dispatch: SplitCensusRecord records it after pass 0; SplitCensusRead waits
+	// for the command buffer it was submitted in (tick) and gives the passes whose function is used.
+	bool SplitCensusRecord();
+	bool SplitCensusRead(uint64_t tick, std::vector<uint8_t>& run);
+	// Functions the last censuses of each split program used (census number + 1 per fingerprint
+	// bit): their passes are recorded while the GPU still works towards the census.
+	struct SplitCensusMemory {
+		std::array<uint64_t, 256> seen {};
+		uint64_t                  count = 0;
+	};
+	std::unordered_map<uint64_t, SplitCensusMemory> m_split_memory;
 	// Submits the command buffer every few draws and dispatches, so the GPU works while the rest of a
 	// frame is recorded and a wait for its results (split-pass census, readbacks) finds little queued.
 	void                    SubmitPeriodically();
