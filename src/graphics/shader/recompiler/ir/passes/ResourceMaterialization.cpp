@@ -2505,12 +2505,14 @@ struct DiagMatScope {
 };
 } // namespace
 
-bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out) {
+bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out, bool own_scratch) {
 	out.ok = false;
 	out.reads.clear();
 	if (!plan.resource_tracking_complete) return false;
+	if (own_scratch) out.scratch.assign(plan.srt_scratch.size(), 0u);
+	else out.scratch.clear();
 	SrtWalkerSetWorker(true);
-	const bool walked = WalkSrt(plan, runtime, out.flat, &out.reads);
+	const bool walked = WalkSrt(plan, runtime, out.flat, &out.reads, own_scratch ? out.scratch.data() : nullptr);
 	const bool bailed = SrtWalkerBailed();
 	SrtWalkerSetWorker(false);
 	out.ok = walked && !bailed;
@@ -2541,6 +2543,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	bool walked = false;
 	if (prewalk != nullptr && prewalk->ok) {
 		// Walked ahead on a worker thread: same plan, same runtime, no GPU-written loads.
+		if (prewalk->scratch.size() == program.srt_scratch.size() && !prewalk->scratch.empty())
+			std::copy(prewalk->scratch.begin(), prewalk->scratch.end(), program.srt_scratch.begin());
 		snapshot.flattened_srt = prewalk->flat;
 		if (capture_reads) reads.insert(reads.end(), prewalk->reads.begin(), prewalk->reads.end());
 		snapshot.gpu_fills.clear();

@@ -1623,14 +1623,17 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 }
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
-             std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+             std::vector<std::pair<uint64_t, uint64_t>>* reads, uint64_t* own_scratch) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
+	// The walker addresses its scratch through an argument: a caller's own scratch (of the plan's
+	// size) lets several threads walk one plan at once.
+	auto* const scratch = own_scratch != nullptr ? own_scratch : plan.srt_scratch.data();
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	t_running_walker = plan.srt_code.get();
 	const auto diag_start = __rdtsc();
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
+	                                                     scratch, runtime.shader_base);
 	t_running_walker = nullptr;
 	if (Common::DiagTimingOn()) {
 		// [diag] Walker cost by plan: walks, TSC ticks, code bytes, flat reads, captured loads.
@@ -1648,13 +1651,13 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		e.ticks += now - diag_start;
 		e.code  = plan.srt_code->getSize();
 		e.flat  = plan.srt_reads.size();
-		if (end != nullptr) e.loads += static_cast<uint64_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+		if (end != nullptr) e.loads += static_cast<uint64_t>(end - (scratch + plan.srt_captures / 8u));
 		total_walks++;
 		total_ticks += now - diag_start;
 		if (plan.srt_code->getSize() > 50'000u) {
 			big_walks++;
 			big_ticks += now - diag_start;
-			if (end != nullptr) big_loads += static_cast<uint64_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+			if (end != nullptr) big_loads += static_cast<uint64_t>(end - (scratch + plan.srt_captures / 8u));
 		}
 		constexpr uint64_t TicksPerSecond = 4'700'000'000ull; // 9800X3D TSC ~4.7 GHz (approximate)
 		if (now - last > 2u * TicksPerSecond) {
@@ -1683,7 +1686,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
-		const std::span captured {plan.srt_scratch.data() + plan.srt_captures / 8u, end};
+		const std::span captured {scratch + plan.srt_captures / 8u, end};
 		const auto      first = reads->size();
 		reads->resize(first + captured.size());
 		std::ranges::transform(captured, reads->data() + first, [](uint64_t address) {

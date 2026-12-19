@@ -69,9 +69,12 @@ bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePl
 struct SrtPrewalk {
 	std::vector<uint32_t>                      flat;
 	std::vector<std::pair<uint64_t, uint64_t>> reads; // the walk's captured loads
+	// The walk's results when it did not use the plan's scratch (several walks of one plan can
+	// then be pending at once); MaterializeResources copies them into the plan.
+	std::vector<uint64_t>                      scratch;
 	bool                                       ok = false;
 };
-bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out);
+bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out, bool own_scratch = false);
 // [diag] Time the sections of the following MaterializeResources calls on this thread.
 void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end = UINT32_MAX);
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,

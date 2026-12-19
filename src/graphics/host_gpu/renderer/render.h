@@ -176,6 +176,9 @@ private:
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
+	// Draw look-ahead (PipelineCache::BeginDrawScan): queues the SRT walks of the draw the registers
+	// describe. It changes nothing else; what the draw really does is decided when it executes.
+	void ScanDraw(CommandBuffer& buffer, const DrawIndirectArgs& indirect);
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;

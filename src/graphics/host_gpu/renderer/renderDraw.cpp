@@ -1420,6 +1420,13 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	return emit.has_value();
 }
 
+void RenderExecutor::ScanDraw(CommandBuffer& buffer, const DrawIndirectArgs& indirect) {
+	if (!DrawHasValidVertexShader(buffer.GetShaders())) return;
+	DrawRenderState state {.indirect_offsets = indirect.offsets, .indirect_draw = indirect.address != 0};
+	if (!GetDrawTopology(buffer.GetUserConfig(), state.topology)) return;
+	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();

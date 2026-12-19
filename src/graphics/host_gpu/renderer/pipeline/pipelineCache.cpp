@@ -25,6 +25,7 @@
 
 #include <thread>
 #include <functional>
+#include <immintrin.h>
 #include <condition_variable>
 #include <algorithm>
 #include <array>
@@ -627,6 +628,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	                                   : UINT64_MAX;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	auto entry = m_program_cache.find(m_lookup_key);
+	if (m_draw_scan) {
+		// Draw look-ahead: queue this program's walk. Programs with call tables refresh their source
+		// first, and unknown programs translate: both happen when the draw executes.
+		if (entry != m_program_cache.end() && !entry->second.call_source && !entry->second.skip_dispatch &&
+		    options.stage != ShaderType::Compute && m_draw_job_count < DrawWalkJobsMax &&
+		    entry->second.resource_plan.resource_tracking_complete) {
+			auto& job       = m_draw_jobs[m_draw_job_count++];
+			job.program     = &entry->second;
+			job.shader_base = runtime.shader_base;
+			job.user_data.assign(user_data.begin(), user_data.end());
+		}
+		return nullptr;
+	}
 	const auto bind = [&](const ShaderModule& module) {
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
@@ -706,11 +720,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				m_split_diag.refresh0 += std::chrono::duration<double, std::milli>(diag_restore_start - diag_refresh_start).count();
 			}
 		} else {
-			module = cached.FindModule<false>(runtime, push_data);
+			const auto* prewalk = m_draw_job_cursor < m_draw_job_count && options.stage != ShaderType::Compute
+			                          ? TakeDrawWalk(cached, runtime) : nullptr;
+			module = cached.FindModule<false>(runtime, push_data, prewalk);
 		}
 		if (module != nullptr) return bind(*module);
 	}
 	if (m_split_prewalk) return nullptr; // nothing is translated while collecting pre-walks
+	CancelDrawWalks(); // translation replaces plans the queued walks may be using
 
 	options.shader_hash     = params.hash;
 	options.user_data       = user_data;
@@ -1352,6 +1369,13 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	if (m_draw_scan) {
+		// Draw look-ahead: the lookups queue the stages' walks, in the order execution takes them.
+		if (pixel_active) GetProgram(pixel_params, pixel_info, push_data);
+		for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) GetProgram(vertex_params[i], vertex_info[i], push_data);
+		vertex_info[0].stage.module = nullptr;
+		return;
+	}
 	if (pixel_active) {
 		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
 		for (const auto& output: pixel_module.info.info.outputs) {
@@ -1845,6 +1869,176 @@ void PipelineCache::RunPrewalks() {
 		diag_ms   = 0.0;
 		diag_last = now;
 	}
+}
+
+// Opt-in for now: walking alone saves ~1 us per stage lookup (~2.5% of the GPU thread in Wolverine
+// gameplay), which does not show as frame rate; it is the base for preparing more of a draw ahead.
+// KYTY_DRAW_PREWALK=1, or at run time the file C:/Dev/kyty_drawprewalk_on (polled every 2 s).
+bool PipelineCache::DrawPrewalkEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_PREWALK");
+		return value != nullptr && value[0] == '1';
+	}();
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_drawprewalk_on");
+	}
+	return enabled || on;
+}
+
+namespace {
+// Worker threads for draw look-ahead walks. The GPU thread publishes a count and goes on; workers
+// take indices in order and run them. A worker may arrive at an index late, or after the GPU thread
+// has closed the batch: the job's state decides who owns it (PipelineCache::RunDrawWalk).
+class DrawWalkPool {
+public:
+	explicit DrawWalkPool(std::function<void(size_t)> run): m_run(std::move(run)) {
+		const auto count = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 3, 1, 6);
+		for (int i = 0; i < count; ++i)
+			std::thread([this] { Work(); }).detach();
+	}
+	void Publish(size_t count) {
+		m_next.store(0);
+		m_count.store(count);
+		{
+			std::scoped_lock lock(m_mutex);
+			++m_epoch;
+		}
+		m_wake.notify_all();
+	}
+	void Stop() { m_count.store(0); }
+
+private:
+	[[nodiscard]] bool HasWork() const {
+		return m_next.load(std::memory_order_relaxed) < m_count.load(std::memory_order_relaxed);
+	}
+	void Work() {
+		uint64_t seen = 0;
+		for (;;) {
+			while (HasWork()) {
+				const auto index = m_next.fetch_add(1);
+				if (index < m_count.load()) m_run(index);
+			}
+			// Windows follow each other within microseconds while draws run: spin before sleeping.
+			bool found = false;
+			for (int spin = 0; spin < 4000 && !found; ++spin) {
+				found = HasWork();
+				if (!found) _mm_pause();
+			}
+			if (found) continue;
+			std::unique_lock lock(m_mutex);
+			m_wake.wait(lock, [&] { return m_epoch != seen; });
+			seen = m_epoch;
+		}
+	}
+	std::function<void(size_t)> m_run;
+	std::mutex                  m_mutex;
+	std::condition_variable     m_wake;
+	std::atomic<size_t>         m_next {0}, m_count {0};
+	uint64_t                    m_epoch = 0;
+};
+
+DrawWalkPool& GetDrawWalkPool(std::function<void(size_t)> run) {
+	static DrawWalkPool pool(std::move(run));
+	return pool;
+}
+} // namespace
+
+// On a worker thread.
+void PipelineCache::RunDrawWalk(size_t index) {
+	auto&   job      = m_draw_jobs[index];
+	uint8_t expected = DrawWalkJob::Pending;
+	if (!job.state.compare_exchange_strong(expected, DrawWalkJob::Running)) return;
+	const ShaderRecompiler::IR::SrtRuntime runtime {
+	    .user_data                  = job.user_data,
+	    .shader_base                = job.shader_base,
+	    .read_specialization_memory = ReadShaderGuestMemory,
+	    .image_heap                 = m_image_heap,
+	};
+	ShaderRecompiler::IR::PrewalkSrt(job.program->resource_plan, runtime, job.walk, true);
+	job.state.store(DrawWalkJob::Done);
+}
+
+void PipelineCache::BeginDrawScan() {
+	CancelDrawWalks();
+	if (!m_draw_jobs) m_draw_jobs = std::make_unique<DrawWalkJob[]>(DrawWalkJobsMax);
+	m_draw_scan = true;
+}
+
+void PipelineCache::EndDrawScan() {
+	m_draw_scan       = false;
+	m_draw_job_cursor = 0;
+	auto& d = m_draw_walk_diag;
+	d.scans++;
+	// A couple of walks finish sooner on this thread than a worker wakes up.
+	if (m_draw_job_count < 4u) {
+		d.unpublished += m_draw_job_count;
+		m_draw_job_count = 0;
+		return;
+	}
+	d.jobs += m_draw_job_count;
+	for (size_t i = 0; i < m_draw_job_count; ++i) m_draw_jobs[i].state.store(DrawWalkJob::Pending);
+	GetDrawWalkPool([this](size_t index) { RunDrawWalk(index); }).Publish(m_draw_job_count);
+}
+
+void PipelineCache::CancelDrawWalks() {
+	if (m_draw_job_count != 0 && !m_draw_scan) {
+		GetDrawWalkPool([this](size_t index) { RunDrawWalk(index); }).Stop();
+		for (size_t i = 0; i < m_draw_job_count; ++i) {
+			auto&   job      = m_draw_jobs[i];
+			uint8_t expected = DrawWalkJob::Pending;
+			if (job.state.compare_exchange_strong(expected, DrawWalkJob::Closed)) continue;
+			while (job.state.load() == DrawWalkJob::Running) _mm_pause();
+			job.state.store(DrawWalkJob::Closed);
+		}
+	}
+	m_draw_job_count  = 0;
+	m_draw_job_cursor = 0;
+	auto& d = m_draw_walk_diag;
+	if (const auto now = std::chrono::steady_clock::now(); now - d.last > std::chrono::seconds(2)) {
+		if (d.scans != 0)
+			std::fprintf(stderr, "[diag] draw pre-walks 2s: %llu windows, %llu walks queued (+%llu in windows too small), "
+			             "%llu used, %llu taken back before a worker started, %llu left to the GPU thread (bailed), "
+			             "%llu lookups without a matching walk\n",
+			             (unsigned long long)d.scans, (unsigned long long)d.jobs, (unsigned long long)d.unpublished,
+			             (unsigned long long)d.used, (unsigned long long)d.self, (unsigned long long)d.failed,
+			             (unsigned long long)d.unmatched);
+		d      = {};
+		d.last = now;
+	}
+}
+
+// The walk queued for this lookup, once a worker has finished it; null when the GPU thread walks.
+const ShaderRecompiler::IR::SrtPrewalk* PipelineCache::TakeDrawWalk(Program& program,
+                                                                    const ShaderRecompiler::IR::SrtRuntime& runtime) {
+	auto& d = m_draw_walk_diag;
+	// Execution takes the walks in the order the scan queued them; a draw the scan saw differently
+	// (or not at all) skips a few.
+	for (size_t i = m_draw_job_cursor; i < m_draw_job_count && i < m_draw_job_cursor + 6u; ++i) {
+		auto& job = m_draw_jobs[i];
+		if (job.program != &program || job.shader_base != runtime.shader_base ||
+		    !std::ranges::equal(job.user_data, runtime.user_data)) {
+			continue;
+		}
+		m_draw_job_cursor = i + 1u;
+		uint8_t expected  = DrawWalkJob::Pending;
+		if (job.state.compare_exchange_strong(expected, DrawWalkJob::Closed)) {
+			d.self++;
+			return nullptr;
+		}
+		while (job.state.load() == DrawWalkJob::Running) _mm_pause();
+		if (job.state.load() == DrawWalkJob::Done && job.walk.ok &&
+		    job.walk.scratch.size() == program.resource_plan.srt_scratch.size()) {
+			d.used++;
+			return &job.walk;
+		}
+		d.failed++;
+		return nullptr;
+	}
+	d.unmatched++;
+	return nullptr;
 }
 
 bool PipelineCache::SplitPrefetchNeeded() const {

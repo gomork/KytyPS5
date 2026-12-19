@@ -786,6 +786,164 @@ bool GuestGpu::Process(Submission& submission) {
 	return complete;
 }
 
+// The register state a draw look-ahead scan changes and restores.
+struct CommandProcessor::ScanState {
+	HW::Context    ctx;
+	HW::UserConfig ucfg;
+	HW::Shader     sh_ctx;
+	uint32_t       index_type_and_size              = 0;
+	uint32_t       index_buffer_size                = 0;
+	uint64_t       index_base_addr                  = 0;
+	uint64_t       draw_indirect_args_base_addr     = 0;
+	uint64_t       dispatch_indirect_args_base_addr = 0;
+	uint32_t       num_instances                    = 1;
+	uint64_t       num_instances_addr               = 0;
+};
+
+CommandProcessor::CommandProcessor(RenderContext& renderer, int interrupt_event_id)
+    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id) {}
+CommandProcessor::~CommandProcessor() = default;
+
+namespace {
+bool ScanDrawOp(uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_DRAW_INDIRECT:
+		case Pm4::IT_DRAW_INDEX_INDIRECT:
+		case Pm4::IT_DRAW_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_2:
+		case Pm4::IT_DRAW_INDEX_OFFSET_2:
+		case Pm4::IT_DRAW_INDEX_MULTI_INST:
+		case Pm4::IT_DRAW_INDEX_AUTO: return true;
+		default: return false;
+	}
+}
+
+// Packets that only change the processor's registers (the scan runs them, then restores the state).
+bool ScanRegisterOp(uint32_t opcode, const uint32_t* packet) {
+	switch (opcode) {
+		case Pm4::IT_SET_CONTEXT_REG:
+		case Pm4::IT_SET_SH_REG:
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+		case Pm4::IT_SET_SH_REG_INDIRECT:
+		case Pm4::IT_SET_UCONFIG_REG_INDIRECT:
+		case Pm4::IT_INDEX_BASE:
+		case Pm4::IT_INDEX_BUFFER_SIZE:
+		case Pm4::IT_INDEX_TYPE:
+		case Pm4::IT_NUM_INSTANCES:
+		case Pm4::IT_SET_BASE: return true;
+		// Tagged driver operations (flips, queue resets) arrive as writes of this register.
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: return packet[1] != Pm4::SQ_THREAD_TRACE_USERDATA_2;
+		default: return false;
+	}
+}
+} // namespace
+
+void CommandProcessor::ScanDrawWindow(std::span<const uint32_t> commands, uint32_t offset_dw) {
+	constexpr uint32_t MaxDraws = 160, MaxPackets = 8192;
+	auto&              cache    = m_renderer.GetPipelineCache();
+	cache.BeginDrawScan();
+	if (!m_scan_state) {
+		m_scan_state = std::make_unique<ScanState>(ScanState {m_ctx, m_ucfg, m_sh_ctx});
+	} else {
+		m_scan_state->ctx    = m_ctx;
+		m_scan_state->ucfg   = m_ucfg;
+		m_scan_state->sh_ctx = m_sh_ctx;
+	}
+	auto& saved                            = *m_scan_state;
+	saved.index_type_and_size              = m_index_type_and_size;
+	saved.index_buffer_size                = m_index_buffer_size;
+	saved.index_base_addr                  = m_index_base_addr;
+	saved.draw_indirect_args_base_addr     = m_draw_indirect_args_base_addr;
+	saved.dispatch_indirect_args_base_addr = m_dispatch_indirect_args_base_addr;
+	saved.num_instances                    = m_num_instances;
+	saved.num_instances_addr               = m_num_instances_addr;
+
+	m_scan              = true;
+	const auto total_dw = static_cast<uint32_t>(commands.size());
+	uint32_t   offset   = offset_dw;
+	uint32_t   draws    = 0;
+	uint32_t   diag_end = 0x100u; // [diag] what ended the window: an opcode, 0x100 a limit or the buffer's end
+	for (uint32_t packets = 0; offset < total_dw && draws < MaxDraws && packets < MaxPackets && !cache.DrawScanFull();
+	     ++packets) {
+		const auto* const packet    = commands.data() + offset;
+		const auto        header    = packet[0];
+		const auto        remaining = total_dw - offset;
+		if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
+			offset++;
+			continue;
+		}
+		if (remaining < 2u) break;
+		const auto length = KYTY_PM4_LEN(header);
+		if (length > remaining) break;
+		const auto opcode = (header >> 8u) & 0xffu;
+		if ((header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
+			offset += length;
+			continue;
+		}
+		if (opcode == Pm4::IT_NOP || opcode == Pm4::IT_PRIME_UTCL2) {
+			// Padding and markers; other custom packets act on more than registers.
+			const auto r = KYTY_PM4_R(header);
+			if (opcode == Pm4::IT_NOP && r != Pm4::R_ZERO && r != Pm4::R_PUSH_MARKER && r != Pm4::R_POP_MARKER) {
+				diag_end = 0x200u + r;
+				break;
+			}
+			offset += length;
+			continue;
+		}
+		const bool draw = ScanDrawOp(opcode);
+		if (!draw && !ScanRegisterOp(opcode, packet)) {
+			diag_end = opcode;
+			break;
+		}
+		const auto handler = g_cp_op_func[opcode];
+		if (handler == nullptr) break;
+		const auto packet_dw = handler(*this, header & ~1u, packet + 1, remaining, total_dw) + 1u;
+		if (packet_dw > remaining) break;
+		offset += packet_dw;
+		draws += draw ? 1u : 0u;
+	}
+	m_scan = false;
+
+	m_ctx                              = saved.ctx;
+	m_ucfg                             = saved.ucfg;
+	m_sh_ctx                           = saved.sh_ctx;
+	m_index_type_and_size              = saved.index_type_and_size;
+	m_index_buffer_size                = saved.index_buffer_size;
+	m_index_base_addr                  = saved.index_base_addr;
+	m_draw_indirect_args_base_addr     = saved.draw_indirect_args_base_addr;
+	m_dispatch_indirect_args_base_addr = saved.dispatch_indirect_args_base_addr;
+	m_num_instances                    = saved.num_instances;
+	m_num_instances_addr               = saved.num_instances_addr;
+	m_scan_begin                       = commands.data() + offset_dw;
+	m_scan_end                         = commands.data() + offset;
+	cache.EndDrawScan();
+	{
+		// [diag] Window sizes and what ends them, per 2 s.
+		static std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> ends; // reason -> windows, draws
+		static uint64_t windows = 0, total_draws = 0, single = 0;
+		static auto     last = std::chrono::steady_clock::now();
+		auto& e = ends[diag_end];
+		e.first++;
+		e.second += draws;
+		windows++;
+		total_draws += draws;
+		single += draws <= 1u ? 1u : 0u;
+		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+			std::string text;
+			for (const auto& [reason, counts]: ends)
+				text += fmt::format(" [{}0x{:02x}: {} windows, {} draws]", reason >= 0x200u ? "nop r=" : reason == 0x100u ? "limit " : "op ",
+				                    reason & 0xffu, counts.first, counts.second);
+			std::fprintf(stderr, "[diag] draw scan windows 2s: %llu windows, %llu draws, %llu with one draw; ended by:%s\n",
+			             (unsigned long long)windows, (unsigned long long)total_draws, (unsigned long long)single, text.c_str());
+			ends.clear();
+			windows = total_draws = single = 0;
+			last = now;
+		}
+	}
+}
+
 Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
                                            std::span<const uint32_t> commands) {
 	KYTY_PROFILER_BLOCK("CommandProcessor::Process");
@@ -861,6 +1019,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 
 		auto handler = g_cp_op_func[opcode];
+
+		// Draw look-ahead: outside the packets the last scan covered, the next draw starts a new one.
+		if (m_scan_end != nullptr && !(packet >= m_scan_begin && packet < m_scan_end)) {
+			m_scan_begin = m_scan_end = nullptr;
+		}
+		if (m_scan_end == nullptr && ScanDrawOp(opcode) && !debug_dump && PipelineCache::DrawPrewalkEnabled()) {
+			ScanDrawWindow(cursor.commands, cursor.offset_dw);
+		}
 
 		if (handler == nullptr) {
 			const auto offset = cursor.offset_dw;
@@ -993,6 +1159,10 @@ void CommandProcessor::CountDraw() {
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
+	if (m_scan) {
+		m_renderer.GetRenderExecutor().ScanDraw(CurrentBuffer(), {});
+		return;
+	}
 	CountDraw();
 	args.index_type_and_size = m_index_type_and_size;
 	if (args.instance_count == 0) {
@@ -1058,6 +1228,16 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                          const volatile uint32_t* count_addr,
                                          uint32_t stride_in_bytes, IndirectDrawRegisters registers,
                                          uint32_t draw_initiator, bool indexed) {
+	if (m_scan) {
+		// Records the GPU reads queue one walk per stage; records the CPU patches into registers
+		// have their own user data each and are left to the draws.
+		DrawIndirectArgs records {m_draw_indirect_args_base_addr + data_offset, 1u, stride_in_bytes};
+		if (m_draw_indirect_args_base_addr != 0 && IndirectDrawOffsets(registers, records.offsets) &&
+		    (!indexed || m_index_buffer_size != 0)) {
+			m_renderer.GetRenderExecutor().ScanDraw(CurrentBuffer(), records);
+		}
+		return;
+	}
 	CountDraw();
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
 	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
@@ -1200,6 +1380,10 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
+	if (m_scan) {
+		m_renderer.GetRenderExecutor().ScanDraw(CurrentBuffer(), {});
+		return;
+	}
 	CountDraw();
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();

@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -54,9 +55,8 @@ private:
 
 class CommandProcessor {
 public:
-	CommandProcessor(RenderContext& renderer, int interrupt_event_id)
-	    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id) {}
-	~CommandProcessor() = default;
+	CommandProcessor(RenderContext& renderer, int interrupt_event_id);
+	~CommandProcessor();
 
 	KYTY_CLASS_NO_COPY(CommandProcessor);
 
@@ -119,6 +119,9 @@ public:
 
 private:
 	void ProcessPm4(Pm4Execution& execution);
+	// Draw look-ahead: runs the register packets and draws that follow in this buffer once without
+	// drawing, so that the draws' SRT walks are queued for worker threads, then restores the state.
+	void ScanDrawWindow(std::span<const uint32_t> commands, uint32_t offset_dw);
 	void SuspendPm4();
 	void                CountDraw();
 	uint32_t            NumInstances();
@@ -146,6 +149,12 @@ private:
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
+	// Draw look-ahead: set while scanning, and the packets the last scan covered.
+	bool            m_scan       = false;
+	const uint32_t* m_scan_begin = nullptr;
+	const uint32_t* m_scan_end   = nullptr;
+	struct ScanState;
+	std::unique_ptr<ScanState> m_scan_state;
 };
 
 } // namespace Libs::Graphics

@@ -14,6 +14,7 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -223,6 +224,16 @@ public:
 	[[nodiscard]] bool SplitPrewalkActive() const { return m_split_prewalk; }
 	void RunPrewalks();
 	[[nodiscard]] static bool SplitPrewalkEnabled();
+	// Draw look-ahead: the command processor scans the draws that follow (BeginDrawScan .. EndDrawScan),
+	// during which graphics program lookups only queue the SRT walk of each cached program and return
+	// none. Worker threads then walk them while the GPU thread executes the same draws, whose lookups
+	// take the finished walks (same program, shader address and user data) instead of walking.
+	void BeginDrawScan();
+	void EndDrawScan();
+	void CancelDrawWalks(); // before a program's plan may change, and before the next scan
+	[[nodiscard]] bool DrawScanActive() const { return m_draw_scan; }
+	[[nodiscard]] bool DrawScanFull() const { return m_draw_job_count >= DrawWalkJobsMax; }
+	[[nodiscard]] static bool DrawPrewalkEnabled();
 	void     SetSplitPass(uint32_t pass) { m_split_pass = pass; }
 	[[nodiscard]] uint32_t SplitPassCount() const { return 1u + static_cast<uint32_t>(m_split_targets.size()); }
 	[[nodiscard]] const std::vector<uint64_t>& SplitTargets() const { return m_split_targets; }
@@ -318,6 +329,27 @@ private:
 		ShaderRecompiler::IR::SrtRuntime runtime;
 	};
 	std::vector<PrewalkJob> m_prewalk_jobs;
+	// Draw look-ahead walks. The array never moves or resizes: workers reach a job by index and own
+	// it only between winning its state (Pending -> Running) and storing Done.
+	static constexpr size_t DrawWalkJobsMax = 384;
+	struct DrawWalkJob {
+		enum : uint8_t { Pending, Running, Done, Closed };
+		Program*                         program     = nullptr;
+		uint64_t                         shader_base = 0;
+		std::vector<uint32_t>            user_data;
+		ShaderRecompiler::IR::SrtPrewalk walk;
+		std::atomic<uint8_t>             state {Closed};
+	};
+	std::unique_ptr<DrawWalkJob[]> m_draw_jobs;
+	size_t                         m_draw_job_count  = 0; // queued (scan) or published (execution)
+	size_t                         m_draw_job_cursor = 0; // next job the GPU thread expects
+	bool                           m_draw_scan       = false;
+	struct DrawWalkDiag {
+		uint64_t scans = 0, jobs = 0, used = 0, self = 0, failed = 0, unmatched = 0, unpublished = 0;
+		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	} m_draw_walk_diag;
+	void RunDrawWalk(size_t index);
+	const ShaderRecompiler::IR::SrtPrewalk* TakeDrawWalk(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime);
 	std::vector<uint64_t>                  m_split_targets;
 	uint64_t                               m_split_hash = 0; // Shader of the split dispatch.
 	std::set<std::pair<uint64_t, uint64_t>> m_split_ready;   // (shader, target) passes dispatched before.
