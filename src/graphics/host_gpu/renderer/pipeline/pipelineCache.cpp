@@ -359,12 +359,18 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	{
 		// [diag] KYTY_DIAG_DUMP_HASH=<hex program hash>: SPIR-V text of that program's modules,
 		// _diag/<stage>_<hash>_<id>.spvasm.
-		static const uint64_t dump_hash = [] {
-			const char* value = std::getenv("KYTY_DIAG_DUMP_HASH");
-			return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+		// A comma-separated list dumps several programs (the other KYTY_DIAG_DUMP_HASH diags use the first).
+		static const std::vector<uint64_t> dump_hashes = [] {
+			std::vector<uint64_t> hashes;
+			for (const char* value = std::getenv("KYTY_DIAG_DUMP_HASH"); value != nullptr && *value != 0;) {
+				char* end = nullptr;
+				hashes.push_back(std::strtoull(value, &end, 16));
+				value = end != nullptr && *end == ',' ? end + 1 : nullptr;
+			}
+			return hashes;
 		}();
 		std::string text;
-		if (dump_hash != 0u && key.hash == dump_hash &&
+		if (std::ranges::find(dump_hashes, key.hash) != dump_hashes.end() &&
 		    spvtools::SpirvTools(SPV_ENV_VULKAN_1_3).Disassemble(result.spirv, &text,
 		                                                         SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES)) {
 			std::error_code ec;
@@ -463,6 +469,24 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 			std::fclose(file);
 		}
 		std::fflush(stderr);
+	}
+	{
+		// [diag] Experiments on generated code: with the file C:/Dev/kyty_spv_override present, a module
+		// whose _diag/override/<stage>_<hash>_<id>.spv exists is replaced by that SPIR-V binary.
+		static const bool spv_override = std::filesystem::exists("C:/Dev/kyty_spv_override");
+		if (spv_override) {
+			const auto path = fmt::format("_diag/override/{}_{:016x}_{:016x}.spv", stage, key.hash, id);
+			if (auto* file = std::fopen(path.c_str(), "rb")) {
+				std::vector<uint32_t> words;
+				uint32_t              word = 0;
+				while (std::fread(&word, sizeof(word), 1, file) == 1) words.push_back(word);
+				std::fclose(file);
+				static std::atomic<uint32_t> overridden {0};
+				std::fprintf(stderr, "[diag] spv override %u: %s (%zu -> %zu words)\n", overridden.fetch_add(1) + 1u,
+				             path.c_str(), result.spirv.size(), words.size());
+				result.spirv = std::move(words);
+			}
+		}
 	}
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
