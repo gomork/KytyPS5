@@ -234,6 +234,9 @@ public:
 	[[nodiscard]] bool DrawScanActive() const { return m_draw_scan; }
 	[[nodiscard]] bool DrawScanFull() const { return m_draw_job_count >= DrawWalkJobsMax; }
 	[[nodiscard]] static bool DrawPrewalkEnabled();
+	// [diag] KYTY_DIAG_REPEAT=1: at each flip, how many stage lookups repeated the previous frame's
+	// program and user data, with the same walk and the same resources, on unchanged pages.
+	void DiagFrameEnd();
 	void     SetSplitPass(uint32_t pass) { m_split_pass = pass; }
 	[[nodiscard]] uint32_t SplitPassCount() const { return 1u + static_cast<uint32_t>(m_split_targets.size()); }
 	[[nodiscard]] const std::vector<uint64_t>& SplitTargets() const { return m_split_targets; }

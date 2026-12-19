@@ -583,6 +583,182 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	return module;
 }
 
+namespace {
+// [diag] KYTY_DIAG_REPEAT=1 (see PipelineCache::DiagFrameEnd). Kinds: 0 draw stages, 1 plain compute.
+bool DiagRepeatOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DIAG_REPEAT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+struct DiagRepeatEntry {
+	uint64_t              walk = 0, resources = 0;
+	std::vector<uint64_t> pages;
+};
+struct DiagRepeat {
+	std::array<std::unordered_map<uint64_t, DiagRepeatEntry>, 2> now, previous;
+	std::array<uint64_t, 2>                                      lookups {};
+	std::unordered_map<uint64_t, uint64_t>                       page_hashes; // of the previous frame's end
+	// Wherever the data lies this frame: (program, walked values), (program, resources) and single
+	// descriptors (0 buffers, 1 images, 2 samplers) of this and the previous frame.
+	std::array<std::unordered_set<uint64_t>, 2> now_values, previous_values, now_results, previous_results;
+	std::array<std::unordered_set<uint64_t>, 3> now_descriptors, previous_descriptors;
+	struct Relocated {
+		uint64_t values = 0, results = 0;
+	};
+	std::array<Relocated, 2> relocated;
+	std::array<uint64_t, 3>  descriptors {}, descriptors_known {};
+	// Sums since the last report.
+	struct Sums {
+		uint64_t lookups = 0, keys = 0, repeated = 0, same_walk = 0, same_resources = 0, pages_unchanged = 0;
+		uint64_t loads = 0;
+	};
+	std::array<Sums, 2> sums;
+	uint64_t            frames = 0, pages = 0, pages_known = 0, pages_changed = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+DiagRepeat g_diag_repeat;
+
+void DiagRepeatRecord(uint32_t kind, const void* program, const ShaderRecompiler::IR::SrtRuntime& runtime,
+                      const ShaderRecompiler::IR::ResourceSnapshot& resources, std::vector<uint64_t>& loads) {
+	auto& d = g_diag_repeat;
+	d.lookups[kind]++;
+	d.sums[kind].loads += loads.size();
+	const uint64_t identity[] = {reinterpret_cast<uint64_t>(program), runtime.shader_base};
+	auto key = XXH3_64bits(identity, sizeof(identity));
+	key ^= XXH3_64bits(runtime.user_data.data(), runtime.user_data.size_bytes());
+	auto& entry = d.now[kind][key];
+	entry.walk  = XXH3_64bits(resources.flattened_srt.data(), resources.flattened_srt.size() * sizeof(uint32_t)) ^
+	              XXH3_64bits(loads.data(), loads.size() * sizeof(uint64_t));
+	const auto values = [](const std::vector<ShaderRecompiler::IR::DescriptorValue>& list) {
+		return XXH3_64bits(list.data(), list.size() * sizeof(ShaderRecompiler::IR::DescriptorValue));
+	};
+	entry.resources = values(resources.buffers) ^ (values(resources.images) * 3u) ^ (values(resources.samplers) * 5u);
+	const auto program_bits = reinterpret_cast<uint64_t>(program);
+	const auto values_key   = program_bits ^ XXH3_64bits(resources.flattened_srt.data(), resources.flattened_srt.size() * sizeof(uint32_t));
+	const auto results_key  = program_bits ^ entry.resources;
+	d.relocated[kind].values += d.previous_values[kind].contains(values_key) ? 1u : 0u;
+	d.relocated[kind].results += d.previous_results[kind].contains(results_key) ? 1u : 0u;
+	d.now_values[kind].insert(values_key);
+	d.now_results[kind].insert(results_key);
+	if (kind == 0u) {
+		const std::vector<ShaderRecompiler::IR::DescriptorValue>* lists[] = {&resources.buffers, &resources.images,
+		                                                                      &resources.samplers};
+		for (uint32_t type = 0; type < 3u; ++type) {
+			for (const auto& value: *lists[type]) {
+				if (std::ranges::all_of(value.dwords, [](uint32_t word) { return word == 0u; })) continue;
+				const auto hash = XXH3_64bits(&value, sizeof(value));
+				d.descriptors[type]++;
+				d.descriptors_known[type] += d.previous_descriptors[type].contains(hash) ? 1u : 0u;
+				d.now_descriptors[type].insert(hash);
+			}
+		}
+	}
+	for (auto& load: loads) load >>= 12u;
+	std::ranges::sort(loads);
+	loads.erase(std::unique(loads.begin(), loads.end()), loads.end());
+	entry.pages = std::move(loads);
+}
+} // namespace
+
+void PipelineCache::DiagFrameEnd() {
+	if (!DiagRepeatOn()) return;
+	auto& d = g_diag_repeat;
+	// The pages this frame's walks read, hashed now and compared with the previous frame's end.
+	std::unordered_map<uint64_t, uint64_t> hashes;
+	std::unordered_set<uint64_t>           changed;
+	std::array<uint32_t, 1024>             words {};
+	for (const auto& kind: d.now) {
+		for (const auto& [key, entry]: kind) {
+			for (const auto page: entry.pages) {
+				if (hashes.contains(page)) continue;
+				const bool read = ReadShaderGuestMemory(nullptr, page << 12u, words);
+				const auto hash = read ? XXH3_64bits(words.data(), sizeof(words)) : 0u;
+				hashes.emplace(page, hash);
+				const auto before = d.page_hashes.find(page);
+				if (before == d.page_hashes.end()) {
+					changed.insert(page); // not read last frame: unknown, counted as changed
+				} else {
+					d.pages_known++;
+					if (before->second != hash) {
+						d.pages_changed++;
+						changed.insert(page);
+					}
+				}
+			}
+		}
+	}
+	d.pages += hashes.size();
+	for (uint32_t kind = 0; kind < 2u; ++kind) {
+		auto& sums = d.sums[kind];
+		sums.lookups += d.lookups[kind];
+		sums.keys += d.now[kind].size();
+		for (const auto& [key, entry]: d.now[kind]) {
+			const auto before = d.previous[kind].find(key);
+			if (before == d.previous[kind].end()) continue;
+			sums.repeated++;
+			if (before->second.walk != entry.walk) continue;
+			sums.same_walk++;
+			if (before->second.resources != entry.resources) continue;
+			sums.same_resources++;
+			if (std::ranges::none_of(entry.pages, [&](uint64_t page) { return changed.contains(page); }))
+				sums.pages_unchanged++;
+		}
+		d.previous[kind] = std::move(d.now[kind]);
+		d.now[kind].clear();
+		d.lookups[kind] = 0;
+		d.previous_values[kind]  = std::move(d.now_values[kind]);
+		d.previous_results[kind] = std::move(d.now_results[kind]);
+		d.now_values[kind].clear();
+		d.now_results[kind].clear();
+	}
+	for (uint32_t type = 0; type < 3u; ++type) {
+		d.previous_descriptors[type] = std::move(d.now_descriptors[type]);
+		d.now_descriptors[type].clear();
+	}
+	d.page_hashes = std::move(hashes);
+	d.frames++;
+	if (const auto now = std::chrono::steady_clock::now(); now - d.last > std::chrono::seconds(2)) {
+		const char* names[] = {"draw stages", "plain compute"};
+		for (uint32_t kind = 0; kind < 2u; ++kind) {
+			const auto& s = d.sums[kind];
+			const auto  f = static_cast<double>(std::max<uint64_t>(d.frames, 1u));
+			std::fprintf(stderr,
+			             "[diag] frame repeat (%s, per frame over %llu frames): %.0f lookups, %.0f distinct program+user data, "
+			             "%.0f also in the previous frame, %.0f with the same walk, %.0f with the same resources, "
+			             "%.0f on unchanged pages; %.0f loads per lookup\n",
+			             names[kind], (unsigned long long)d.frames, s.lookups / f, s.keys / f, s.repeated / f, s.same_walk / f,
+			             s.same_resources / f, s.pages_unchanged / f,
+			             s.lookups != 0 ? static_cast<double>(s.loads) / static_cast<double>(s.lookups) : 0.0);
+		}
+		std::fprintf(stderr, "[diag] frame repeat pages (per frame): %.0f read by walks, %.0f also read last frame, %.0f of those changed\n",
+		             static_cast<double>(d.pages) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+		             static_cast<double>(d.pages_known) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+		             static_cast<double>(d.pages_changed) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)));
+		for (uint32_t kind = 0; kind < 2u; ++kind) {
+			std::fprintf(stderr, "[diag] frame repeat relocated (%s, per frame): %.0f lookups walked the same values as a lookup of "
+			             "this program last frame, %.0f got the same resources\n", names[kind],
+			             static_cast<double>(d.relocated[kind].values) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+			             static_cast<double>(d.relocated[kind].results) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)));
+		}
+		std::fprintf(stderr, "[diag] frame repeat descriptors (draw stages, per frame; seen last frame of all): buffers %.0f of %.0f, "
+		             "images %.0f of %.0f, samplers %.0f of %.0f\n",
+		             static_cast<double>(d.descriptors_known[0]) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+		             static_cast<double>(d.descriptors[0]) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+		             static_cast<double>(d.descriptors_known[1]) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+		             static_cast<double>(d.descriptors[1]) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+		             static_cast<double>(d.descriptors_known[2]) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)),
+		             static_cast<double>(d.descriptors[2]) / static_cast<double>(std::max<uint64_t>(d.frames, 1u)));
+		d.relocated   = {};
+		d.descriptors = d.descriptors_known = {};
+		d.sums   = {};
+		d.frames = d.pages = d.pages_known = d.pages_changed = 0;
+		d.last   = now;
+	}
+}
+
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
@@ -722,7 +898,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		} else {
 			const auto* prewalk = m_draw_job_cursor < m_draw_job_count && options.stage != ShaderType::Compute
 			                          ? TakeDrawWalk(cached, runtime) : nullptr;
-			module = cached.FindModule<false>(runtime, push_data, prewalk);
+			if (DiagRepeatOn()) {
+				std::vector<uint64_t> loads;
+				ShaderRecompiler::IR::SrtWalkerDiagLoads(&loads);
+				module = cached.FindModule<false>(runtime, push_data, prewalk);
+				ShaderRecompiler::IR::SrtWalkerDiagLoads(nullptr);
+				if (module != nullptr)
+					DiagRepeatRecord(options.stage == ShaderType::Compute ? 1u : 0u, &cached, runtime, cached.resources, loads);
+			} else {
+				module = cached.FindModule<false>(runtime, push_data, prewalk);
+			}
 		}
 		if (module != nullptr) return bind(*module);
 	}

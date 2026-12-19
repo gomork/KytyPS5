@@ -1622,6 +1622,14 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	WalkerCompiler(plan, *plan.srt_code).Compile(values);
 }
 
+namespace {
+thread_local std::vector<uint64_t>* t_diag_walk_loads = nullptr;
+} // namespace
+
+void SrtWalkerDiagLoads(std::vector<uint64_t>* loads) {
+	t_diag_walk_loads = loads;
+}
+
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads, uint64_t* own_scratch) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
@@ -1684,6 +1692,9 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		}
 	}
 	if (end == nullptr) return false;
+	if (t_diag_walk_loads != nullptr) {
+		t_diag_walk_loads->insert(t_diag_walk_loads->end(), static_cast<const uint64_t*>(scratch + plan.srt_captures / 8u), end);
+	}
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
 		const std::span captured {scratch + plan.srt_captures / 8u, end};
