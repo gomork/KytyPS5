@@ -101,6 +101,15 @@ struct SubmitInfo {
 extern bool g_compute_batch_close_due;
 void        ComputeBatchClose(vk::CommandBuffer buffer);
 bool        ComputeBatchPending();
+// Second host queue, stage 2 bookkeeping (pipeline/shaderResourceBarrier.h): while set, the command
+// buffer being recorded holds nothing but batched compute dispatches and buffer uploads; any other
+// recorder taking the handle clears it.
+extern bool g_cb_plain_watch;
+void        CommandBufferHook(vk::CommandBuffer buffer);
+// [diag] What is being processed (a guest packet's opcode, and a note set by some paths), for the
+// count of what first puts other work into a compute command buffer.
+extern uint32_t    g_diag_cb_opcode;
+extern const char* g_diag_cb_op;
 
 class CommandBuffer {
 public:
@@ -114,7 +123,7 @@ public:
 	void EndRendering() const;
 
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept {
-		if (g_compute_batch_close_due) [[unlikely]] ComputeBatchClose(m_buffer);
+		if (g_compute_batch_close_due | g_cb_plain_watch) [[unlikely]] CommandBufferHook(m_buffer);
 		return m_buffer;
 	}
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }

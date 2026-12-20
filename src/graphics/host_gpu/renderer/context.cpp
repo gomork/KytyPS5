@@ -45,8 +45,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 		return;
 	}
 	EndRendering();
-	// Compute dispatches still without their closing barrier get it before the render pass.
-	if (g_compute_batch_close_due) ComputeBatchClose(m_buffer);
+	// Compute dispatches still without their closing barrier get it before the render pass; and a
+	// command buffer with a render pass is not one of plain compute work.
+	if (g_compute_batch_close_due | g_cb_plain_watch) CommandBufferHook(m_buffer);
 
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
 	for (uint32_t i = 0; i < state.num_color_attachments; i++) {

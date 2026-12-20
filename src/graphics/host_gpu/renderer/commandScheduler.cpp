@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/sync.h"
 
 #include <algorithm>
@@ -619,6 +620,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
 	DiagFrameBegin(m_graphics, m_command.m_buffer);
+	if (g_is_gpu_thread) CommandBufferBegin();
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -778,6 +780,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	if (m_host_read_barrier) {
 		m_host_read_barrier = false;
 		m_command.EndRendering();
+		const CommandBufferPlainScope plain_scope; // a closing barrier is not other work
 		vk::MemoryBarrier barrier {};
 		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite;
 		barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
@@ -822,6 +825,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			// After the previous buffer, which ran on the other queue.
 			submit.AddWait(m_master.Handle(), tick - 1u);
 			diag_cross++;
+		}
+		if (g_is_gpu_thread) {
+			m_master.Refresh();
+			DiagQueue2Sizing(tick, m_master.KnownGpuTick());
 		}
 		g_diag_submits[tick % g_diag_submits.size()] = {tick, to_compute, to_compute != last_on_compute && tick > 1u,
 		                                                submit.num_wait_semaphores, submit.num_signal_semaphores};

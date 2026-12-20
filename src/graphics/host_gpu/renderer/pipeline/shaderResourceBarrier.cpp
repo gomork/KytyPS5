@@ -7,7 +7,14 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <algorithm>
 #include <chrono>
+#include <deque>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+#include <fmt/format.h>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -117,6 +124,190 @@ void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
 }
 
 bool g_compute_batch_close_due = false;
+bool g_cb_plain_watch          = false;
+uint32_t    g_diag_cb_opcode   = 0;
+const char* g_diag_cb_op       = "";
+
+int DiagCurrentGuestQueue(); // graphicsRun.cpp
+
+namespace {
+// What the command buffer being recorded holds (second host queue, stage 2 bookkeeping).
+struct CommandBufferContent {
+	bool                       plain          = true; // only batched dispatches and uploads so far
+	uint32_t                   first_opcode   = 0;    // [diag] what first recorded other work
+	const char*                first_op       = "";
+	uint32_t                   reasons        = 0;    // [diag] every kind of other work (see ReasonBit)
+	bool                       reads_anything = false;
+	uint32_t                   dispatches     = 0;
+	std::vector<ComputeAccess> accesses;
+} g_cb;
+// GPU-side modifications of the buffer cache by command buffers, oldest first.
+struct CacheModification {
+	uint64_t begin = 0, end = 0, tick = 0;
+	bool     compute = false; // recorded for a guest compute queue
+};
+std::deque<CacheModification> g_cache_mods;
+uint64_t                      g_cache_mods_overflow_tick = 0; // modifications up to here were dropped
+} // namespace
+
+namespace {
+// [diag] With the file C:/Dev/kyty_queue2_reasons the hook keeps running after the first other work
+// and collects every kind of it per command buffer (costs a call per recorded command).
+bool ReasonsWanted() {
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_queue2_reasons");
+	}
+	return on;
+}
+const char* const ReasonNames[] = {"label write", "after a batched dispatch", "counts converted on the GPU",
+                                   "dispatch not batchable", "dispatch preparation", "guest wait", "dma copy or fill",
+                                   "write data", "other"};
+uint32_t ReasonBit() {
+	const std::string_view op = g_diag_cb_op;
+	switch (g_diag_cb_opcode) {
+		case 0x49: return 1u << 0u;
+		case 0x15:
+		case 0x16:
+			if (op.find("batched") != std::string_view::npos && op.find("not") == std::string_view::npos) return 1u << 1u;
+			if (op.find("GPU") != std::string_view::npos) return 1u << 2u;
+			if (op.find("not batchable") != std::string_view::npos) return 1u << 3u;
+			return 1u << 4u;
+		case 0x3c:
+		case 0x93: return 1u << 5u;
+		case 0x50: return 1u << 6u;
+		case 0x37: return 1u << 7u;
+		default: return 1u << 8u;
+	}
+}
+} // namespace
+
+void CommandBufferHook(vk::CommandBuffer buffer) {
+	if (g_compute_batch_close_due) ComputeBatchClose(buffer);
+	if (g_cb_plain_watch) {
+		if (g_cb.plain) {
+			g_cb.first_opcode = g_diag_cb_opcode;
+			g_cb.first_op     = g_diag_cb_op;
+		}
+		g_cb.plain = false;
+		g_cb.reasons |= ReasonBit();
+		g_cb_plain_watch = ReasonsWanted();
+	}
+}
+
+void CommandBufferBegin() {
+	g_cb.plain          = true;
+	g_cb.reasons        = 0;
+	g_cb.reads_anything = false;
+	g_cb.dispatches     = 0;
+	g_cb.accesses.clear();
+	g_cb_plain_watch = true;
+}
+
+CommandBufferPlainScope::CommandBufferPlainScope(): m_plain_watch(g_cb_plain_watch) {
+	g_cb_plain_watch = false;
+}
+CommandBufferPlainScope::~CommandBufferPlainScope() {
+	g_cb_plain_watch = m_plain_watch && (g_cb.plain || ReasonsWanted());
+}
+
+void NoteCacheModification(uint64_t vaddr, uint64_t size, uint64_t tick) {
+	if (size == 0u) return;
+	if (!g_cache_mods.empty()) {
+		auto& last = g_cache_mods.back();
+		if (last.tick == tick && last.begin == vaddr && last.end == vaddr + size) return;
+	}
+	if (g_cache_mods.size() >= 16384u) {
+		g_cache_mods_overflow_tick = std::max(g_cache_mods_overflow_tick, g_cache_mods.front().tick);
+		g_cache_mods.pop_front();
+	}
+	g_cache_mods.push_back({vaddr, vaddr + size, tick, DiagCurrentGuestQueue() > 0});
+}
+
+static std::unordered_map<std::string, uint64_t> g_diag_first_other;
+static std::unordered_map<uint32_t, uint64_t>    g_diag_reason_sets;
+
+void DiagQueue2Sizing(uint64_t tick, uint64_t done) {
+	static uint64_t last_main_tick = 0;
+	static uint64_t main = 0, compute = 0, mixed = 0, empty = 0, anything = 0, nothing_pending = 0, independent = 0,
+	                overlapping = 0, skippable_ticks = 0, mods_seen = 0;
+	static auto last = std::chrono::steady_clock::now();
+	while (!g_cache_mods.empty() && g_cache_mods.front().tick <= done) g_cache_mods.pop_front();
+	if (DiagCurrentGuestQueue() <= 0) {
+		last_main_tick = tick;
+		main++;
+	} else {
+		compute++;
+		if (!g_cb.plain) {
+			mixed++;
+			g_diag_first_other[fmt::format("{:02x} {}", g_cb.first_opcode, g_cb.first_op)]++;
+			if (ReasonsWanted()) g_diag_reason_sets[g_cb.reasons]++;
+		} else if (g_cb.dispatches == 0u) {
+			empty++;
+		} else if (g_cb.reads_anything) {
+			anything++;
+		} else if (last_main_tick <= done) {
+			nothing_pending++; // no unfinished graphics-queue buffer before it
+		} else {
+			// The newest unfinished graphics-queue buffer whose modifications it touches.
+			uint64_t depends = g_cache_mods_overflow_tick > done ? g_cache_mods_overflow_tick : 0u;
+			for (const auto& mod: g_cache_mods) {
+				if (mod.compute || mod.tick <= depends) continue;
+				mods_seen++;
+				for (const auto& access: g_cb.accesses) {
+					if (access.address < mod.end && mod.begin < access.address + access.size) {
+						depends = mod.tick;
+						break;
+					}
+				}
+			}
+			if (depends == 0u) {
+				independent++;
+				skippable_ticks += last_main_tick - done;
+			} else {
+				overlapping++;
+				skippable_ticks += last_main_tick > depends ? last_main_tick - depends : 0u;
+			}
+		}
+	}
+	if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+		std::fprintf(stderr, "[diag] queue2 sizing 2s: %llu graphics buffers, %llu compute buffers: %llu with other work, %llu "
+		             "without dispatches, %llu reading anywhere, %llu with no graphics work pending; %llu plain and "
+		             "INDEPENDENT of the pending graphics work, %llu plain but touching what it modified (ticks they could "
+		             "skip: %llu; modifications checked: %llu)\n",
+		             static_cast<unsigned long long>(main), static_cast<unsigned long long>(compute),
+		             static_cast<unsigned long long>(mixed), static_cast<unsigned long long>(empty),
+		             static_cast<unsigned long long>(anything), static_cast<unsigned long long>(nothing_pending),
+		             static_cast<unsigned long long>(independent), static_cast<unsigned long long>(overlapping),
+		             static_cast<unsigned long long>(skippable_ticks), static_cast<unsigned long long>(mods_seen));
+		std::vector<std::pair<uint64_t, std::string>> top;
+		for (const auto& [text, count]: g_diag_first_other) top.emplace_back(count, text);
+		std::ranges::sort(top, std::greater<>());
+		std::string text;
+		for (size_t i = 0; i < top.size() && i < 10u; ++i) text += fmt::format(" [{}x {}]", top[i].first, top[i].second);
+		std::fprintf(stderr, "[diag] queue2 sizing: what first put other work into a compute buffer (packet opcode, note):%s\n",
+		             text.c_str());
+		g_diag_first_other.clear();
+		if (!g_diag_reason_sets.empty()) {
+			std::vector<std::pair<uint64_t, uint32_t>> sets;
+			for (const auto& [mask, count]: g_diag_reason_sets) sets.emplace_back(count, mask);
+			std::ranges::sort(sets, std::greater<>());
+			std::string all;
+			for (size_t i = 0; i < sets.size() && i < 12u; ++i) {
+				std::string names;
+				for (uint32_t bit = 0; bit < 9u; ++bit)
+					if ((sets[i].second >> bit) & 1u) names += std::string(names.empty() ? "" : " + ") + ReasonNames[bit];
+				all += fmt::format(" [{}x {}]", sets[i].first, names);
+			}
+			std::fprintf(stderr, "[diag] queue2 sizing: all other work per compute buffer:%s\n", all.c_str());
+			g_diag_reason_sets.clear();
+		}
+		main = compute = mixed = empty = anything = nothing_pending = independent = overlapping = skippable_ticks = mods_seen = 0;
+		last = now;
+	}
+}
 
 namespace {
 struct ComputeBatch {
@@ -214,6 +405,14 @@ void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAc
 	b.has_writes |= has_writes;
 	b.reads_anything |= reads_anything;
 	b.dispatches++;
+	// Second host queue bookkeeping: what this command buffer's dispatches touch.
+	g_cb.dispatches++;
+	g_cb.reads_anything |= reads_anything;
+	if (g_cb.accesses.size() + accesses.size() <= 8192u) {
+		g_cb.accesses.insert(g_cb.accesses.end(), accesses.begin(), accesses.end());
+	} else {
+		g_cb.plain = false;
+	}
 	if (const auto now = std::chrono::steady_clock::now(); now - b.last > std::chrono::seconds(2)) {
 		std::fprintf(stderr, "[diag] compute batches 2s: %llu dispatches in %llu batches; barriers inside: %llu for a range "
 		             "conflict, %llu for too many ranges, %llu at guest syncs; %llu closed by other work\n",
@@ -225,13 +424,15 @@ void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAc
 	}
 }
 
-ComputeBatchScope::ComputeBatchScope() {
+ComputeBatchScope::ComputeBatchScope(): m_plain_watch(g_cb_plain_watch) {
 	g_batch.in_scope          = true;
 	g_compute_batch_close_due = false;
+	g_cb_plain_watch          = false;
 }
 ComputeBatchScope::~ComputeBatchScope() {
 	g_batch.in_scope          = false;
 	g_compute_batch_close_due = g_batch.pending;
+	g_cb_plain_watch          = m_plain_watch && (g_cb.plain || ReasonsWanted());
 }
 
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {

@@ -51,7 +51,35 @@ public:
 	~ComputeBatchScope();
 	ComputeBatchScope(const ComputeBatchScope&)            = delete;
 	ComputeBatchScope& operator=(const ComputeBatchScope&) = delete;
+
+private:
+	bool m_plain_watch = false;
 };
+
+// Second host queue, stage 2 bookkeeping (MEASURE ONLY so far: nothing is submitted differently).
+// A compute-queue command buffer could run without waiting for unfinished graphics-queue buffers
+// if (a) it holds only batched compute dispatches, whose buffer ranges are known, and buffer
+// uploads, and (b) none of those ranges was modified on the GPU by an unfinished graphics-queue
+// buffer (a written binding, an upload, a fill, a copy, a merge). "[diag] queue2 sizing 2s" says
+// how many qualify.
+void CommandBufferBegin();                 // a new command buffer starts recording
+// While alive, taking the command buffer's handle does not end its "plain work only" state: for
+// buffer uploads.
+class CommandBufferPlainScope {
+public:
+	CommandBufferPlainScope();
+	~CommandBufferPlainScope();
+	CommandBufferPlainScope(const CommandBufferPlainScope&)            = delete;
+	CommandBufferPlainScope& operator=(const CommandBufferPlainScope&) = delete;
+
+private:
+	bool m_plain_watch = false;
+};
+// A range of guest memory whose buffer-cache copy the command buffer being recorded modifies.
+void NoteCacheModification(uint64_t vaddr, uint64_t size, uint64_t tick);
+// At a command buffer's submission: counts what it could have skipped (tick: its own; done: the
+// newest tick known finished).
+void DiagQueue2Sizing(uint64_t tick, uint64_t done);
 
 } // namespace Libs::Graphics
 

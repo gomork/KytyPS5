@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 
 #include "common/diagSwitch.h"
 #include "common/alignment.h"
@@ -128,6 +129,8 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		const auto destination_offset = buffer.Offset(address);
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
 		m_scheduler.EndRendering();
+		NoteCacheModification(address, chunk, m_scheduler.CurrentTick());
+		const CommandBufferPlainScope plain_scope;
 		const auto command = m_scheduler.Current().Handle();
 		vk::BufferMemoryBarrier2 before {};
 		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
@@ -2089,6 +2092,8 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
+	// The merged buffer gets the old one's contents by a copy in this command buffer.
+	NoteCacheModification(overlap.CpuAddress(), overlap.Size(), m_scheduler.CurrentTick());
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
 	DeleteBuffer(overlap_id);
@@ -2233,8 +2238,18 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 			    first = upload.end;
 		    }
 	    });
+	{
+		const auto tick  = m_scheduler.CurrentTick();
+		size_t     first = 0;
+		for (const auto& upload: uploads) {
+			for (const auto& copy: copies.subspan(first, upload.end - first))
+				NoteCacheModification(upload.buffer->CpuAddress() + copy.dstOffset, copy.size, tick);
+			first = upload.end;
+		}
+	}
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
+	const CommandBufferPlainScope plain_scope; // an upload leaves a command buffer of plain compute work plain
 	const auto              native = command.Handle();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
@@ -2263,6 +2278,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	ServeFastRequests(); // guest read faults that only need unprotecting
 	if (is_written) ForgetKnownDwords(vaddr, size);
+	if (is_written) NoteCacheModification(vaddr, size, m_scheduler.CurrentTick());
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&

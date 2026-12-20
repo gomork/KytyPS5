@@ -1175,6 +1175,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
+		g_diag_cb_opcode = opcode;
+		g_diag_cb_op     = "";
 		if (Common::DiagTimingOn()) {
 			// [diag] What the guest issues between two compute dispatches: the packets (and event types)
 			// since the last dispatch, by how often each combination occurs, per 2 s.

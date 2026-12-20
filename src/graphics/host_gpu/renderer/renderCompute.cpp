@@ -1160,6 +1160,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	bool                                    batch_reads_anything = false;
 	const bool batched = ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
 	                                          batch_accesses, batch_reads_anything);
+	g_diag_cb_op = batched ? "direct, batched" : "direct, not batchable";
 	std::optional<ComputeBatchScope> batch_scope;
 	if (batched) batch_scope.emplace();
 	const auto vk_buffer = buffer.Handle();
@@ -1487,6 +1488,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 				bindings.shader_data[dword + 4u] = static_cast<uint32_t>(threads_address >> 32u);
 			}
 			m_diag_thread_dims_tag = cs_regs.cs_regs.data_addr;
+			g_diag_cb_op = "thread-count conversion on the GPU";
 			args_offset = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size);
 			args_buffer = m_thread_dims_ring.get();
 			(args_known ? g_diag_thread_dims.gpu_known : g_diag_thread_dims.gpu)++;
@@ -1514,6 +1516,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	bool                                    batch_reads_anything = false;
 	const bool batched = cpu_groups && ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
 	                                                        batch_accesses, batch_reads_anything);
+	g_diag_cb_op = batched ? "indirect, batched" : cpu_groups ? "indirect, not batchable" : "indirect, counts on the GPU";
 	std::optional<ComputeBatchScope> batch_scope;
 	if (batched) batch_scope.emplace();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
