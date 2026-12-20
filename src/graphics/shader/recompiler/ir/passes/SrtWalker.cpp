@@ -29,6 +29,9 @@
 
 namespace Libs::Graphics {
 int DiagGpuCopyCovers(uint64_t address); // [diag] bufferCache.cpp
+int DiagCurrentGuestQueue();              // [diag] graphicsRun.cpp
+// bufferCache.cpp: submits what is recorded when the GPU has not finished it; the tick to wait for.
+bool QueueYieldFlush(uint64_t& tick);
 // bufferCache.cpp: the value a small immediate fill (DMA_DATA) left at the address, while that fill is
 // still the newest GPU-timeline write of the bytes.
 bool KnownGpuDword(uint64_t vaddr, uint32_t& value);
@@ -225,6 +228,7 @@ struct DiagWalkerCheck {
 	// Loads answered from a known fill value; with the path off, how many such values were compared with
 	// the synchronized one and how many differed.
 	std::atomic<uint64_t> known {0}, known_checked {0}, known_differ {0};
+	std::atomic<uint64_t> yields {0}; // walks abandoned for a queue yield
 } g_diag_walker_check;
 struct DiagWaitReader {
 	uint64_t count = 0, ticks = 0, address = 0;
@@ -234,6 +238,7 @@ struct DiagWaitReader {
 	uint32_t stale = 0, value = 0;
 	// Pending loads whose bytes a GPU-timeline copy or fill wrote, by kind (see DiagGpuCopyCovers).
 	std::array<uint64_t, 5> copied {};
+	int                     queue = -1; // guest queue of the last such load
 };
 thread_local bool     t_sync_pending = false;
 thread_local uint32_t t_sync_stale   = 0;
@@ -1787,7 +1792,31 @@ void SrtWalkerSetDirtyTable(const void* regions, size_t words_offset) {
 namespace {
 thread_local bool t_walk_worker = false;
 thread_local bool t_walk_bail   = false;
+// Queue yield (see SrtWalker.h).
+thread_local bool     t_yield_armed   = false;
+thread_local bool     t_yield_allowed = false;
+thread_local bool     t_yielded       = false;
+thread_local uint64_t t_yield_tick    = 0;
 } // namespace
+
+void SrtWalkerArmYield(bool armed) {
+	t_yield_armed = armed;
+}
+bool SrtWalkerYieldArmed() {
+	return t_yield_armed;
+}
+void SrtWalkerAllowYield(bool allowed) {
+	t_yield_allowed = allowed && t_yield_armed;
+}
+bool SrtWalkerYielded() {
+	return t_yielded;
+}
+bool SrtWalkerTakeYield(uint64_t& tick) {
+	if (!t_yielded) return false;
+	t_yielded = false;
+	tick      = t_yield_tick;
+	return true;
+}
 
 void SrtWalkerSetWorker(bool on) {
 	t_walk_worker = on;
@@ -1812,6 +1841,7 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 		t_walk_bail = true; // the GPU thread walks this one again
 		return 0;
 	}
+	if (t_yielded) return 0; // the walk is abandoned: its dispatch runs again later
 	static int64_t checked    = 0;
 	static bool    clean_path = true;
 	static bool    known_path = true;
@@ -1897,6 +1927,7 @@ static int64_t  window = 0;
 			entry.count++;
 			entry.ticks += ticks;
 			entry.address = address;
+			entry.queue   = Libs::Graphics::DiagCurrentGuestQueue();
 		}
 	}
 	return value;
@@ -1910,6 +1941,18 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
 		return 0;
 	}
 	SrtWalkerNoteFault(rip);
+	// Queue yield: not for a value the walk would follow as a pointer (the walk goes on with 0).
+	if (t_yield_allowed && t_last_site_uses != 0u && (t_last_site_uses & UsePointer) == 0u &&
+	    Libs::LibKernel::Memory::GpuBytesPending(address, sizeof(uint32_t))) {
+		uint64_t tick = 0;
+		if (Libs::Graphics::QueueYieldFlush(tick)) {
+			t_yielded    = true;
+			t_yield_tick = tick;
+			g_diag_walker_check.yields++;
+			SrtWalkerClearFault();
+			return 0;
+		}
+	}
 	uint32_t   stale   = 0;
 	const bool pending = Libs::LibKernel::Memory::GpuBytesPending(address, sizeof(uint32_t)) &&
 	                     Libs::LibKernel::Memory::TryReadBacking(address, &stale, sizeof(stale));
@@ -1964,6 +2007,8 @@ void SrtWalkerDiagReport() {
 		const auto fast   = ms(d.clean_ticks);
 		const auto sync   = ms(d.sync_ticks);
 		const auto waited = ms(d.wait_ticks);
+		std::fprintf(stderr, "[diag] walker yields 2s: %llu walks abandoned for the queue to yield\n",
+		             (unsigned long long)d.yields.exchange(0));
 		std::fprintf(stderr, "[diag] walker known fills 2s: %llu loads answered from a fill's value; path off: %llu compared "
 		             "with the synchronized value, %llu different\n",
 		             (unsigned long long)d.known.exchange(0), (unsigned long long)d.known_checked.exchange(0),
@@ -1982,9 +2027,9 @@ void SrtWalkerDiagReport() {
 		std::string text;
 		const char* kinds[] = {"other", "split pass", "other linked", "draw", "compute"};
 		for (size_t i = 0; i < readers.size() && i < 10u; ++i)
-			text += fmt::format(" [0x{:016x} {} uses {}: {}x {:.1f} ms, last 0x{:x}; {} loads, {} pending, {} differ "
+			text += fmt::format(" [0x{:016x} q{} {} uses {}: {}x {:.1f} ms, last 0x{:x}; {} loads, {} pending, {} differ "
 			                    "(last 0x{:x} -> 0x{:x}); written by: shader {}, mirrorable copy {}, other copy {}, clean fill {}, "
-			                    "other fill {}]", readers[i].first.first,
+			                    "other fill {}]", readers[i].first.first, readers[i].second.queue,
 			                    kinds[readers[i].first.second >> 8u], readers[i].first.second & 255u, readers[i].second.count,
 			                    static_cast<double>(readers[i].second.ticks) / per_ms, readers[i].second.address,
 			                    readers[i].second.loads, readers[i].second.pending, readers[i].second.differ,

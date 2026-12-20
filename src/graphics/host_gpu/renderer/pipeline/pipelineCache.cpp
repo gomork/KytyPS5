@@ -344,6 +344,7 @@ static int64_t  window = 0;
 		}
 	}
 	if (!materialized) {
+		if (ShaderRecompiler::IR::SrtWalkerYielded()) return nullptr;
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1) < 20u)
 			std::fprintf(stderr, "[diag] cached program no longer materializes: retranslating\n");
@@ -941,7 +942,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if (module != nullptr)
 					DiagRepeatRecord(options.stage == ShaderType::Compute ? 1u : 0u, &cached, runtime, cached.resources, loads);
 			} else {
+				const bool may_yield = options.stage == ShaderType::Compute && m_split_pass == 0u && !m_split_prewalk &&
+				                       ShaderRecompiler::IR::SrtWalkerYieldArmed();
+				if (may_yield) ShaderRecompiler::IR::SrtWalkerAllowYield(true);
 				module = cached.FindModule<false>(runtime, push_data, prewalk);
+				if (may_yield) {
+					ShaderRecompiler::IR::SrtWalkerAllowYield(false);
+					// The walk was abandoned: no module, and nothing to translate.
+					if (ShaderRecompiler::IR::SrtWalkerYielded()) return nullptr;
+				}
 			}
 		}
 		if (module != nullptr) return bind(*module);

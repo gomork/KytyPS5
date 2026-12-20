@@ -63,10 +63,13 @@ private:
 		std::span<const uint32_t> commands;
 		Pm4Execution              execution;
 		bool                      blocked         = false;
+		uint64_t                  wake_tick       = 0; // queue yield: runnable once this host tick is done
 		uint64_t                  flip_request_id = 0;
 	};
 
 	void              Enqueue(Submission submission);
+	friend bool       DiagGuestQueueOtherReady(); // another guest queue has a submission ready
+	[[nodiscard]] bool SubmissionReady(Submission& submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
 	static void       ThreadRun(void* data);

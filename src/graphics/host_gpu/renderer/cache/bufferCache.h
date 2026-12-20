@@ -141,6 +141,8 @@ public:
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	// The value a small immediate fill left at vaddr, while that fill is still the bytes' newest write.
 	[[nodiscard]] bool KnownGpuDword(uint64_t vaddr, uint32_t& value);
+	// Submits what is recorded; false when the GPU has already finished it (see QueueYieldFlush).
+	[[nodiscard]] bool YieldFlush(uint64_t& tick);
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);

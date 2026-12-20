@@ -112,6 +112,18 @@ void        SrtWalkerNoteFault(uint64_t rip);
 // GPU-written pages in SrtWalkerSlowLoad (rip: the load's code address) instead of faulting.
 void        SrtWalkerSetDirtyTable(const void* regions, size_t words_offset);
 uint32_t    SrtWalkerSlowLoad(uint64_t address, uint64_t rip);
+// Queue yield. The console runs its command queues side by side; here one thread processes them in
+// turn. A compute dispatch whose walk needs bytes the GPU has not written yet used to wait for the
+// GPU on the spot. Where the packet can be run again later (armed by the command processor) and the
+// walk belongs to a plain compute program (allowed by the pipeline cache), the walk is abandoned
+// instead: what is recorded is submitted, the walk's loads return 0, the dispatch is not issued, and
+// the command processor suspends its queue until that submission has finished, working on another
+// queue meanwhile. Opt-in (see QueueYieldPossible in graphicsRun.cpp): it gains nothing so far.
+void SrtWalkerArmYield(bool armed);
+bool SrtWalkerYieldArmed();
+void SrtWalkerAllowYield(bool allowed);
+bool SrtWalkerYielded();
+bool SrtWalkerTakeYield(uint64_t& tick); // ends an abandoned walk's state; the tick to wait for
 void        SrtWalkerDiagReport(); // [diag] every 2 s at most
 const char* SrtWalkerFaultClass();
 void        SrtWalkerClearFault();

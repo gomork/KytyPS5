@@ -37,6 +37,12 @@ struct IndirectDrawRegisters {
 class Pm4Execution {
 public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
+	// A packet suspended for a queue yield: the host tick whose completion lets it run again (0: none).
+	[[nodiscard]] uint64_t TakeWakeTick() noexcept {
+		const auto tick = m_wake_tick;
+		m_wake_tick     = 0;
+		return tick;
+	}
 
 private:
 	friend class CommandProcessor;
@@ -51,6 +57,7 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+	uint64_t                  m_wake_tick     = 0;
 };
 
 class CommandProcessor {
@@ -119,6 +126,7 @@ public:
 
 private:
 	void ProcessPm4(Pm4Execution& execution);
+	void YieldAfterDispatch();
 	// Draw look-ahead: runs the register packets and draws that follow in this buffer once without
 	// drawing, so that the draws' SRT walks are queued for worker threads, then restores the state.
 	void ScanDrawWindow(std::span<const uint32_t> commands, uint32_t offset_dw);

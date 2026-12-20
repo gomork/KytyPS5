@@ -1,5 +1,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "common/diagSwitch.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include "common/assert.h"
@@ -56,6 +58,9 @@ static bool FastRequestsInWaitApply() {
 static void ServeFastRequestsInWait() {
 	if (g_gpu_state != nullptr) g_gpu_state->ServiceFastRequests();
 }
+// [diag] Dispatch packets suspended for a queue yield, and waits for a yielded queue's tick when nothing
+// else could run.
+static std::atomic<uint64_t> g_diag_yield_suspends {0}, g_diag_yield_waits {0}, g_diag_yield_wait_ns {0};
 // [diag] Frames handed to presentation, for the GPU heartbeat.
 static std::atomic<uint32_t>      g_diag_flips        = 0;
 static std::atomic<int64_t>       g_diag_last_flip_ms = 0;
@@ -657,6 +662,7 @@ void GuestGpu::ThreadRun(void* data) {
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         should_stop = false;
+		uint64_t                     wake_wait   = 0;
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
@@ -677,12 +683,22 @@ void GuestGpu::ThreadRun(void* data) {
 				int selected_queue = -1;
 				for (uint32_t offset = 0; offset < QueueCount; offset++) {
 					const auto id = (gpu->m_next_queue + offset) % QueueCount;
-					if (!gpu->m_queues[id].empty() && !gpu->m_queues[id].front().blocked) {
+					if (!gpu->m_queues[id].empty() && gpu->SubmissionReady(gpu->m_queues[id].front())) {
 						selected_queue = static_cast<int>(id);
 						break;
 					}
 				}
 				if (selected_queue < 0) {
+					// A queue that yielded and nothing else to run: wait for its tick (below, unlocked).
+					for (const auto& queue: gpu->m_queues) {
+						if (!queue.empty() && !queue.front().blocked && queue.front().wake_tick != 0 &&
+						    (wake_wait == 0 || queue.front().wake_tick < wake_wait))
+							wake_wait = queue.front().wake_tick;
+					}
+				}
+				if (selected_queue < 0 && wake_wait != 0) {
+					gpu->m_processing = true;
+				} else if (selected_queue < 0) {
 					gpu->m_processing = false;
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
@@ -692,13 +708,23 @@ void GuestGpu::ThreadRun(void* data) {
 					}
 					continue;
 				}
-				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
-				submission  = std::move(queue.front());
-				queue.pop_front();
-				gpu->m_submission_count--;
-				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
-				gpu->m_processing = true;
+				if (selected_queue >= 0) {
+					auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
+					submission  = std::move(queue.front());
+					queue.pop_front();
+					gpu->m_submission_count--;
+					gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
+					gpu->m_processing = true;
+				}
 			}
+		}
+		if (wake_wait != 0) {
+			const auto start = std::chrono::steady_clock::now();
+			gpu->m_renderer.GetCommandScheduler().Wait(wake_wait);
+			g_diag_yield_waits.fetch_add(1);
+			g_diag_yield_wait_ns.fetch_add(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()));
+			continue;
 		}
 		if (should_stop) {
 			gpu->m_gfx_cp->BufferWait();
@@ -736,7 +762,9 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
-			submission.blocked = true;
+			// Suspended for a queue yield: runnable again when its tick is done. Otherwise a guest wait.
+			submission.wake_tick = submission.execution.TakeWakeTick();
+			submission.blocked   = submission.wake_tick == 0;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
 		} else {
@@ -753,8 +781,102 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+// [diag] The guest queue whose submission the GPU thread is processing, and submissions per queue.
+static std::atomic<int> g_diag_current_queue {-1};
+int DiagCurrentGuestQueue() {
+	return g_diag_current_queue.load(std::memory_order_relaxed);
+}
+
+// [diag] The GPU thread's waits for the GPU by the guest queue being processed, and how much of that
+// time another guest queue had a submission ready to run (what a queue that yields while it waits
+// could give the other one). Called by MasterSemaphore::Wait around its wait.
+bool DiagGuestQueueOtherReady() {
+	using QueueCountType = decltype(GuestGpu::QueueCount);
+	const QueueCountType QueueCount = GuestGpu::QueueCount;
+	if (g_gpu_state == nullptr || !GuestGpu::IsGpuThread()) return false;
+	const auto current = g_diag_current_queue.load(std::memory_order_relaxed);
+	Common::LockGuard lock(g_gpu_state->m_queue_mutex);
+	for (uint32_t id = 0; id < QueueCount; id++) {
+		if (static_cast<int>(id) != current && !g_gpu_state->m_queues[id].empty() &&
+		    g_gpu_state->SubmissionReady(g_gpu_state->m_queues[id].front())) return true;
+	}
+	return false;
+}
+
+// A submission can run when no guest wait blocks it and, after a queue yield, its host tick is done.
+bool GuestGpu::SubmissionReady(Submission& submission) {
+	if (submission.blocked) return false;
+	if (submission.wake_tick != 0) {
+		if (!m_renderer.GetCommandScheduler().IsFree(submission.wake_tick)) return false;
+		submission.wake_tick = 0;
+	}
+	return true;
+}
+
+// Queue yield (SrtWalker.h). OPT-IN: only with the file C:/Dev/kyty_queueyield_on, and only while
+// another guest queue has a submission ready to work on. It renders correctly but gains nothing in
+// Wolverine (2026-12-20, two variants, same-session A/B): when the compute queue waits for the GPU,
+// the graphics queue soon blocks on a guest wait for that same compute work, so the time saved as
+// "waiting" comes back as an idle GPU thread; and whatever the other queue records meanwhile goes
+// onto the one host queue ahead of the yielded queue's next dispatch. Kept as the base for running
+// guest queues on host queues of their own.
+static bool QueueYieldPossible() {
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_queueyield_on");
+	}
+	return on && DiagGuestQueueOtherReady();
+}
+void DiagNoteGuestQueueWait(uint64_t ns, bool other_ready) {
+	if (!GuestGpu::IsGpuThread()) return;
+	struct Stat {
+		uint64_t waits = 0, ns = 0, ready_waits = 0, ready_ns = 0, long_ready_ns = 0;
+	};
+	static std::array<Stat, 3> stats {}; // graphics, compute, outside a submission
+	static auto                last = std::chrono::steady_clock::now();
+	const auto queue = g_diag_current_queue.load(std::memory_order_relaxed);
+	auto&      stat  = stats[queue == 0 ? 0u : queue > 0 ? 1u : 2u];
+	stat.waits++;
+	stat.ns += ns;
+	if (other_ready) {
+		stat.ready_waits++;
+		stat.ready_ns += ns;
+		if (ns > 200'000u) stat.long_ready_ns += ns;
+	}
+	if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+		const char* names[] = {"graphics", "compute", "no submission"};
+		std::string text;
+		for (size_t i = 0; i < stats.size(); ++i)
+			text += fmt::format(" [{}: {} waits {:.1f} ms; other queue ready in {} of them, {:.1f} ms ({:.1f} ms in waits over 0.2 ms)]",
+			                    names[i], stats[i].waits, static_cast<double>(stats[i].ns) / 1e6, stats[i].ready_waits,
+			                    static_cast<double>(stats[i].ready_ns) / 1e6, static_cast<double>(stats[i].long_ready_ns) / 1e6);
+		std::fprintf(stderr, "[diag] gpu waits by guest queue 2s:%s\n", text.c_str());
+		stats = {};
+		last  = now;
+	}
+}
+
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
+	g_diag_current_queue.store(static_cast<int>(submission.queue_id), std::memory_order_relaxed);
+	{
+		static std::array<uint64_t, 8> counts {};
+		static auto                    last = std::chrono::steady_clock::now();
+		counts[std::min<uint32_t>(submission.queue_id, 7u)]++;
+		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] guest submissions 2s: graphics %llu, compute queues %llu %llu %llu %llu\n",
+			             (unsigned long long)counts[0], (unsigned long long)counts[1], (unsigned long long)counts[2],
+			             (unsigned long long)counts[3], (unsigned long long)counts[4]);
+			std::fprintf(stderr, "[diag] queue yields 2s: %llu dispatch packets suspended; %llu times nothing else could run and "
+			             "the GPU thread waited for the tick (%.1f ms)\n",
+			             (unsigned long long)g_diag_yield_suspends.exchange(0), (unsigned long long)g_diag_yield_waits.exchange(0),
+			             static_cast<double>(g_diag_yield_wait_ns.exchange(0)) / 1e6);
+			counts = {};
+			last   = now;
+		}
+	}
 
 	cp.BufferInit();
 	bool complete = true;
@@ -1337,8 +1459,22 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		return;
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	ShaderRecompiler::IR::SrtWalkerArmYield(QueueYieldPossible());
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
+	YieldAfterDispatch();
+}
+
+// After a dispatch: its walk was abandoned for a queue yield, so this packet runs again once the
+// host tick it waits for is done (GuestGpu::ThreadRun works on another queue meanwhile).
+void CommandProcessor::YieldAfterDispatch() {
+	ShaderRecompiler::IR::SrtWalkerArmYield(false);
+	uint64_t tick = 0;
+	if (!ShaderRecompiler::IR::SrtWalkerTakeYield(tick)) return;
+	EXIT_IF(g_current_execution == nullptr);
+	g_current_execution->m_wake_tick = tick;
+	g_diag_yield_suspends.fetch_add(1);
+	SuspendPm4();
 }
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
@@ -1376,8 +1512,10 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		return;
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	ShaderRecompiler::IR::SrtWalkerArmYield(QueueYieldPossible());
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
 	                                                IsAsyncComputeQueue());
+	YieldAfterDispatch();
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {

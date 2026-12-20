@@ -2540,6 +2540,27 @@ bool BufferCache::KnownGpuDword(uint64_t vaddr, uint32_t& value) {
 	return true;
 }
 
+// For a queue yield: whether reading GPU-written bytes now would wait for the GPU, and if so the
+// tick whose completion makes them readable. Everything recorded so far is submitted first (the
+// writer may be in the open command buffer), as the synchronizing read would do.
+bool QueueYieldFlush(uint64_t& tick) {
+	if (g_known_dword_cache == nullptr || !GuestGpu::IsGpuThread()) return false;
+	return g_known_dword_cache->YieldFlush(tick);
+}
+
+bool BufferCache::YieldFlush(uint64_t& tick) {
+	const auto recorded = m_scheduler.CurrentTick();
+	// Worth yielding only behind a backlog: when everything submitted earlier is done, the wait is
+	// just the open command buffer's own work (measured: yielding for those short waits used up the
+	// other queue's ready work and left the long waits with nothing to overlap).
+	if (recorded < 2u || m_scheduler.IsFree(recorded - 1u)) return false;
+	m_scheduler.Flush();
+	const auto target = m_scheduler.CurrentTick() > recorded ? recorded : recorded - 1u;
+	if (target == 0u || m_scheduler.IsFree(target)) return false; // already done: no wait to avoid
+	tick = target;
+	return true;
+}
+
 bool KnownGpuDword(uint64_t vaddr, uint32_t& value) {
 	return g_known_dword_cache != nullptr && GuestGpu::IsGpuThread() && g_known_dword_cache->KnownGpuDword(vaddr, value);
 }

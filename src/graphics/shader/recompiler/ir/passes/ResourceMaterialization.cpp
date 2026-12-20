@@ -3014,6 +3014,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		diag_scope.Mark(1); // [diag] walker
 		snapshot.gpu_fills = SrtWalkerTakeGpuFills();
 		SrtWalkerAllowGpuFills(false);
+		if (SrtWalkerYielded()) return false; // abandoned for a queue yield: the dispatch runs again later
 	}
 	if (!walked) {
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
