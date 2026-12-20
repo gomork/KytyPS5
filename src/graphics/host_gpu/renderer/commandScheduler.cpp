@@ -13,6 +13,7 @@
 #include <vector>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <functional>
 #include <string>
 #include <array>
@@ -83,6 +84,9 @@ struct DiagFrame {
 	int                   last_slot = -1; // the slot of the buffer DiagFrameEnd just closed
 	std::array<uint64_t, 2> lane_end {};        // host clock: end of each guest queue's newest buffer
 	std::array<double, 2>   lane_lost_ms {};    // time its buffers stood behind the other queue's
+	std::array<const char*, Slots> category {}; // [diag] overlap category of each buffer (a literal)
+	int                            noted_slot = -1;
+	std::array<std::map<const char*, std::pair<double, uint64_t>>, 2> lost_by_category;
 	std::array<uint64_t, 2> lane_lost_count {};
 	uint64_t              diag_ticks_noted = 0, diag_stamps_placed = 0;
 };
@@ -168,6 +172,11 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 				if (other > ready) {
 					f.lane_lost_ms[owner] += static_cast<double>(other - ready) / 1e5;
 					f.lane_lost_count[owner]++;
+					if (f.category[slot] != nullptr) {
+						auto& entry = f.lost_by_category[owner][f.category[slot]];
+						entry.first += static_cast<double>(other - ready) / 1e5;
+						entry.second++;
+					}
 				}
 				f.lane_end[owner] = std::max(f.lane_end[owner], end_h);
 			}
@@ -433,6 +442,22 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 		             f.lane_lost_ms[1] / seconds, static_cast<unsigned long long>(f.lane_lost_count[1]));
 		f.lane_lost_ms    = {};
 		f.lane_lost_count = {};
+		for (size_t lane = 0; lane < 2u; ++lane) {
+			if (f.lost_by_category[lane].empty()) continue;
+			std::vector<std::pair<double, const char*>> list;
+			for (const auto& [name, entry]: f.lost_by_category[lane]) list.emplace_back(entry.first, name);
+			std::sort(list.begin(), list.end(), std::greater<>());
+			std::string text;
+			for (size_t i = 0; i < list.size() && i < 10u; ++i) {
+				char item[200];
+				std::snprintf(item, sizeof(item), " [%.0f ms/s in %llu: %s]", list[i].first / seconds,
+				              static_cast<unsigned long long>(f.lost_by_category[lane][list[i].second].second), list[i].second);
+				text += item;
+			}
+			std::fprintf(stderr, "[diag] behind the other queue, %s buffers by overlap category:%s\n",
+			             lane == 0 ? "graphics" : "compute", text.c_str());
+			f.lost_by_category[lane].clear();
+		}
 		std::fprintf(stderr, "[diag] wait anatomy counts: %zu waits noted, %llu matched, %llu dropped, %zu kept; ticks noted %llu, "
 		             "stamps placed %llu\n", f.waits.size(), static_cast<unsigned long long>(matched),
 		             static_cast<unsigned long long>(missing), keep.size(), static_cast<unsigned long long>(f.diag_ticks_noted),
@@ -1005,6 +1030,14 @@ void DiagDumpSubmits() {
 }
 
 // [diag] The buffer DiagFrameEnd just closed gets its host tick and submission time.
+// [diag] The overlap category of the buffer that just got its tick (OverlapSizing ran after it).
+static void DiagFrameNoteCategory(const char* category) {
+	if (!DiagFrameOn()) return;
+	std::lock_guard lock(g_frame_mutex);
+	if (g_frame == nullptr || g_frame->noted_slot < 0) return;
+	g_frame->category[static_cast<uint32_t>(g_frame->noted_slot)] = category;
+	g_frame->noted_slot                                           = -1;
+}
 static void DiagFrameNoteTick(uint64_t tick, const MasterSemaphore& master) {
 	if (!DiagFrameOn()) return;
 	std::lock_guard lock(g_frame_mutex);
@@ -1013,6 +1046,8 @@ static void DiagFrameNoteTick(uint64_t tick, const MasterSemaphore& master) {
 	g_frame->tick[slot]         = tick;
 	g_frame->master[slot]       = &master;
 	g_frame->submit_host[slot]  = Sync::ReadHostReferenceClock();
+	g_frame->category[slot]     = nullptr;
+	g_frame->noted_slot         = static_cast<int>(slot);
 	g_frame->diag_ticks_noted++;
 	g_frame->last_slot          = -1;
 }
@@ -1119,6 +1154,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			m_master.Refresh();
 			DiagQueue2Sizing(tick, m_master.KnownGpuTick());
 			OverlapSizing(tick, m_master.KnownGpuTick());
+			DiagFrameNoteCategory(OverlapLastCategory());
 		}
 		g_diag_submits[tick % g_diag_submits.size()] = {tick, to_compute, to_compute != last_on_compute && tick > 1u,
 		                                                submit.num_wait_semaphores, submit.num_signal_semaphores};

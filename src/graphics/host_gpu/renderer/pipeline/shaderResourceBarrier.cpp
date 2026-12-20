@@ -424,7 +424,13 @@ uint64_t OverlapDependency(uint64_t newest) {
 	return dependency;
 }
 
+static const char* g_ov_last_category = "not measured";
+const char* OverlapLastCategory() {
+	return g_ov_last_category;
+}
+
 void OverlapSizing(uint64_t tick, uint64_t done) {
+	g_ov_last_category = "not measured";
 	if (!OverlapMeasureOn()) return;
 	const int lane = OverlapLaneNow();
 	if (lane < 0) return;
@@ -450,12 +456,17 @@ void OverlapSizing(uint64_t tick, uint64_t done) {
 	if (undeclared) {
 		st.undeclared++;
 		st.why_default[fmt::format("recorder: {:02x} {}", g_cb.first_opcode, g_cb.first_op)]++;
+		g_ov_last_category = "undeclared recorder";
 	} else if (g_ov.shared != nullptr) {
 		st.shared++;
 		st.why_default[std::string("shared: ") + g_ov.shared]++;
+		g_ov_last_category = g_ov.shared;
 	} else if (other_pending.empty()) {
 		st.nothing_pending++;
+		g_ov_last_category = lane == 0 && !g_cb.plain ? "graphics, undeclared, nothing pending at submit" : "nothing pending at submit";
 	} else {
+		g_ov_last_category = g_ov.dep <= done ? (lane == 0 && !g_cb.plain ? "graphics, undeclared, independent by tracking" : "independent")
+		                                      : g_ov.why;
 		if (lane == 1) {
 			OverlapDepend(std::min(g_ov_label_floor, newest_other), "an end-of-pipe label written before its work was done");
 		}

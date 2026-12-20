@@ -80,6 +80,8 @@ void OverlapNoteImmediateLabel();
 void OverlapNoteImage(std::array<uint64_t, 2>& last_use);
 void OverlapNoteShared(const char* what);
 void OverlapSizing(uint64_t tick, uint64_t done);
+// [diag] Why the buffer OverlapSizing saw last keeps (or does not keep) the full order: a literal.
+[[nodiscard]] const char* OverlapLastCategory();
 // Overlap for real (OPT-IN: file C:/Dev/kyty_queue2_overlap, with kyty_queue2_on and kyty_queue2_lanes):
 // the tick of the graphics queue the open compute-queue buffer has to wait for. `newest` is the
 // graphics queue's newest unfinished buffer, which is also the answer whenever the buffer holds an
