@@ -2,6 +2,8 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_SHADERRESOURCEBARRIER_H_
 
 #include "graphics/host_gpu/graphicContext.h"
+
+#include <span>
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 namespace Libs::Graphics {
@@ -17,6 +19,39 @@ void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sou
 void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
                               vk::PipelineStageFlags destination_stages);
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages);
+
+// Compute dispatch batch. Every compute dispatch used to be fenced: a barrier from all commands
+// before a writing one and a barrier to all commands after each. On AMD such a barrier waits
+// for the compute shaders in flight, so the GPU ran one dispatch at a time; Wolverine issues
+// about 25,000 a second, most of them one wave, and separates only one in nine with a sync of
+// its own. Plain dispatches (buffers only, no address writes, GDS, shared memory or images) now
+// form a batch without barriers between them: a dispatch that reads a range the batch wrote, or
+// writes one it read or wrote, gets a compute-to-compute barrier first, the guest's own
+// CS_PARTIAL_FLUSH does the same, and the batch is closed by the old closing barrier before any
+// other recorded command (CommandBuffer::Handle()), a render pass, or the end of the command
+// buffer. Idea from the PaN1C27 fork of KytyPS5 (commit 4ec7d365, "replace per-dispatch global
+// barriers with PM4 compute sync"); here the dependencies are tracked by range as well.
+// Off with the file C:/Dev/kyty_computebatch_off.
+struct ComputeAccess {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	bool     written = false;
+};
+[[nodiscard]] bool ComputeBatchEnabled();
+[[nodiscard]] bool ComputeBatchPending();
+// Records the dispatch about to be issued: the barrier it needs, then its accesses.
+// reads_anything: it can read memory outside its buffers (device-address loads).
+void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything);
+// A guest compute sync point: what follows must see what the batch wrote.
+void ComputeBatchSync(vk::CommandBuffer vk_buffer);
+// While alive, CommandBuffer::Handle() leaves the batch open (a dispatch of it is being recorded).
+class ComputeBatchScope {
+public:
+	ComputeBatchScope();
+	~ComputeBatchScope();
+	ComputeBatchScope(const ComputeBatchScope&)            = delete;
+	ComputeBatchScope& operator=(const ComputeBatchScope&) = delete;
+};
 
 } // namespace Libs::Graphics
 

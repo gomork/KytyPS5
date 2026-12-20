@@ -44,6 +44,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -371,6 +372,35 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 			          image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
 	       });
 }
+
+namespace {
+// Whether a compute dispatch can join the batch (see ComputeBatchDispatch), and what it touches:
+// the ranges of its buffer descriptors, written or read. Only plain programs whose every access
+// is one of those (or a device-address read, which counts as reading anything).
+bool ComputeBatchAccesses(const ShaderComputeInputInfo& input_info, const PreparedBindings& bindings, uint32_t split_pass,
+                          std::vector<ComputeAccess>& accesses, bool& reads_anything) {
+	if (!ComputeBatchEnabled()) return false;
+	const auto& module  = *input_info.stage.module;
+	const auto& program = module.info;
+	if (!module.function_code.empty() || program.split_fingerprint != 0u || split_pass != 0u) return false;
+	if (!program.info.images.empty() || program.info.uses_image_heap || program.info.uses_gds ||
+	    program.has_address_writes || input_info.lds_storage || bindings.shared_memory.buffer != nullptr ||
+	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		return false;
+	}
+	const auto& resources = *input_info.stage.resources;
+	if (resources.buffers.size() != program.info.buffers.size()) return false;
+	accesses.clear();
+	for (size_t i = 0; i < resources.buffers.size(); ++i) {
+		ShaderBufferResource descriptor;
+		std::memcpy(descriptor.fields, resources.buffers[i].dwords.data(), sizeof(descriptor.fields));
+		if (descriptor.Base48() == 0u || descriptor.GetSize() == 0u) continue;
+		accesses.push_back({descriptor.Base48(), descriptor.GetSize(), program.info.buffers[i].written});
+	}
+	reads_anything = program.info.uses_dma;
+	return true;
+}
+} // namespace
 
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
@@ -1125,10 +1155,19 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
 
+	// From here to the dispatch nothing but this dispatch is recorded: a batch stays open.
+	thread_local std::vector<ComputeAccess> batch_accesses;
+	bool                                    batch_reads_anything = false;
+	const bool batched = ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
+	                                          batch_accesses, batch_reads_anything);
+	std::optional<ComputeBatchScope> batch_scope;
+	if (batched) batch_scope.emplace();
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
+	if (batched) {
+		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything);
+	} else if (HasStorageWrites(input_info, bindings)) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -1239,8 +1278,10 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
-	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	// The removed host fence also ordered read-only dispatches before later writers. A batched
+	// dispatch gets this barrier when its batch is closed.
+	if (!batched) ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	batch_scope.reset();
 	ResetBindings();
 	SubmitPeriodically();
 }
@@ -1467,10 +1508,20 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		                        : decltype(m_split_fp) {.recorded = true, .arguments = args_buffer->BufferDeviceAddress() + args_offset, .groups = {}};
 	}
 	RebindBuffers(bindings);
+	// Only a dispatch whose counts the CPU worked out joins a batch: the others read their counts
+	// on the GPU, behind the conversion's own barriers.
+	thread_local std::vector<ComputeAccess> batch_accesses;
+	bool                                    batch_reads_anything = false;
+	const bool batched = cpu_groups && ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
+	                                                        batch_accesses, batch_reads_anything);
+	std::optional<ComputeBatchScope> batch_scope;
+	if (batched) batch_scope.emplace();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
+	if (batched) {
+		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything);
+	} else if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
@@ -1487,7 +1538,8 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	m_context.GetBufferCache().StampWrites();
 	DiagGpuTimerEnd(vk_buffer, diag_timer);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (!batched) ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	batch_scope.reset();
 	ResetBindings();
 	SubmitPeriodically();
 }

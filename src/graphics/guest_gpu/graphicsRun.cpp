@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "common/diagSwitch.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -1723,8 +1724,15 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 	// Partial flushes and cache writebacks only order GPU work, which the renderer's resource
 	// barriers already order.
 	switch (event_type) {
-		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
+		// CsPartialFlush: what follows sees what the compute dispatches before it wrote. They are
+		// batched without barriers (ComputeBatchDispatch), so this is where the guest's sync lands.
 		case 0x00000007:
+			if (ComputeBatchPending() && GetScheduler().Active()) {
+				const ComputeBatchScope scope; // taking the handle must not close the batch
+				ComputeBatchSync(GetScheduler().Current().Handle());
+			}
+			break;
+		// GsPartialFlush, PsPartialFlush.
 		case 0x0000000f:
 		case 0x00000010: break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate, DbDataWritebackInvalidate,

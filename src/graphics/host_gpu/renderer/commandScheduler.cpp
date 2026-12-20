@@ -725,6 +725,11 @@ void DiagReportDeviceFault(GraphicContext& graphics) {
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
+	// A batch of compute dispatches ends with its command buffer.
+	if (ComputeBatchPending()) {
+		m_command.EndRendering();
+		ComputeBatchClose(m_command.m_buffer);
+	}
 
 	if (m_host_read_barrier) {
 		m_host_read_barrier = false;

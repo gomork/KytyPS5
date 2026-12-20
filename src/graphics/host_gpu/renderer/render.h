@@ -93,6 +93,15 @@ struct SubmitInfo {
 	}
 };
 
+// Compute dispatch batch (pipeline/shaderResourceBarrier.h): plain compute dispatches recorded
+// without a barrier after each one. The barrier that used to follow every dispatch is recorded
+// once, before the next command that is not such a dispatch: every recorder gets the command
+// buffer through CommandBuffer::Handle(), which closes an open batch unless a dispatch of the
+// batch is being recorded (ComputeBatchScope).
+extern bool g_compute_batch_close_due;
+void        ComputeBatchClose(vk::CommandBuffer buffer);
+bool        ComputeBatchPending();
+
 class CommandBuffer {
 public:
 	~CommandBuffer() = default;
@@ -104,7 +113,10 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
+	[[nodiscard]] vk::CommandBuffer Handle() const noexcept {
+		if (g_compute_batch_close_due) [[unlikely]] ComputeBatchClose(m_buffer);
+		return m_buffer;
+	}
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
