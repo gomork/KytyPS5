@@ -130,6 +130,7 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
 		m_scheduler.EndRendering();
 		NoteCacheModification(address, chunk, m_scheduler.CurrentTick());
+		OverlapNoteCopy(address, chunk, true);
 		const CommandBufferPlainScope plain_scope;
 		const auto command = m_scheduler.Current().Handle();
 		vk::BufferMemoryBarrier2 before {};
@@ -583,7 +584,7 @@ uint64_t BufferCache::RecordReadback() {
 	batch.seq   = m_write_seq;
 	batch.begin = m_readback_head;
 	const CommandBufferPlainScope overlap_scope; // copies of known ranges
-	for (const auto& [b, e]: ranges) OverlapNoteBuffer(b, e - b, false);
+	for (const auto& [b, e]: ranges) OverlapNoteCopy(b, e - b, false);
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto        native = command.Handle();
@@ -1295,7 +1296,7 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	const CommandBufferPlainScope overlap_scope; // a copy of a known range, then a wait
-	OverlapNoteBuffer(vaddr, size, false);
+	OverlapNoteCopy(vaddr, size, false);
 	// Fast faults served inside this download's GPU waits must not touch its range.
 	struct Guard {
 		BufferCache& cache;
@@ -2125,6 +2126,8 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	}
 	// The merged buffer gets the old one's contents by a copy in this command buffer.
 	NoteCacheModification(overlap.CpuAddress(), overlap.Size(), m_scheduler.CurrentTick());
+	OverlapNoteCopy(overlap.CpuAddress(), overlap.Size(), false);
+	OverlapNoteCopy(overlap.CpuAddress(), overlap.Size(), true);
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
 	DeleteBuffer(overlap_id);
@@ -2273,8 +2276,10 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		const auto tick  = m_scheduler.CurrentTick();
 		size_t     first = 0;
 		for (const auto& upload: uploads) {
-			for (const auto& copy: copies.subspan(first, upload.end - first))
+			for (const auto& copy: copies.subspan(first, upload.end - first)) {
 				NoteCacheModification(upload.buffer->CpuAddress() + copy.dstOffset, copy.size, tick);
+				OverlapNoteCopy(upload.buffer->CpuAddress() + copy.dstOffset, copy.size, true);
+			}
 			first = upload.end;
 		}
 	}
@@ -2310,7 +2315,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	ServeFastRequests(); // guest read faults that only need unprotecting
 	if (is_written) ForgetKnownDwords(vaddr, size);
 	if (is_written) NoteCacheModification(vaddr, size, m_scheduler.CurrentTick());
-	else OverlapNoteBuffer(vaddr, size, false);
+	OverlapNoteBuffer(vaddr, size, is_written);
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&

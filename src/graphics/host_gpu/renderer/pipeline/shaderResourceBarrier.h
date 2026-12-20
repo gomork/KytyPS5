@@ -73,7 +73,8 @@ void CommandBufferBegin(uint64_t tick = 0); // a new command buffer starts recor
 // with its writes. Shaders that address memory directly count as reading (or writing) anywhere. Any use
 // of an image conflicts with the other queue's last use of it. Anything else the queues share is
 // reported with OverlapNoteShared and keeps the full order.
-void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write);
+void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write); // bound to a shader
+void OverlapNoteCopy(uint64_t vaddr, uint64_t size, bool write);   // copied by the emulator
 void OverlapNoteAnywhere(bool write);
 void OverlapNoteReadsEverything();
 void OverlapNoteImmediateLabel();

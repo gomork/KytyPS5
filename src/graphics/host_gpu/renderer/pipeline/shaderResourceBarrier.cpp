@@ -249,18 +249,24 @@ bool OverlapMeasureOn() {
 	}
 	return on;
 }
+// Per block (or superblock): the newest tick of each kind of access by one lane.
 struct OverlapBlock {
-	uint64_t write = 0, read = 0;
+	uint64_t shader_write = 0; // a shader bound it for writing
+	uint64_t copy_write   = 0; // the emulator wrote it: an upload of guest memory, a merge's new buffer
+	uint64_t copy_read    = 0; // the emulator read it: a merge's old buffers, a readback or download copy
 };
-// Guest addresses below 2^37 in 64 KiB blocks, and in 16 MiB superblocks for ranges over 1 MiB.
+// Guest addresses below 2^37 in 64 KiB blocks; ranges over 16 MiB in 16 MiB superblocks.
 constexpr uint64_t OverlapLimit      = uint64_t {1} << 37u;
 constexpr uint32_t OverlapBlockBits  = 16, OverlapSuperBits = 24;
-constexpr uint64_t OverlapSmallBlocks = 256; // ranges up to 16 MiB are tracked block by block
+constexpr uint64_t OverlapSmallBlocks = 256;
 struct OverlapLane {
-	std::vector<OverlapBlock> blocks;  // small ranges: by block
-	std::vector<OverlapBlock> supers;  // large ranges: by superblock
-	std::vector<OverlapBlock> summary; // the newest small access inside each superblock
-	uint64_t writes_anywhere = 0, reads_everything = 0, any_write = 0, newest = 0;
+	std::vector<OverlapBlock> blocks;  // ranges up to 16 MiB: by block
+	std::vector<OverlapBlock> supers;  // larger ranges: by superblock
+	std::vector<OverlapBlock> summary; // the newest block-tracked access inside each superblock
+	// Accesses that cannot be placed: shaders writing by address, copies outside the tracked space,
+	// the write-tracking scan (reads what every shader wrote).
+	uint64_t writes_anywhere = 0, copies_anywhere = 0, scan = 0;
+	uint64_t any_shader_write = 0, any_copy_write = 0, any_copy_read = 0, newest = 0;
 	uint64_t last_tick = 0; // the lane's newest submitted buffer
 	void Allocate() {
 		if (!blocks.empty()) return;
@@ -290,17 +296,22 @@ int OverlapLaneNow() {
 	const auto queue = DiagCurrentGuestQueue();
 	return queue < 0 ? -1 : queue > 0 ? 1 : 0;
 }
-} // namespace
 
-// The rules. Tracked: bound guest ranges (a write conflicts with the other queue's reads and writes of
-// the range, a read with its writes), images, and what is reported as shared. NOT a conflict: a shader
-// that READS memory by address against the other queue's writes. Those reads cannot be narrowed down,
-// and they need not be: the console runs the two queues side by side, so work the game submits to one
-// queue without waiting for the other is independent of it as far as the game is concerned, and the
-// game's waits are honoured because a label reaches it only when the work in front of it is done
-// (where a label is written at once instead, see OverlapNoteImmediateLabel). What is tracked beyond
-// that guards the emulator's own state: host buffers being merged or copied, image layouts.
-void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write) {
+enum class OverlapAccess { ShaderRead, ShaderWrite, CopyRead, CopyWrite };
+
+// The model. Two kinds of access:
+//  - by the game's shaders, through a bound range or by address. Between the two queues these are
+//    the game's business: the console runs the queues side by side, what the game submits to one
+//    queue without waiting for the other is independent of it, its waits are honoured because a
+//    label reaches it only when the work in front of it is done, and it submits a frame only after
+//    the one before has completed. No shader access conflicts with another shader access.
+//  - by the emulator: uploads of guest memory into the cache's buffers, merges of cache buffers,
+//    readback and download copies, the write-tracking scan. The game knows nothing of these, so
+//    they are ordered: a copy that READS a range comes after the other queue's shader writes and
+//    copy writes of it; a copy that WRITES a range after its copy reads and copy writes; a shader
+//    that reads a range (or anything, by address) after the copy writes of it (an upload it relies
+//    on); a shader that writes a range after the copy reads of it (a copy must see the old data).
+void OverlapNote(uint64_t vaddr, uint64_t size, OverlapAccess access) {
 	if (size == 0u || !OverlapMeasureOn()) return;
 	const int lane = OverlapLaneNow();
 	if (lane < 0) return;
@@ -310,80 +321,123 @@ void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write) {
 	other.Allocate();
 	const auto tick = g_ov.tick;
 	{
-		// The same binding again in this command buffer (draw after draw): already checked and marked.
+		// The same access again in this command buffer (draw after draw): already checked and marked.
 		struct Recent {
-			uint64_t vaddr = 0, size = 0, tick = 0;
-			bool     write = false;
+			uint64_t      vaddr = 0, size = 0, tick = 0;
+			OverlapAccess access = OverlapAccess::ShaderRead;
 		};
 		static std::array<Recent, 1024> recent {};
-		auto& slot = recent[((vaddr >> 6u) ^ (vaddr >> 20u) ^ size ^ (write ? 0x155u : 0u)) & 1023u];
-		if (slot.vaddr == vaddr && slot.size == size && slot.tick == tick && slot.write == write) return;
-		slot = {vaddr, size, tick, write};
+		auto& slot = recent[((vaddr >> 6u) ^ (vaddr >> 20u) ^ size ^ (static_cast<uint64_t>(access) * 0x155u)) & 1023u];
+		if (slot.vaddr == vaddr && slot.size == size && slot.tick == tick && slot.access == access) return;
+		slot = {vaddr, size, tick, access};
 	}
 	g_ov.notes++;
-	OverlapDepend(other.writes_anywhere, "the other queue wrote by address");
-	if (write) OverlapDepend(other.reads_everything, "the other queue reads everything written");
-	if (write) own.any_write = tick;
 	own.newest = tick;
+	const bool copy  = access == OverlapAccess::CopyRead || access == OverlapAccess::CopyWrite;
+	const bool write = access == OverlapAccess::ShaderWrite || access == OverlapAccess::CopyWrite;
+	// What the other lane did that this access must follow, per block.
+	const auto depend = [&](const OverlapBlock& theirs, const char* where) {
+		switch (access) {
+			case OverlapAccess::ShaderRead: OverlapDepend(theirs.copy_write, where); break;
+			case OverlapAccess::ShaderWrite: OverlapDepend(theirs.copy_read, where); break;
+			case OverlapAccess::CopyRead: OverlapDepend(std::max(theirs.shader_write, theirs.copy_write), where); break;
+			case OverlapAccess::CopyWrite: OverlapDepend(std::max(theirs.copy_read, theirs.copy_write), where); break;
+		}
+	};
+	const auto mark = [&](OverlapBlock& mine) {
+		switch (access) {
+			case OverlapAccess::ShaderRead: break; // nothing of the other lane has to follow a shader read
+			case OverlapAccess::ShaderWrite: mine.shader_write = tick; break;
+			case OverlapAccess::CopyRead: mine.copy_read = tick; break;
+			case OverlapAccess::CopyWrite: mine.copy_write = tick; break;
+		}
+	};
+	// The other lane's accesses that cannot be placed.
+	if (access == OverlapAccess::CopyRead) OverlapDepend(other.writes_anywhere, "a copy after a shader writing by address");
+	if (access == OverlapAccess::ShaderWrite) OverlapDepend(other.scan, "a shader write after a write-tracking scan");
+	OverlapDepend(other.copies_anywhere, "a copy outside the tracked space");
+	if (access == OverlapAccess::ShaderWrite) own.any_shader_write = tick;
+	if (access == OverlapAccess::CopyWrite) own.any_copy_write = tick;
+	if (access == OverlapAccess::CopyRead) own.any_copy_read = tick;
 	const auto end = vaddr + size;
 	if (end > OverlapLimit || end < vaddr) {
-		// Outside the tracked space: like an access anywhere.
-		OverlapDepend(write ? other.newest : other.any_write, "a range outside the tracked space");
-		if (write) own.writes_anywhere = tick;
+		// Outside the tracked space: it conflicts with whatever it could conflict with anywhere.
+		switch (access) {
+			case OverlapAccess::ShaderRead: OverlapDepend(other.any_copy_write, "a range outside the tracked space"); break;
+			case OverlapAccess::ShaderWrite: OverlapDepend(other.any_copy_read, "a range outside the tracked space"); break;
+			case OverlapAccess::CopyRead:
+				OverlapDepend(std::max(other.any_shader_write, other.any_copy_write), "a range outside the tracked space");
+				break;
+			case OverlapAccess::CopyWrite:
+				OverlapDepend(std::max(other.any_copy_read, other.any_copy_write), "a range outside the tracked space");
+				break;
+		}
+		if (copy) own.copies_anywhere = tick;
+		if (access == OverlapAccess::ShaderWrite) own.writes_anywhere = tick;
 		return;
 	}
+	(void)write;
 	const auto first_super = vaddr >> OverlapSuperBits, last_super = (end - 1u) >> OverlapSuperBits;
 	const auto first = vaddr >> OverlapBlockBits, last = (end - 1u) >> OverlapBlockBits;
 	if (last - first < OverlapSmallBlocks) {
 		for (uint64_t block = first; block <= last; ++block) {
-			const auto& theirs = other.blocks[block];
-			OverlapDepend(theirs.write, "a range the other queue wrote");
-			if (write) OverlapDepend(theirs.read, "a range the other queue reads");
-			auto& mine = own.blocks[block];
-			(write ? mine.write : mine.read) = tick;
+			depend(other.blocks[block], "a range the other queue copies or wrote");
+			mark(own.blocks[block]);
 		}
 		for (uint64_t super = first_super; super <= last_super; ++super) {
-			const auto& theirs = other.supers[super];
-			OverlapDepend(theirs.write, "a large range the other queue wrote");
-			if (write) OverlapDepend(theirs.read, "a large range the other queue reads");
-			auto& mine = own.summary[super];
-			(write ? mine.write : mine.read) = tick;
+			depend(other.supers[super], "a range over 16 MiB the other queue copies or wrote");
+			mark(own.summary[super]);
 		}
 	} else {
 		for (uint64_t super = first_super; super <= last_super; ++super) {
-			const auto& by_large = other.supers[super];
-			const auto& by_small = other.summary[super];
-			OverlapDepend(std::max(by_large.write, by_small.write), "a range the other queue wrote (large)");
-			if (write) OverlapDepend(std::max(by_large.read, by_small.read), "a range the other queue reads (large)");
-			auto& mine = own.supers[super];
-			(write ? mine.write : mine.read) = tick;
+			depend(other.supers[super], "a range over 16 MiB against one of the other queue");
+			depend(other.summary[super], "a range over 16 MiB against the other queue's ranges");
+			mark(own.supers[super]);
 		}
 	}
 }
+} // namespace
 
-// A shader that addresses memory directly. Reading: no conflict (see the rules above). Writing: it
-// may write anywhere, so it conflicts with everything of the other queue, and everything with it.
+// A range bound to a shader.
+void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write) {
+	OverlapNote(vaddr, size, write ? OverlapAccess::ShaderWrite : OverlapAccess::ShaderRead);
+}
+
+// A range the emulator copies from or to (uploads, merges, readback and download copies).
+void OverlapNoteCopy(uint64_t vaddr, uint64_t size, bool write) {
+	OverlapNote(vaddr, size, write ? OverlapAccess::CopyWrite : OverlapAccess::CopyRead);
+}
+
+// A shader that addresses memory directly. Reading: after every upload the other queue recorded (its
+// own synchronization found those pages clean and recorded nothing). Writing: before any copy can
+// read what it wrote, so it follows the other queue's copy reads and scan, and their later copies
+// follow it.
 void OverlapNoteAnywhere(bool write) {
-	if (!write || !OverlapMeasureOn()) return;
+	if (!OverlapMeasureOn()) return;
 	const int lane = OverlapLaneNow();
 	if (lane < 0) return;
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	g_ov.notes++;
-	OverlapDepend(other.newest, "writes by address");
-	own.writes_anywhere = own.any_write = own.newest = g_ov.tick;
+	own.newest = g_ov.tick;
+	if (write) {
+		OverlapDepend(std::max(other.any_copy_read, other.scan), "writes by address after a copy or scan");
+		own.writes_anywhere = own.any_shader_write = g_ov.tick;
+	} else {
+		OverlapDepend(other.any_copy_write, "reads by address after an upload");
+	}
 }
 
-// A recorder that reads whatever was written before it (the write-tracking scan): after every
-// writer of the other queue, and before its later writers.
+// The write-tracking scan reads what every shader wrote before it: after every shader write of the
+// other queue, and before its later ones.
 void OverlapNoteReadsEverything() {
 	if (!OverlapMeasureOn()) return;
 	const int lane = OverlapLaneNow();
 	if (lane < 0) return;
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
-	OverlapDepend(other.any_write, "it reads everything written (write-tracking scan)");
-	own.reads_everything = own.newest = g_ov.tick;
+	OverlapDepend(other.any_shader_write, "the write-tracking scan after shader writes");
+	own.scan = own.newest = g_ov.tick;
 }
 
 // The immediate label path wrote an end-of-pipe label of the graphics queue while this buffer (and
@@ -554,17 +608,13 @@ void NoteCacheModification(uint64_t vaddr, uint64_t size, uint64_t tick) {
 	if (size == 0u) return;
 	if (!g_cache_mods.empty()) {
 		auto& last = g_cache_mods.back();
-		if (last.tick == tick && last.begin == vaddr && last.end == vaddr + size) {
-			OverlapNoteBuffer(vaddr, size, true);
-			return;
-		}
+		if (last.tick == tick && last.begin == vaddr && last.end == vaddr + size) return;
 	}
 	if (g_cache_mods.size() >= 16384u) {
 		g_cache_mods_overflow_tick = std::max(g_cache_mods_overflow_tick, g_cache_mods.front().tick);
 		g_cache_mods.pop_front();
 	}
 	g_cache_mods.push_back({vaddr, vaddr + size, tick, DiagCurrentGuestQueue() > 0});
-	OverlapNoteBuffer(vaddr, size, true);
 }
 
 static std::unordered_map<std::string, uint64_t> g_diag_first_other;
