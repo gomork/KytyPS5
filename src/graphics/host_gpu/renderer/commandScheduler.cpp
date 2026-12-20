@@ -11,6 +11,7 @@
 #include <optional>
 #include <vector>
 #include <cstring>
+#include <filesystem>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -746,6 +747,26 @@ void DiagReportDeviceFault(GraphicContext& graphics) {
 	std::fflush(stderr);
 }
 
+// [diag] The last submissions: tick, queue, whether it waits for the tick before it, and its
+// numbers of wait and signal semaphores. Printed when a wait for the GPU gets stuck.
+struct DiagSubmit {
+	uint64_t tick = 0;
+	bool     compute = false, cross = false;
+	uint32_t waits = 0, signals = 0;
+};
+static std::array<DiagSubmit, 48> g_diag_submits {};
+void DiagDumpSubmits() {
+	std::array<DiagSubmit, 48> sorted = g_diag_submits;
+	std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.tick < b.tick; });
+	std::fprintf(stderr, "[diag] last submissions (tick, M main / C compute queue, x waits for the tick before, waits, "
+	             "signals):");
+	for (const auto& s: sorted)
+		if (s.tick != 0u)
+			std::fprintf(stderr, " %llu%s%s/%uw%us", static_cast<unsigned long long>(s.tick), s.compute ? "C" : "M",
+			             s.cross ? "x" : "", s.waits, s.signals);
+	std::fprintf(stderr, "\n");
+}
+
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 	// A batch of compute dispatches ends with its command buffer.
@@ -769,12 +790,43 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	auto&      graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 
+	// Second host queue, stage 1 (OPT-IN: file C:/Dev/kyty_queue2_on). The console runs the guest's
+	// graphics and compute queues side by side; here their command buffers shared one host queue
+	// (45% of the GPU's busy time is compute-queue work standing in line). With the switch on, a
+	// command buffer recorded for a guest compute queue goes to the second queue of the family.
+	// The order stays what it was: a buffer that follows one on the other queue waits for that
+	// one's tick on the timeline semaphore, so the ticks still complete in sequence and one
+	// semaphore still describes them. No overlap yet: this stage only moves the work.
+	static int64_t queue2_checked = 0;
+	static bool    queue2_on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - queue2_checked > 2'000'000'000ll) {
+		queue2_checked = now;
+		queue2_on      = std::filesystem::exists("C:/Dev/kyty_queue2_on");
+	}
+	// The queue this scheduler's previous command buffer went to. Per scheduler: each has its own
+	// timeline (the presentation scheduler submits too), and a shared flag made one skip its wait.
+	bool&           last_on_compute = m_last_on_compute;
+	static uint64_t diag_main = 0, diag_compute = 0, diag_cross = 0;
+	static auto     diag_last = std::chrono::steady_clock::now();
+	bool to_compute = queue2_on && graphics.compute_queue != nullptr && g_is_gpu_thread && DiagCurrentGuestQueue() > 0;
+	// Changing queues needs a wait slot; without one the buffer stays on the previous buffer's queue.
+	if (to_compute != last_on_compute && submit.num_wait_semaphores >= SubmitInfo::MaxSemaphores) to_compute = last_on_compute;
+
 	vk::Result result;
 	uint64_t   tick;
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
 		tick = m_master.NextTick();
 		submit.AddSignal(m_master.Handle(), tick);
+		if (to_compute != last_on_compute && tick > 1u) {
+			// After the previous buffer, which ran on the other queue.
+			submit.AddWait(m_master.Handle(), tick - 1u);
+			diag_cross++;
+		}
+		g_diag_submits[tick % g_diag_submits.size()] = {tick, to_compute, to_compute != last_on_compute && tick > 1u,
+		                                                submit.num_wait_semaphores, submit.num_signal_semaphores};
+		last_on_compute = to_compute;
+		(to_compute ? diag_compute : diag_main)++;
 
 		vk::TimelineSemaphoreSubmitInfo timeline_info {};
 		timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
@@ -792,9 +844,18 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
-		result = graphics.queue.submit(1, &submit_info, nullptr);
+		result = (to_compute ? graphics.compute_queue : graphics.queue).submit(1, &submit_info, nullptr);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+	if (const auto now = std::chrono::steady_clock::now(); now - diag_last > std::chrono::seconds(2)) {
+		if (diag_compute != 0u || queue2_on)
+			std::fprintf(stderr, "[diag] host queues 2s: %llu buffers on the main queue, %llu on the compute queue, %llu waited "
+			             "for a buffer of the other queue\n",
+			             static_cast<unsigned long long>(diag_main), static_cast<unsigned long long>(diag_compute),
+			             static_cast<unsigned long long>(diag_cross));
+		diag_main = diag_compute = diag_cross = 0;
+		diag_last = now;
+	}
 
 	if (result != vk::Result::eSuccess) {
 		if (result == vk::Result::eErrorDeviceLost) {

@@ -652,9 +652,14 @@ void GuestGpu::ThreadRun(void* data) {
 			const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 			    std::chrono::steady_clock::now().time_since_epoch()).count();
 			const auto last   = g_diag_last_flip_ms.load();
-			std::fprintf(stderr, "[diag] gpu heartbeat: flips=%u last_flip=%.1f s ago busy=%d commands=%zu queues:%s\n",
+			auto& master = gpu->m_renderer.GetCommandScheduler().GetMasterSemaphore();
+			master.Refresh();
+			std::fprintf(stderr, "[diag] gpu heartbeat: flips=%u last_flip=%.1f s ago busy=%d commands=%zu queues:%s; "
+			             "host ticks: %llu submitted, %llu done\n",
 			             g_diag_flips.load(), last == 0 ? -1.0 : (now_ms - last) / 1000.0, processing ? 1 : 0,
-			             commands, queues.empty() ? " all empty" : queues.c_str());
+			             commands, queues.empty() ? " all empty" : queues.c_str(),
+			             static_cast<unsigned long long>(master.CurrentTick() - 1u),
+			             static_cast<unsigned long long>(master.KnownGpuTick()));
 			std::fflush(stderr);
 		}
 	}).detach();

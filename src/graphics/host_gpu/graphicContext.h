@@ -64,6 +64,10 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// A second queue of the same family, for command buffers recorded for the guest's compute queues
+	// (CommandScheduler::Submit); null when the family has only one queue.
+	vk::Queue                          compute_queue = nullptr;
+	uint32_t                           queue_count   = 1;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;

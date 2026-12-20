@@ -110,6 +110,7 @@ private:
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	bool m_host_read_barrier = false;
+	bool m_last_on_compute   = false; // second host queue: where this scheduler's last command buffer went
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;

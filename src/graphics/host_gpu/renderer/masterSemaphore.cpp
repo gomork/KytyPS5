@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <chrono>
+#include <cstdio>
 
 namespace Libs::Graphics {
 
@@ -56,6 +57,7 @@ void SetMasterWaitService(void (*service)(), bool (*applies)()) {
 }
 
 void DiagAddGpuThreadWait(uint64_t ns); // commandScheduler.cpp
+void DiagDumpSubmits();                 // [diag] commandScheduler.cpp: the last submissions and their queues
 bool DiagGuestQueueOtherReady();                             // [diag] graphicsRun.cpp
 void DiagNoteGuestQueueWait(uint64_t ns, bool other_ready); // [diag] graphicsRun.cpp
 
@@ -81,8 +83,19 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	auto result = vk::Result::eTimeout;
 	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) {
 		constexpr uint64_t Slice = 20'000; // ns
+		bool               reported = false;
 		while ((result = m_graphics.device.waitSemaphores(&wait_info, Slice)) == vk::Result::eTimeout) {
 			g_wait_service();
+			// [diag] A wait of over 3 s: say once which tick it is and how far the GPU got.
+			if (!reported && std::chrono::steady_clock::now() - diag_start > std::chrono::seconds(3)) {
+				reported = true;
+				Refresh();
+				std::fprintf(stderr, "[diag] STUCK waiting for host tick %llu: %llu done, %llu submitted\n",
+				             static_cast<unsigned long long>(tick), static_cast<unsigned long long>(KnownGpuTick()),
+				             static_cast<unsigned long long>(CurrentTick() - 1u));
+				DiagDumpSubmits();
+				std::fflush(stderr);
+			}
 		}
 		g_wait_service(); // what arrived during the last slice
 	} else {

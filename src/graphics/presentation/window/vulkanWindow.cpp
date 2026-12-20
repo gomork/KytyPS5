@@ -33,6 +33,7 @@
 #include <fmt/format.h>
 #include <memory>
 #include <string>
+#include <array>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -671,9 +672,18 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
 	     graphics.robust_buffer_access_enabled ? "robustBufferAccess2" : "shader checks");
 
-	const float                     queue_priority = 1.0f;
+	// Two queues where the family has them: the second runs the guest compute queues' command
+	// buffers (see GraphicContext::compute_queue).
+	const std::array<float, 2> queue_priorities {1.0f, 1.0f};
+	{
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		graphics.queue_count = queue_family < family_count && families[queue_family].queueCount >= 2u ? 2u : 1u;
+	}
 	const vk::DeviceQueueCreateInfo queue_create_info {
-	    .queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
+	    .queueFamilyIndex = queue_family, .queueCount = graphics.queue_count, .pQueuePriorities = queue_priorities.data()};
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = 1,
 	                                        .pQueueCreateInfos       = &queue_create_info,
@@ -1069,6 +1079,8 @@ void WindowContext::CreateVulkan() {
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	if (graphic_ctx.queue_count >= 2u) graphic_ctx.device.getQueue(graphic_ctx.queue_family, 1, &graphic_ctx.compute_queue);
+	LOGF("Vulkan queues: %u of family %u in use\n", graphic_ctx.queue_count, graphic_ctx.queue_family);
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
