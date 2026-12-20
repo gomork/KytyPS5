@@ -449,6 +449,9 @@ struct DiagGpuTimer {
 	std::array<double, 5>                   ms {}; // material passes, other compute, draws, split pass 0, split passes 1..N
 	std::array<uint64_t, Pairs>             hashes {}; // program of each pair (other compute)
 	std::unordered_map<uint64_t, std::pair<double, uint64_t>> by_program; // other compute: ms, count
+	std::unordered_map<uint64_t, std::pair<double, uint64_t>> by_draw;    // draws by pixel shader: ms, count
+	// Draws without host query reset: pairs reset in the command buffer before the render pass.
+	uint32_t                                armed_next = 0, armed_end = 0;
 	std::array<uint64_t, 5>                 count {};
 	// Material passes by GPU time: < 0.02, 0.05, 0.1, 0.2, 0.5, 1 ms, and longer.
 	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
@@ -482,6 +485,11 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 			entry.first += ms;
 			entry.second++;
 		}
+		if (t.kinds[pair] == 2) {
+			auto& entry = t.by_draw[t.hashes[pair]];
+			entry.first += ms;
+			entry.second++;
+		}
 		if (t.kinds[pair] == 0 && g_diag_pair_pass[pair].first % 50u == 0u && g_diag_pair_pass[pair].first != 0u) {
 			std::fprintf(stderr, "[diag] split %u pass %u: %.3f ms\n", g_diag_pair_pass[pair].first,
 			             g_diag_pair_pass[pair].second, ms);
@@ -511,9 +519,17 @@ int DiagTimerKind(const ShaderComputeInputInfo& input_info, uint32_t split_pass)
 int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind, uint64_t hash = 0) {
 	if (!Common::DiagGpuTimersOn()) return -1;
 	// Draws record inside render passes, where a command-buffer reset is not allowed: their queries are
-	// reset from the host, so without that feature draws are not timed. Dispatches reset in the buffer.
+	// reset from the host, or without that feature in the buffer before the pass (DiagGpuDrawTimerArm).
 	const bool host_reset = context.GetGraphics().host_query_reset_enabled;
-	if (kind == 2 && !host_reset) return -1;
+	if (kind == 2 && !host_reset) {
+		if (g_gpu_timer == nullptr || g_gpu_timer->armed_next >= g_gpu_timer->armed_end) return -1;
+		auto&      t    = *g_gpu_timer;
+		const auto pair = t.armed_next++;
+		buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t.pool, pair * 2u);
+		t.kinds[pair]  = 2;
+		t.hashes[pair] = hash;
+		return static_cast<int>(pair);
+	}
 	if (g_gpu_timer == nullptr) {
 		auto* t   = new DiagGpuTimer;
 		auto& g   = context.GetGraphics();
@@ -564,6 +580,25 @@ int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind
 			                        t.by_program[top[i].second].second);
 		std::fprintf(stderr, "[diag] other compute by program (ms/s, dispatches over %.1f s):%s\n", seconds, programs.c_str());
 		t.by_program.clear();
+		if (!t.by_draw.empty()) {
+			std::vector<std::pair<double, uint64_t>> draws;
+			double                                   total = 0.0;
+			uint64_t                                 n     = 0;
+			for (const auto& [ps, entry]: t.by_draw) {
+				draws.emplace_back(entry.first, ps);
+				total += entry.first;
+				n += entry.second;
+			}
+			std::sort(draws.begin(), draws.end(), std::greater<>());
+			std::string list;
+			for (size_t i = 0; i < draws.size() && i < 16u; ++i)
+				list += fmt::format(" 0x{:016x}:{:.1f}ms/{}x", draws[i].second, draws[i].first / seconds,
+				                    t.by_draw[draws[i].second].second);
+			std::fprintf(stderr, "[diag] draws by pixel shader (ms/s, draws over %.1f s; 0 = no pixel shader): %.0f ms/s in %llu "
+			             "timed draws, %zu shaders:%s\n", seconds, total / seconds, static_cast<unsigned long long>(n),
+			             t.by_draw.size(), list.c_str());
+			t.by_draw.clear();
+		}
 		t.ms    = {};
 		t.count = {};
 		t.bucket_count = {};
@@ -580,8 +615,25 @@ void DiagGpuTimerEnd(vk::CommandBuffer buffer, int pair) {
 } // namespace
 
 // [diag] GPU time of draws (kind 2), reported with the compute times.
-int DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer) {
-	return DiagGpuTimerBegin(context, buffer, 2);
+int DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer, uint64_t hash) {
+	return DiagGpuTimerBegin(context, buffer, 2, hash);
+}
+void DiagGpuDrawTimerArm(RenderContext& context, vk::CommandBuffer buffer) {
+	if (!Common::DiagGpuTimersOn() || context.GetGraphics().host_query_reset_enabled) return;
+	if (g_gpu_timer == nullptr) {
+		// Created by the first timed dispatch (DiagGpuTimerBegin).
+		return;
+	}
+	auto&              t = *g_gpu_timer;
+	constexpr uint32_t N = 64;
+	if (t.next % DiagGpuTimer::Pairs + N > DiagGpuTimer::Pairs) t.next += DiagGpuTimer::Pairs - t.next % DiagGpuTimer::Pairs;
+	const auto start = t.next % DiagGpuTimer::Pairs;
+	for (uint32_t i = 0; i < N; ++i)
+		if (!DiagCollect(t, start + i)) return; // one of them is still in flight: this pass is not timed
+	t.next += N;
+	buffer.resetQueryPool(t.pool, start * 2u, N * 2u);
+	t.armed_next = start;
+	t.armed_end  = start + N;
 }
 void DiagGpuDrawTimerEnd(vk::CommandBuffer buffer, int pair) {
 	DiagGpuTimerEnd(buffer, pair);

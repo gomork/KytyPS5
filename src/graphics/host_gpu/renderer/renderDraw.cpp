@@ -1275,7 +1275,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		label_functions.begin(static_cast<VkCommandBuffer>(vk_buffer), &label);
 	}
 	uint32_t  crumb      = 0;
-	const int draw_timer = DiagGpuDrawTimerBegin(m_context, vk_buffer);
+	const int draw_timer = DiagGpuDrawTimerBegin(
+	    m_context, vk_buffer, state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : uint64_t {0});
 	{
 		const auto& sh_ctx = buffer.GetShaders();
 		const auto  vs     = mesh_active ? sh_ctx.GetVs().gs_regs.data_addr : sh_ctx.GetVs().es_regs.data_addr;

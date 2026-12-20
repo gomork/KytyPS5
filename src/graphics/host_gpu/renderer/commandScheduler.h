@@ -27,7 +27,9 @@ uint32_t DiagBreadcrumbBegin(vk::CommandBuffer buffer, uint32_t kind, uint64_t a
 void     DiagBreadcrumbEnd(vk::CommandBuffer buffer, uint32_t id);
 void     DiagBreadcrumbReport();
 // [diag] GPU time of draws, reported in "[diag] gpu compute time" (renderCompute.cpp).
-int  DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer);
+int  DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer, uint64_t hash = 0);
+// Before a render pass begins: resets timer queries for its draws (a reset is not allowed inside).
+void DiagGpuDrawTimerArm(RenderContext& context, vk::CommandBuffer buffer);
 void DiagGpuDrawTimerEnd(vk::CommandBuffer buffer, int pair);
 
 class CommandScheduler {
