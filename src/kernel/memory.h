@@ -138,6 +138,9 @@ int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
+// TryReadBufferBacking's result when nothing has to be synchronized first (no GPU-written bytes in
+// the range and none of it hot); false otherwise, without reading.
+bool                   TryReadCleanBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 // GPU thread: whether GPU-written bytes not yet in guest memory may cover the range, and the GPU
 // copy of shader-only walker loads is on (C:/Dev/kyty_srtgpucopy_off turns it off).
 bool                   SrtGpuCopyCandidate(uint64_t vaddr, uint64_t size);

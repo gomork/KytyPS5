@@ -2796,6 +2796,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 }
 
 // [diag] Section times of MaterializeResources for linked programs (set by the pipeline cache).
+uint32_t DiagMaterializeKind() {
+	return g_diag_materialize_linked;
+}
 void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end) {
 	g_diag_materialize_linked = kind;
 	g_diag_caller_end         = caller_end;

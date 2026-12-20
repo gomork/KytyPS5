@@ -1,6 +1,7 @@
 #include <fmt/format.h>
 #include <intrin.h>
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "common/diagSwitch.h"
 
 #include "common/abi.h"
@@ -209,6 +210,10 @@ struct DiagWalkerCheck {
 	// guest's unsynchronized value equalled the synchronized one.
 	std::atomic<uint64_t> pending {0}, same {0}, differ {0};
 	std::atomic<uint64_t> differ_by_class[128] {};
+	// [diag] Clean reads (page marked, bytes not GPU-written), time by part in TSC ticks, loads by
+	// materialize kind, and the synchronized loads that took over 20 us (a wait).
+	std::atomic<uint64_t> clean {0}, serve_ticks {0}, clean_ticks {0}, sync_ticks {0}, waits {0}, wait_ticks {0};
+	std::atomic<uint64_t> by_kind[5] {};
 } g_diag_walker_check;
 thread_local uint8_t t_last_site_uses = 0;
 // GPU copy of shader-only flat DWORDs (MaterializeResources' walk only).
@@ -1774,19 +1779,55 @@ bool SrtWalkerBailed() {
 	return t_walk_bail;
 }
 
+namespace {
+uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip);
+} // namespace
+
 uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 	if (t_walk_worker) {
 		t_walk_bail = true; // the GPU thread walks this one again
 		return 0;
 	}
-	static int64_t checked = 0;
+	static int64_t checked    = 0;
+	static bool    clean_path = true;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked           = now;
 		g_walker_check_on = std::filesystem::exists("C:/Dev/kyty_walkercheck_off") ? 0u : 1u; // [diag] A/B
+		clean_path        = !std::filesystem::exists("C:/Dev/kyty_slowloadclean_off");         // [diag] A/B
 	}
-	g_diag_walker_check.slow++;
+	auto&      diag    = g_diag_walker_check;
+	const bool timing  = Common::DiagTimingOn();
+	const auto started = timing ? __rdtsc() : 0u;
+	diag.slow++;
+	if (timing) diag.by_kind[std::min(DiagMaterializeKind(), 4u)]++;
 	ServeFastRequests(); // guest read faults that only need unprotecting
+	const auto served = timing ? __rdtsc() : 0u;
+	if (timing) diag.serve_ticks += served - started;
+	// The tracker marks whole pages, and nearly every load that gets here reads bytes the GPU did
+	// not write (a neighbour on the page was): nothing to copy on the GPU, nothing pending and
+	// nothing to synchronize, so the load is the plain backing read the long way ends with.
+	if (clean_path) {
+		uint32_t value = 0;
+		if (Libs::LibKernel::Memory::TryReadCleanBufferBacking(address, &value, sizeof(value))) {
+			diag.clean++;
+			if (timing) diag.clean_ticks += __rdtsc() - served;
+			return value;
+		}
+	}
+	const auto value = SlowLoadSynchronized(address, rip);
+	if (timing) {
+		const auto ticks = __rdtsc() - served;
+		diag.sync_ticks += ticks;
+		if (ticks > 80'000u) { // ~20 us
+			diag.waits++;
+			diag.wait_ticks += ticks;
+		}
+	}
+	return value;
+}
 
+namespace {
+uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
 	// As KytyExceptionHandler does for a faulting walker load.
 	if (Libs::LibKernel::Memory::SrtGpuCopyCandidate(address, sizeof(uint32_t)) && SrtWalkerDeferToGpu(rip, address)) {
 		g_diag_walker_check.deferred++;
@@ -1815,6 +1856,7 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 	// Not buffer memory: the plain load, which faults and is handled as any other guest access.
 	return *reinterpret_cast<const volatile uint32_t*>(address);
 }
+} // namespace
 
 void SrtWalkerDiagReport() {
 	static auto last = std::chrono::steady_clock::now();
@@ -1826,6 +1868,32 @@ void SrtWalkerDiagReport() {
 	             (unsigned long long)g_diag_walker_check.slow.exchange(0),
 	             (unsigned long long)g_diag_walker_check.deferred.exchange(0),
 	             (unsigned long long)g_diag_walker_check.synced.exchange(0), g_walker_check_on ? "" : " (OFF)");
+	{
+		// TSC ticks per ms, from the ticks and the time since the last report.
+		static uint64_t last_ticks = __rdtsc();
+		static auto     last_time  = std::chrono::steady_clock::now();
+		const auto      ticks      = __rdtsc();
+		const auto      time       = std::chrono::steady_clock::now();
+		const double    per_ms     = static_cast<double>(ticks - last_ticks) /
+		                             std::max(std::chrono::duration<double, std::milli>(time - last_time).count(), 1.0);
+		last_ticks = ticks;
+		last_time  = time;
+		auto&      d      = g_diag_walker_check;
+		const auto clean  = d.clean.exchange(0);
+		const auto waits  = d.waits.exchange(0);
+		const auto ms     = [&](std::atomic<uint64_t>& value) { return static_cast<double>(value.exchange(0)) / per_ms; };
+		const auto serve  = ms(d.serve_ticks);
+		const auto fast   = ms(d.clean_ticks);
+		const auto sync   = ms(d.sync_ticks);
+		const auto waited = ms(d.wait_ticks);
+		std::fprintf(stderr, "[diag] walker slow loads 2s: serving game faults %.1f ms; %llu clean reads %.1f ms; the rest "
+		             "%.1f ms (%llu over 20 us: %.1f ms); by kind: other %llu, split pass %llu, other linked %llu, draw %llu, "
+		             "compute %llu\n",
+		             serve, (unsigned long long)clean, fast, sync, (unsigned long long)waits, waited,
+		             (unsigned long long)d.by_kind[0].exchange(0), (unsigned long long)d.by_kind[1].exchange(0),
+		             (unsigned long long)d.by_kind[2].exchange(0), (unsigned long long)d.by_kind[3].exchange(0),
+		             (unsigned long long)d.by_kind[4].exchange(0));
+	}
 	std::string classes;
 	for (uint32_t mask = 0; mask < 128u; ++mask)
 		if (const auto n = g_diag_walker_check.differ_by_class[mask].exchange(0); n != 0u)

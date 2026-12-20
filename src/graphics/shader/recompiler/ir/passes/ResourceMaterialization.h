@@ -94,6 +94,8 @@ struct SrtPrewalk {
 bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk& out, bool own_scratch = false);
 // [diag] Time the sections of the following MaterializeResources calls on this thread.
 void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end = UINT32_MAX);
+// [diag] The kind set by DiagMaterializeLinked on this thread (0 outside materialization).
+uint32_t DiagMaterializeKind();
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                           const SrtPrewalk* prewalk = nullptr);
