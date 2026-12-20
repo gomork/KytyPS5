@@ -28,6 +28,8 @@ static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 
 uint64_t PresentedFramesTotal(); // swapchain.cpp
 
+int DiagCurrentGuestQueue(); // [diag] graphicsRun.cpp
+
 namespace {
 // [diag] Frame breakdown: GPU busy time from timestamps at the start and end of every command buffer
 // (the union of their intervals, so overlap counts once), with the GPU thread's split into idle,
@@ -47,6 +49,12 @@ struct DiagFrame {
 	uint64_t                                      submits       = 0;
 	uint64_t                                      frames0       = 0;
 	std::chrono::steady_clock::time_point         last          = std::chrono::steady_clock::now();
+	// [diag] The guest queue each command buffer was recorded for (0 graphics, 1 compute, 2 neither),
+	// and the busy time and buffer count by it (what a host queue per guest queue would separate).
+	std::array<uint8_t, Slots> owner {};
+	std::array<double, 3>      owner_busy_ms {};
+	std::array<double, 3>      owner_own_ms {}; // begin to end of each buffer, overlap not removed
+	std::array<uint64_t, 3>    owner_buffers {};
 };
 std::mutex            g_frame_mutex;
 DiagFrame*            g_frame         = nullptr;
@@ -76,6 +84,10 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 		if (!ready || data[2] < data[0]) continue;
 		const auto begin = std::max(data[0], f.last_end);
 		if (data[2] > begin) f.busy_ms += static_cast<double>(data[2] - begin) * f.period_ns / 1e6;
+		const auto owner = f.owner[slot] < 3u ? f.owner[slot] : uint8_t {2};
+		if (data[2] > begin) f.owner_busy_ms[owner] += static_cast<double>(data[2] - begin) * f.period_ns / 1e6;
+		f.owner_own_ms[owner] += static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6;
+		f.owner_buffers[owner]++;
 		f.max_buffer_ms = std::max(f.max_buffer_ms, static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6);
 		f.last_end      = std::max(f.last_end, data[2]);
 		f.buffers++;
@@ -270,6 +282,8 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 	auto  it = f.open.find(static_cast<VkCommandBuffer>(buffer));
 	if (it == f.open.end()) return;
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, f.pool, it->second * 2u + 1u);
+	const auto queue    = DiagCurrentGuestQueue();
+	f.owner[it->second] = queue == 0 ? uint8_t {0} : queue > 0 ? uint8_t {1} : uint8_t {2};
 	f.pending.push_back(it->second);
 	f.open.erase(it);
 	f.submits++;
@@ -286,6 +300,15 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 	             static_cast<double>(frames - f.frames0) / seconds, f.busy_ms / seconds,
 	             static_cast<unsigned long long>(f.buffers), static_cast<unsigned long long>(f.submits),
 	             f.max_buffer_ms, work / seconds, wait / seconds, std::max(0.0, 1000.0 - work / seconds));
+	std::fprintf(stderr, "[diag] gpu busy by guest queue 2s: graphics %.0f ms/s in %llu buffers, compute %.0f ms/s in %llu, "
+	             "neither %.0f ms/s in %llu (begin to end of the buffers: %.0f / %.0f / %.0f ms/s)\n",
+	             f.owner_busy_ms[0] / seconds, static_cast<unsigned long long>(f.owner_buffers[0]), f.owner_busy_ms[1] / seconds,
+	             static_cast<unsigned long long>(f.owner_buffers[1]), f.owner_busy_ms[2] / seconds,
+	             static_cast<unsigned long long>(f.owner_buffers[2]), f.owner_own_ms[0] / seconds, f.owner_own_ms[1] / seconds,
+	             f.owner_own_ms[2] / seconds);
+	f.owner_busy_ms = {};
+	f.owner_own_ms  = {};
+	f.owner_buffers = {};
 	f.frames0       = frames;
 	f.busy_ms       = 0.0;
 	f.max_buffer_ms = 0.0;
