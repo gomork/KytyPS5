@@ -84,6 +84,9 @@ struct DiagFrame {
 	int                   last_slot = -1; // the slot of the buffer DiagFrameEnd just closed
 	std::array<uint64_t, 2> lane_end {};        // host clock: end of each guest queue's newest buffer
 	std::array<double, 2>   lane_lost_ms {};    // time its buffers stood behind the other queue's
+	std::array<uint64_t, 2> lane_begin {};      // host clock: begin of each guest queue's newest buffer
+	double                  concurrent_ms    = 0.0; // time buffers of the two queues ran side by side
+	uint64_t                concurrent_count = 0;
 	std::array<const char*, Slots> category {}; // [diag] overlap category of each buffer (a literal)
 	int                            noted_slot = -1;
 	std::array<std::map<const char*, std::pair<double, uint64_t>>, 2> lost_by_category;
@@ -178,7 +181,15 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 						entry.second++;
 					}
 				}
-				f.lane_end[owner] = std::max(f.lane_end[owner], end_h);
+				// [diag] Did the GPU really run it beside the other queue's work? The time this buffer and
+				// the other queue's newest buffer were both between their begin and end stamps.
+				if (begin_h < f.lane_end[1u - owner] && f.lane_begin[1u - owner] < end_h) {
+					const auto both = std::min(end_h, f.lane_end[1u - owner]) - std::max(begin_h, f.lane_begin[1u - owner]);
+					f.concurrent_ms += static_cast<double>(both) / 1e5;
+					f.concurrent_count++;
+				}
+				f.lane_begin[owner] = begin_h;
+				f.lane_end[owner]   = std::max(f.lane_end[owner], end_h);
 			}
 		}
 		f.max_buffer_ms = std::max(f.max_buffer_ms, static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6);
@@ -440,6 +451,10 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 		             "ms/s in %llu (submitted, own queue done, waiting for the other queue's buffer to end)\n",
 		             f.lane_lost_ms[0] / seconds, static_cast<unsigned long long>(f.lane_lost_count[0]),
 		             f.lane_lost_ms[1] / seconds, static_cast<unsigned long long>(f.lane_lost_count[1]));
+		std::fprintf(stderr, "[diag] side by side 2s: buffers of the two guest queues were both running for %.0f ms/s (%llu "
+		             "pairs)\n", f.concurrent_ms / seconds, static_cast<unsigned long long>(f.concurrent_count));
+		f.concurrent_ms    = 0.0;
+		f.concurrent_count = 0;
 		f.lane_lost_ms    = {};
 		f.lane_lost_count = {};
 		for (size_t lane = 0; lane < 2u; ++lane) {
