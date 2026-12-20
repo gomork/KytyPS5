@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 
+#include "common/diagSwitch.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
@@ -53,7 +54,7 @@ bool HeapLazyEnabled() {
 	}();
 	static bool    enabled = true;
 	static int64_t checked = 0;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		enabled = !std::filesystem::exists("C:/Dev/kyty_heaplazy_off");
 	}
@@ -412,7 +413,7 @@ bool ImageHeap::Refresh(Memory& memory) {
 		// with the previous one when adjacent: runs and words are scanned in address order).
 		static int64_t old_checked = 0;
 		static bool    old_ranges  = false;
-		if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - old_checked > 2'000'000'000ll) {
+		if (const auto now = Common::CoarseNowNs(); now - old_checked > 2'000'000'000ll) {
 			old_checked = now;
 			old_ranges  = std::filesystem::exists("C:/Dev/kyty_heapranges_old");
 		}

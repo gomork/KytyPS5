@@ -1780,7 +1780,7 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 		return 0;
 	}
 	static int64_t checked = 0;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked           = now;
 		g_walker_check_on = std::filesystem::exists("C:/Dev/kyty_walkercheck_off") ? 0u : 1u; // [diag] A/B
 	}

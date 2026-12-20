@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/memoryTracker.h"
 
+#include "common/diagSwitch.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 
@@ -20,7 +21,7 @@ bool MemoryTracker::CpuSummaryEnabled() {
 	// Re-read every 2 s, so an A/B can switch it while running.
 	static std::atomic<bool>     enabled {true};
 	static std::atomic<int64_t>  next {0};
-	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto now = Common::CoarseNowNs();
 	if (now >= next.load(std::memory_order_relaxed)) {
 		next.store(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(2)).count(),
 		           std::memory_order_relaxed);

@@ -65,7 +65,7 @@ bool GpuThreadDimsEnabled() {
 	}();
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = std::filesystem::exists("C:/Dev/kyty_gputhreaddims_off");
 	}
@@ -567,7 +567,7 @@ void UpdateSplitFingerprintTable(Buffer& buffer, const std::vector<uint64_t>& ta
 	const auto write  = [&](uint32_t key, uint32_t bit) {
 		buffer.Fill(ShaderRecompiler::SplitFingerprintTableOffset + uint64_t {key} * 4u, 4u, bit);
 	};
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - t.checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - t.checked > 2'000'000'000ll) {
 		t.checked          = now;
 		const bool buckets = std::filesystem::exists("C:/Dev/kyty_fpindex_off");
 		if (buckets != t.buckets) {
@@ -608,7 +608,7 @@ static bool SplitSkipEnabled() {
 	}();
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		// Without fingerprints (their own A/B switch) nothing is recorded to skip by.
 		off = std::filesystem::exists("C:/Dev/kyty_splitskip_off") || std::filesystem::exists("C:/Dev/kyty_fingerprint_off");
@@ -628,7 +628,7 @@ static uint64_t SplitPredictWindow() {
 	}();
 	static int64_t checked = 0;
 	static bool    on      = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		on      = std::filesystem::exists("C:/Dev/kyty_splitpredict_on");
 	}
@@ -803,7 +803,7 @@ void RenderExecutor::SubmitPeriodically() {
 	}();
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = std::filesystem::exists("C:/Dev/kyty_periodic_off");
 	}

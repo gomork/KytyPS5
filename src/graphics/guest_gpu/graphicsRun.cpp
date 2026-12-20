@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "common/diagSwitch.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include "common/assert.h"
@@ -45,7 +46,7 @@ static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static bool FastRequestsInWaitApply() {
 	static int64_t checked = 0;
 	static bool    on      = true;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		on      = !std::filesystem::exists("C:/Dev/kyty_waitfaults_off");
 	}
@@ -495,7 +496,7 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	// [diag] A/B switch at run time: the file C:\Dev\kyty_writedata_cpu disables the GPU-side write.
 	static std::atomic<int64_t> diag_checked {0};
 	static std::atomic<bool>    diag_cpu_write {false};
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	if (const auto now = Common::CoarseNowNs();
 	    now - diag_checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
 		diag_checked = now;
 		diag_cpu_write = std::filesystem::exists("C:/Dev/kyty_writedata_cpu");

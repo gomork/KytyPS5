@@ -5,8 +5,27 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <thread>
 
 namespace Common {
+
+// The steady clock in nanoseconds as a background thread last stored it (every 100 ms): what the
+// run-time switches below and elsewhere poll their files by. Reading the real clock costs ~25 ns,
+// and the switches sit on paths that run a million times a second (each buffer binding).
+inline int64_t CoarseNowNs() {
+	static std::atomic<int64_t> now {std::chrono::steady_clock::now().time_since_epoch().count()};
+	static const bool           started = [] {
+		std::thread([] {
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				now.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+			}
+		}).detach();
+		return true;
+	}();
+	(void)started;
+	return now.load(std::memory_order_relaxed);
+}
 
 // [diag] Per-draw and per-dispatch timing diagnostics (GPU timestamp queries around dispatches and
 // command buffers, materialization and walker timers). Off with KYTY_DIAG_TIMING=0, or at run time
@@ -19,7 +38,7 @@ inline bool DiagTimingOn() {
 	if (!enabled) return false;
 	static std::atomic<int64_t> checked {0};
 	static std::atomic<bool>    off {false};
-	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto now = Common::CoarseNowNs();
 	if (auto last = checked.load(std::memory_order_relaxed);
 	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
 		std::error_code ec;
@@ -41,7 +60,7 @@ inline bool DiagGpuTimersOn() {
 	if (forced) return true;
 	static std::atomic<int64_t> checked {0};
 	static std::atomic<bool>    on {false};
-	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto now = Common::CoarseNowNs();
 	if (auto last = checked.load(std::memory_order_relaxed);
 	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
 		std::error_code ec;

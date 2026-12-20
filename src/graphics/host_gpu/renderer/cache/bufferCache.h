@@ -183,6 +183,15 @@ private:
 		uint64_t position = 0;
 	};
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
+	// A read binding of a cached buffer made earlier in this draw window (see ObtainBuffer).
+	struct BindMemo {
+		uint64_t vaddr      = 0;
+		uint64_t size       = 0; // bit 63: formatted read
+		uint64_t window     = 0;
+		uint64_t generation = 0; // buffers and images
+		Buffer*  buffer     = nullptr;
+	};
+	static constexpr uint32_t BIND_MEMO_BITS = 12;
 
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
@@ -301,6 +310,9 @@ private:
 	StreamBuffer                                      m_device_buffer;
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	uint64_t                                          m_draw_window = 0;
+	uint64_t                                          m_buffer_generation = 0; // buffers created or deleted
+	std::array<BindMemo, 1u << BIND_MEMO_BITS>        m_bind_memo {};
+	bool                                              m_sync_found_image = false;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;

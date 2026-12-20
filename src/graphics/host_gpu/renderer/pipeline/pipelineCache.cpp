@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
+#include "common/diagSwitch.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -838,7 +839,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			// [diag] A/B at run time: the file C:\Dev\kyty_fingerprint_off turns the skipping off.
 			static int64_t diag_checked = 0;
 			static bool    diag_off     = false;
-			if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+			if (const auto now = Common::CoarseNowNs();
 			    now - diag_checked > 2'000'000'000ll) {
 				diag_checked = now;
 				diag_off     = std::filesystem::exists("C:/Dev/kyty_fingerprint_off");
@@ -2033,7 +2034,7 @@ bool PipelineCache::SplitPrewalkEnabled() {
 	// [diag] Run-time A/B: the file C:/Dev/kyty_prewalk_off turns it off.
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = std::filesystem::exists("C:/Dev/kyty_prewalk_off");
 	}
@@ -2136,7 +2137,7 @@ bool PipelineCache::DrawPrewalkEnabled() {
 	}();
 	static int64_t checked = 0;
 	static bool    on      = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		on      = std::filesystem::exists("C:/Dev/kyty_drawprewalk_on");
 	}

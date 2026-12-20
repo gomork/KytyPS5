@@ -877,7 +877,7 @@ bool SamplerHeapEnabled() {
 	}();
 	static std::atomic<int64_t> checked {0};
 	static std::atomic<bool>    off {false};
-	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto now = Common::CoarseNowNs();
 	if (auto last = checked.load(std::memory_order_relaxed);
 	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
 		std::error_code ec;
@@ -897,7 +897,7 @@ bool DenseMemoEnabled() {
 	// [diag] Run-time A/B: the file C:/Dev/kyty_densememo_off turns it off.
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = std::filesystem::exists("C:/Dev/kyty_densememo_off");
 	}
@@ -2791,7 +2791,7 @@ bool LayoutMemoryEnabled() {
 	}();
 	static std::atomic<int64_t> checked {0};
 	static std::atomic<bool>    off {false};
-	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto now = Common::CoarseNowNs();
 	if (auto last = checked.load(std::memory_order_relaxed);
 	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
 		std::error_code ec;

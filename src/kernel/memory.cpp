@@ -1,5 +1,6 @@
 #include "kernel/memory.h"
 
+#include "common/diagSwitch.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -833,7 +834,7 @@ void* FindContiguousBacking(uint64_t vaddr, uint64_t size) {
 bool SrtGpuCopyCandidate(uint64_t vaddr, uint64_t size) {
 	static int64_t checked = 0;
 	static bool    on      = true;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		on      = !std::filesystem::exists("C:/Dev/kyty_srtgpucopy_off"); // [diag] run-time A/B
 	}

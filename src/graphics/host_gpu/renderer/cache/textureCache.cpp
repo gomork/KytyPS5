@@ -401,6 +401,7 @@ void TextureCache::RegisterImage(ImageId id) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
 	image.registered = true;
+	m_register_generation++;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	NoteRecent(image);
 	m_resolve_cache.Invalidate();
@@ -409,6 +410,7 @@ void TextureCache::RegisterImage(ImageId id) {
 
 void TextureCache::UnregisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
+	m_register_generation++;
 	image.HeapChanged();
 	UntrackImage(id);
 	ForEachPage(image.info.data.address, image.info.data.size, [this, id](uint64_t page) {
@@ -2050,6 +2052,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	if (!selected) {
 		return false;
 	}
+	m_sync_found_image = true; // not a binding to remember: the image may change between two bindings
 
 	std::scoped_lock lock {m_texture_cache.m_lock};
 	auto& image = m_texture_cache.m_slot_images[selected];

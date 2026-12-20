@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
+#include "common/diagSwitch.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -687,7 +688,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 static bool SamplerMemoEnabled() {
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = std::filesystem::exists("C:/Dev/kyty_samplermemo_off");
 	}
@@ -816,7 +817,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			// [diag] The file C:/Dev/kyty_tablewrite_null leaves every such candidate null (stores dropped).
 			static std::atomic<int64_t> write_null_checked {0};
 			static std::atomic<bool>    write_null {false};
-			if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+			if (const auto now = Common::CoarseNowNs();
 			    now - write_null_checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
 				write_null_checked.store(now, std::memory_order_relaxed);
 				write_null.store(std::filesystem::exists("C:/Dev/kyty_tablewrite_null"), std::memory_order_relaxed);
@@ -1071,6 +1072,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data[track]      = static_cast<uint32_t>(bitmap);
 		prepared.shader_data[track + 1u] = static_cast<uint32_t>(bitmap >> 32u);
 	}
+	// [diag] What binding one buffer costs: one call in 16 is timed ("[diag] buffer binding 2s").
+	static uint32_t diag_sample = 0;
+	const bool      diag_timed  = (++diag_sample & 15u) == 0u;
+	const auto      diag_start  = diag_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
@@ -1108,6 +1113,28 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
+	}
+	if (diag_timed) {
+		static uint64_t calls = 0, buffers = 0, written = 0;
+		static double   ns = 0;
+		static int64_t  last = 0;
+		ns += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - diag_start).count();
+		calls++;
+		for (const auto& resource: program.info.buffers) {
+			if (resource.descriptor_index == UINT32_MAX) continue;
+			buffers++;
+			written += resource.written ? 1 : 0;
+		}
+		if (const auto now = Common::CoarseNowNs(); now - last > 2'000'000'000ll) {
+			if (last != 0 && buffers != 0)
+				std::fprintf(stderr, "[diag] buffer binding 2s: %llu stages sampled (1 in 16), %.1f buffers per stage (%.1f written), "
+				             "%.0f ns per buffer, ~%.0f ms in all\n",
+				             (unsigned long long)calls, double(buffers) / double(calls), double(written) / double(calls),
+				             ns / double(buffers), ns * 16.0 / 1e6);
+			last  = now;
+			calls = buffers = written = 0;
+			ns = 0;
+		}
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);

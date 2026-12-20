@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
+#include "common/diagSwitch.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/threads.h"
@@ -54,6 +55,36 @@ struct DiagSync {
 	std::array<std::array<double, 6>, 2>   ms {};
 };
 static DiagSync g_diag_sync;
+
+// [diag] Shadow of a binding memo for read bindings of cached buffers: how many repeat a binding
+// (same address and size, no buffer created or deleted since) within the draw window or at all, and
+// how many of those repeats still had CPU-written bytes to upload (what a memo would have missed).
+struct DiagBindMemo {
+	uint64_t reads = 0, texel = 0, window_hits = 0, window_hits_uploading = 0, any_hits = 0, any_hits_uploading = 0,
+	         windows = 0, last_window = 0, memo_hits = 0;
+};
+static DiagBindMemo g_diag_bind_memo;
+
+// Run-time A/B switches (files, polled every 2 s).
+static bool PolledSwitch(std::atomic<bool>& enabled, std::atomic<int64_t>& next, const char* off_file) {
+	const auto now = Common::CoarseNowNs();
+	if (now >= next.load(std::memory_order_relaxed)) {
+		next.store(now + 2'000'000'000ll, std::memory_order_relaxed);
+		enabled.store(!std::filesystem::exists(off_file), std::memory_order_relaxed);
+	}
+	return enabled.load(std::memory_order_relaxed);
+}
+static bool BindMemoEnabled() {
+	static std::atomic<bool>    enabled {true};
+	static std::atomic<int64_t> next {0};
+	return PolledSwitch(enabled, next, "C:/Dev/kyty_bindmemo_off");
+}
+static bool TrackedAddGapsEnabled() {
+	static std::atomic<bool>    enabled {true};
+	static std::atomic<int64_t> next {0};
+	return PolledSwitch(enabled, next, "C:/Dev/kyty_trackgaps_off");
+}
+static bool         g_diag_sync_uploaded = false;
 
 
 namespace {
@@ -176,6 +207,7 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 }
 
 void BufferCache::DeleteBuffer(BufferId id) {
+	m_buffer_generation++;
 	Unregister(id);
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
@@ -190,6 +222,7 @@ void BufferCache::DeleteBuffer(BufferId id) {
 namespace {
 std::unordered_map<uint64_t, uint64_t> g_diag_page_tick;
 uint64_t                               g_page_tick_cleared = 0; // tick of the last clear of g_diag_page_tick
+uint64_t                               g_page_tick_clears  = 0; // how often it was cleared
 struct DiagMarker { uint64_t program, vaddr, size; };
 std::unordered_map<uint64_t, DiagMarker> g_diag_page_marker; // page -> last written binding
 thread_local bool                      g_diag_download_write = false; // set by ReadMemory
@@ -255,7 +288,7 @@ SideCopy* g_side_copy = nullptr;
 bool SideCopyEnabled() {
 	static int64_t checked = 0;
 	static bool    on      = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		on      = std::filesystem::exists("C:/Dev/kyty_sidecopy_on"); // [diag] run-time A/B
 	}
@@ -320,7 +353,7 @@ uint64_t NewestLargeMark(uint64_t begin, uint64_t end) {
 bool WriteTrackOff() {
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = std::filesystem::exists("C:/Dev/kyty_writetrack_off"); // [diag] run-time A/B
 	}
@@ -331,7 +364,7 @@ bool WriteTrackOff() {
 bool WideWindowOff() {
 	static int64_t checked = 0;
 	static bool    off     = true;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = !std::filesystem::exists("C:/Dev/kyty_widewindow_on"); // [diag] run-time A/B
 	}
@@ -479,7 +512,7 @@ bool BufferCache::HonestLabelsEnabled() {
 	// (CommandProcessor::ReleaseMem queues a later label at the same address behind them).
 	static int64_t checked = 0;
 	static bool    off     = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		off     = std::filesystem::exists("C:/Dev/kyty_honestlabels_off");
 	}
@@ -601,7 +634,7 @@ bool BufferCache::TrackedReadbackEnabled() {
 	}();
 	static int64_t checked = 0;
 	static bool    on      = false;
-	if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count(); now - checked > 2'000'000'000ll) {
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		on      = std::filesystem::exists("C:/Dev/kyty_trackedreadback_on");
 	}
@@ -1197,6 +1230,7 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 	if (g_diag_page_tick.size() > (1u << 20u)) {
 		g_diag_page_tick.clear();
 		g_page_tick_cleared = tick; // every dropped entry was written at or before this tick
+		g_page_tick_clears++;
 	}
 	if (g_diag_page_marker.size() > (1u << 20u)) g_diag_page_marker.clear();
 	if (g_diag_marking_program == 0xfb3ca6c727da6121ull || g_diag_marking_program == 0x0f28200e45df66dbull) {
@@ -1206,6 +1240,16 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 			             (unsigned long long)g_diag_marking_program, (unsigned long long)vaddr,
 			             (unsigned long long)size, (unsigned long long)tick);
 	}
+	// The same range written again in the same tick (each material pass of one dispatch binds the
+	// dispatch's outputs) leaves every page's tick as it is: ticks only grow, so no other write can
+	// have lowered them since. The table below remembers the last ranges noted.
+	struct Noted {
+		uint64_t vaddr, size, tick, clears;
+	};
+	static std::array<Noted, 1024> noted {};
+	auto& memo = noted[((vaddr ^ (size << 24u)) * 0x9e3779b97f4a7c15ull) >> 54u];
+	if (memo.vaddr == vaddr && memo.size == size && memo.tick == tick && memo.clears == g_page_tick_clears) return;
+	memo = {vaddr, size, tick, g_page_tick_clears};
 	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; ++page) {
 		g_diag_page_tick[page]   = tick;
 		g_diag_page_marker[page] = {g_diag_marking_program, vaddr, size};
@@ -1688,7 +1732,20 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 					}
 				}
 				g_diag_sync = {};
-				std::fprintf(stderr, "[diag] buffer sync 2s:%s\n", text.c_str());
+				const auto walk               = m_memory_tracker.diag_upload_walk;
+				m_memory_tracker.diag_upload_walk = {};
+				std::fprintf(stderr, "[diag] buffer sync 2s:%s; region walks %llu over %llu regions, %llu flagged, %llu dirty\n",
+				             text.c_str(), (unsigned long long)walk.calls, (unsigned long long)walk.regions,
+				             (unsigned long long)walk.flagged, (unsigned long long)walk.dirty);
+				const auto memo  = g_diag_bind_memo;
+				g_diag_bind_memo = {.last_window = memo.last_window};
+				std::fprintf(stderr, "[diag] binding repeats 2s: %llu read bindings (%llu formatted) in %llu draw windows; "
+				             "repeated in the window %llu (%llu still uploading), repeated at all %llu (%llu still uploading); "
+				             "%llu more answered from the memo\n",
+				             (unsigned long long)memo.reads, (unsigned long long)memo.texel, (unsigned long long)memo.windows,
+				             (unsigned long long)memo.window_hits, (unsigned long long)memo.window_hits_uploading,
+				             (unsigned long long)memo.any_hits, (unsigned long long)memo.any_hits_uploading,
+				             (unsigned long long)memo.memo_hits);
 			}
 			std::fprintf(stderr, "[diag] lazy protection 2s: %llu scans (%llu synchronous), %llu bitmap words, %llu "
 			             "written pages protected, %llu ranges joined%s\n",
@@ -2031,6 +2088,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+	m_buffer_generation++;
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
@@ -2082,27 +2140,34 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, bool skip_hot) {
-	const auto diag_start = std::chrono::steady_clock::now();
+	// [diag] One call in 32 is timed and counts 32 times: this runs ~600,000 times a second, and
+	// the two clock reads were a third of what the function cost.
+	static uint32_t diag_sample = 0;
+	const bool      diag_timed  = (++diag_sample & 31u) == 0u;
 	struct DiagSyncScope {
 		std::chrono::steady_clock::time_point start;
 		uint64_t                              size;
 		bool                                  written;
+		bool                                  timed;
 		~DiagSyncScope() {
 			static constexpr std::array<uint64_t, 5> Edges {64ull << 10u, 1ull << 20u, 16ull << 20u, 256ull << 20u,
 			                                                1ull << 30u};
 			size_t b = 0;
 			while (b < Edges.size() && size >= Edges[b]) ++b;
 			g_diag_sync.calls[written ? 1 : 0][b]++;
-			g_diag_sync.ms[written ? 1 : 0][b] +=
-			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			if (timed)
+				g_diag_sync.ms[written ? 1 : 0][b] +=
+				    32.0 * std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		}
-	} diag_scope {diag_start, size, is_written};
+	} diag_scope {diag_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}, size,
+	              is_written, diag_timed};
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	const bool shared = buffer.shared; // the GPU reads the guest's bytes themselves
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
+		    g_diag_sync_uploaded = true;
 		    if (shared) {
 			    g_diag_shared.skipped_uploads++;
 			    g_diag_shared.skipped_upload_bytes += bytes;
@@ -2217,6 +2282,42 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 
+	// A read binding repeated within the draw window (three in four are: the passes of a split
+	// dispatch and the stages of a draw bind the same buffers): the first one uploaded what the
+	// CPU wrote, and within the window the guest has no signal to rewrite the range, as for the
+	// stream copies above. Not remembered: bindings over an image (its content can change
+	// between two bindings); forgotten when a buffer or an image comes or goes.
+	const uint64_t memo_size       = size | (is_texel_buffer ? uint64_t {1} << 63u : 0u);
+	const uint64_t memo_generation = m_buffer_generation + m_texture_cache.m_register_generation;
+	auto& memo = m_bind_memo[((vaddr ^ (memo_size << 20u)) * 0x9e3779b97f4a7c15ull) >> (64u - BIND_MEMO_BITS)];
+	const bool use_memo = !is_written && BindMemoEnabled();
+	if (use_memo && memo.vaddr == vaddr && memo.size == memo_size && memo.window == m_draw_window &&
+	    memo.generation == memo_generation) {
+		g_diag_bind_memo.memo_hits++;
+		return {memo.buffer, memo.buffer->Offset(vaddr)};
+	}
+	m_sync_found_image = false;
+	bool diag_window_hit = false, diag_any_hit = false;
+	if (!is_written) {
+		struct Shadow {
+			uint64_t vaddr, size, window, generation;
+		};
+		static std::array<Shadow, 1u << 14u> shadow {};
+		auto& slot = shadow[((vaddr ^ (size << 20u)) * 0x9e3779b97f4a7c15ull) >> 50u];
+		diag_any_hit    = slot.vaddr == vaddr && slot.size == size && slot.generation == m_buffer_generation;
+		diag_window_hit = diag_any_hit && slot.window == m_draw_window;
+		slot            = {vaddr, size, m_draw_window, m_buffer_generation};
+		auto& d = g_diag_bind_memo;
+		d.reads++;
+		d.texel += is_texel_buffer ? 1 : 0;
+		d.window_hits += diag_window_hit ? 1 : 0;
+		d.any_hits += diag_any_hit ? 1 : 0;
+		if (d.last_window != m_draw_window) {
+			d.last_window = m_draw_window;
+			d.windows++;
+		}
+		g_diag_sync_uploaded = false;
+	}
 	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
 		id = FindBuffer(vaddr, size);
 	}
@@ -2243,6 +2344,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		m_lazy_pending.Add(vaddr, size);
 	}
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, collect);
+	if (use_memo && !m_sync_found_image &&
+	    memo_generation == m_buffer_generation + m_texture_cache.m_register_generation) {
+		memo = {vaddr, memo_size, m_draw_window, memo_generation, &buffer};
+	}
+	if (!is_written && g_diag_sync_uploaded) {
+		g_diag_bind_memo.window_hits_uploading += diag_window_hit ? 1 : 0;
+		g_diag_bind_memo.any_hits_uploading += diag_any_hit ? 1 : 0;
+	}
 	if (is_written && (buffer.shared || buffer.sparse)) m_scheduler.RequestHostReadBarrier();
 	if (is_written) {
 		if (tracked) {
@@ -2257,8 +2366,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				});
 				if (at < end) untracked.emplace_back(at, end);
 			});
-			m_tracked_ranges.Add(vaddr, size);
-			for (const auto& [start, end]: untracked) m_tracked_ranges.Subtract(start, end - start);
+			// The binding becomes tracked except those pieces. Adding the rest piece by piece leaves
+			// the set untouched when it already is so (the usual case: the same binding again),
+			// where adding all and cutting the pieces out split and merged map nodes every time.
+			if (TrackedAddGapsEnabled()) {
+				uint64_t at = vaddr;
+				for (const auto& [start, end]: untracked) {
+					if (at < start) m_tracked_ranges.Add(at, start - at);
+					at = std::max(at, end);
+				}
+				if (at < vaddr + size) m_tracked_ranges.Add(at, vaddr + size - at);
+			} else {
+				m_tracked_ranges.Add(vaddr, size);
+				for (const auto& [start, end]: untracked) m_tracked_ranges.Subtract(start, end - start);
+			}
 			m_scheduler.RequestHostReadBarrier();
 			if (collect) m_collect_ranges.Add(vaddr, size);
 			g_diag_write_track.untracked_kept += untracked.size();

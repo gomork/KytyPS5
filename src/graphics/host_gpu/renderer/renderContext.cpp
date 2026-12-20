@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include "common/diagSwitch.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -224,7 +225,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 		// the PaN1C27 fork, dca79b19). The file C:/Dev/kyty_wbwait_old restores the GPU-thread wait.
 		static std::atomic<int64_t> checked {0};
 		static std::atomic<bool>    old {false};
-		if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+		if (const auto now = Common::CoarseNowNs();
 		    now - checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
 			checked.store(now, std::memory_order_relaxed);
 			old.store(std::filesystem::exists("C:/Dev/kyty_wbwait_old"), std::memory_order_relaxed);

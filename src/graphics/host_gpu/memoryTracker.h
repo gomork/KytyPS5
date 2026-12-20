@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <memory>
 #include <mutex>
 #include <type_traits>
@@ -103,8 +104,34 @@ public:
 	                        UploadFunc&& upload_func, bool skip_hot = false) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
-		// A read binding over clean regions only (typically a multi-GB heap): nothing to upload.
-		if (!is_written && size > 4u * TRACKER_REGION_SIZE && CpuSummaryEnabled() && !MayHaveCpuDirty(vaddr, size)) {
+		// A read binding over several regions (a heap of 16 MB to several GB, bound by most draws)
+		// visits only the regions whose summary bit says they may hold CPU-dirty pages. The rest
+		// need no look: a region the binding covers partly keeps its never-bound pages CPU-dirty,
+		// so "no region dirty at all" is rare for such heaps, while "these 2 of 40" is the rule.
+		if (!is_written && size > 2u * TRACKER_REGION_SIZE && CpuSummaryEnabled()) {
+			ValidateRange(vaddr, size);
+			const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+			const uint64_t last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+			diag_upload_walk.calls++;
+			diag_upload_walk.regions += last - first + 1;
+			for (uint64_t word = first / 64u; word <= last / 64u; ++word) {
+				uint64_t bits = m_cpu_summary[word].load(std::memory_order_acquire);
+				if (word == first / 64u) bits &= ~0ull << (first % 64u);
+				if (word == last / 64u && last % 64u != 63u) bits &= (2ull << (last % 64u)) - 1u;
+				for (; bits != 0; bits &= bits - 1u) {
+					const uint64_t index   = word * 64u + static_cast<uint64_t>(std::countr_zero(bits));
+					auto*          manager = m_regions[index].load(std::memory_order_acquire);
+					if (manager == nullptr) manager = GetOrCreateRegion(index);
+					const uint64_t offset = index == first ? vaddr % TRACKER_REGION_SIZE : 0;
+					const uint64_t end = index == last ? (vaddr + size - 1) % TRACKER_REGION_SIZE + 1 : TRACKER_REGION_SIZE;
+					diag_upload_walk.flagged++;
+					if (!manager->IsModified<DirtySource::Cpu>(offset, end - offset)) continue;
+					diag_upload_walk.dirty++;
+					manager->lock.lock();
+					manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, end - offset, range_func);
+					manager->lock.unlock();
+				}
+			}
 			upload_func();
 			return;
 		}
@@ -131,6 +158,13 @@ public:
 			               });
 		}
 	}
+
+	// [diag] Read bindings over several regions: calls, regions spanned, regions whose summary bit
+	// was set (visited), and those with CPU-dirty pages inside the binding. GPU thread only.
+	struct DiagUploadWalk {
+		uint64_t calls = 0, regions = 0, flagged = 0, dirty = 0;
+	};
+	DiagUploadWalk diag_upload_walk;
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
