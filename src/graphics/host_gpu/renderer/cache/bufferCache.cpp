@@ -34,6 +34,7 @@
 
 #include "gpu_blit_shaders/gpu_tracked_collect_spv.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -1936,6 +1937,100 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	QueueBdaSync(vaddr, size);
 }
 
+namespace {
+// [diag] Game write faults (file C:/Dev/kyty_diag_writefaults): a game write to memory the GPU wrote
+// first downloads what the GPU wrote in the window around it. Is that data then overwritten anyway?
+// The GPU-written bytes of each such download are kept and compared with guest memory ~150 ms later,
+// or just before the next download into the same window (which would change them too).
+struct DiagWriteFault {
+	uint64_t                                   start = 0, end = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> ranges; // the GPU-written parts
+	std::vector<uint8_t>                       bytes;  // their contents after the download, concatenated
+	std::vector<uint8_t>                       before; // the window before the download, then: 1 where the download changed a byte
+	std::chrono::steady_clock::time_point      time;
+	uint64_t                                   brought = 0; // bytes the download changed in guest memory
+};
+struct DiagWriteFaults {
+	std::deque<DiagWriteFault> open;
+	uint64_t downloads = 0, bytes = 0, changed = 0, all_changed = 0, most_changed = 0, some_changed = 0, none_changed = 0,
+	         unreadable = 0, cut_short = 0, window_bytes = 0, windows = 0, brought_nothing = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+} g_diag_write_faults;
+
+bool DiagWriteFaultsOn() {
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_diag_writefaults");
+	}
+	return on;
+}
+
+void DiagWriteFaultFinish(const DiagWriteFault& fault, bool cut_short) {
+	auto&                d = g_diag_write_faults;
+	std::vector<uint8_t> now(fault.bytes.size());
+	uint64_t             at = 0, changed = 0;
+	for (const auto& [b, e]: fault.ranges) {
+		if (!Libs::LibKernel::Memory::TryReadBacking(b, now.data() + at, e - b)) {
+			d.unreadable++;
+			return;
+		}
+		at += e - b;
+	}
+	// Of the bytes the download brought in: how many the game has changed since.
+	for (size_t i = 0; i < now.size(); ++i) changed += fault.before[i] != 0u && now[i] != fault.bytes[i] ? 1u : 0u;
+	d.downloads++;
+	d.bytes += fault.brought;
+	d.changed += changed;
+	d.window_bytes += fault.end - fault.start;
+	if (cut_short) d.cut_short++;
+	const auto share = fault.brought == 0u ? 0.0 : static_cast<double>(changed) / static_cast<double>(fault.brought);
+	(share >= 0.99 ? d.all_changed : share >= 0.5 ? d.most_changed : share >= 0.01 ? d.some_changed : d.none_changed)++;
+}
+
+// Before a download into [start, end): the kept downloads it overlaps are compared now.
+void DiagWriteFaultsBeforeDownload(uint64_t start, uint64_t end) {
+	auto& d = g_diag_write_faults;
+	for (auto it = d.open.begin(); it != d.open.end();) {
+		if (it->start < end && start < it->end) {
+			DiagWriteFaultFinish(*it, true);
+			it = d.open.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void DiagWriteFaultsTick() {
+	auto&      d   = g_diag_write_faults;
+	const auto now = std::chrono::steady_clock::now();
+	while (!d.open.empty() && now - d.open.front().time > std::chrono::milliseconds(150)) {
+		DiagWriteFaultFinish(d.open.front(), false);
+		d.open.pop_front();
+	}
+	if (now - d.last < std::chrono::seconds(2)) return;
+	if (d.windows != 0u) {
+		std::fprintf(stderr,
+		             "[diag] game write faults 2s: %llu windows, %llu of them brought nothing new into guest memory; %llu compared "
+		             "(%llu before 150 ms were up), their windows %.0f KB, bytes the download changed %.0f KB, of them changed "
+		             "again by the game %.0f KB (%.0f%%); downloads by share changed again: >=99%% %llu, 50-99%% %llu, 1-50%% "
+		             "%llu, <1%% %llu; unreadable %llu\n",
+		             static_cast<unsigned long long>(d.windows), static_cast<unsigned long long>(d.brought_nothing),
+		             static_cast<unsigned long long>(d.downloads), static_cast<unsigned long long>(d.cut_short),
+		             static_cast<double>(d.window_bytes) / 1024.0, static_cast<double>(d.bytes) / 1024.0,
+		             static_cast<double>(d.changed) / 1024.0,
+		             d.bytes != 0u ? 100.0 * static_cast<double>(d.changed) / static_cast<double>(d.bytes) : 0.0,
+		             static_cast<unsigned long long>(d.all_changed), static_cast<unsigned long long>(d.most_changed),
+		             static_cast<unsigned long long>(d.some_changed), static_cast<unsigned long long>(d.none_changed),
+		             static_cast<unsigned long long>(d.unreadable));
+	}
+	d.downloads = d.bytes = d.changed = d.all_changed = d.most_changed = d.some_changed = d.none_changed = d.unreadable =
+	    d.cut_short = d.window_bytes = d.windows = d.brought_nothing = 0;
+	d.last = now;
+}
+} // namespace
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
@@ -2021,10 +2116,55 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				(exact ? entry.first : entry.second)++;
 				(exact ? g_diag_downloads.fault_exact : g_diag_downloads.fault_page_only)++;
 			}
+			// [diag] What the GPU wrote in the window, kept for the comparison after a game write fault.
+			const bool     diag_faults = DiagWriteFaultsOn();
+			DiagWriteFault diag_fault;
+			if (diag_faults) {
+				DiagWriteFaultsBeforeDownload(start, end);
+				if (is_write) {
+					diag_fault.start = start;
+					diag_fault.end   = end;
+					// The whole window as guest memory holds it before the download.
+					diag_fault.ranges.emplace_back(start, end);
+					diag_fault.before.resize(end - start);
+					if (!Libs::LibKernel::Memory::TryReadBacking(start, diag_fault.before.data(), end - start)) {
+						diag_fault.ranges.clear();
+					}
+				}
+			}
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 				RestoreLazy(start, end);
+				if (diag_faults && is_write && !diag_fault.ranges.empty()) {
+					uint64_t total = 0;
+					for (const auto& [b, e]: diag_fault.ranges) total += e - b;
+					diag_fault.bytes.resize(total);
+					uint64_t at       = 0;
+					bool     readable = true;
+					for (const auto& [b, e]: diag_fault.ranges) {
+						readable = readable && Libs::LibKernel::Memory::TryReadBacking(b, diag_fault.bytes.data() + at, e - b);
+						at += e - b;
+					}
+					diag_fault.time = std::chrono::steady_clock::now();
+					if (readable && diag_fault.before.size() == total) {
+						// What the download really brought: the bytes that differ from guest memory before it.
+						uint64_t brought = 0;
+						for (uint64_t i = 0; i < total; ++i) {
+							const bool differs   = diag_fault.before[i] != diag_fault.bytes[i];
+							diag_fault.before[i] = differs ? 1u : 0u;
+							brought += differs ? 1u : 0u;
+						}
+						g_diag_write_faults.windows++;
+						if (brought == 0u) {
+							g_diag_write_faults.brought_nothing++;
+						} else {
+							diag_fault.brought = brought;
+							g_diag_write_faults.open.push_back(std::move(diag_fault));
+						}
+					}
+				}
 			}
+			if (diag_faults) DiagWriteFaultsTick();
 			g_diag_download_write = false;
 			if (!is_write && tracked_fault && TrackedReadbackEnabled()) MarkHot(vaddr, size);
 		}
