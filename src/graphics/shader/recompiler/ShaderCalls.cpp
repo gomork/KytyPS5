@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ShaderCalls.h"
 
 #include "common/assert.h"
+#include "common/diagSwitch.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -20,6 +21,7 @@
 #include <unordered_set>
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -400,11 +402,24 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 namespace {
 std::mutex                   g_unlinkable_mutex;
 std::unordered_set<uint64_t> g_unlinkable_functions;
+std::atomic<uint64_t>        g_unlinkable_generation {0};
+
+// Run-time A/B switch: off while the file C:/Dev/kyty_linkversions_off exists (polled every 2 s).
+bool LinkVersionsEnabled() {
+	static std::atomic<bool>    enabled {true};
+	static std::atomic<int64_t> next {0};
+	const auto now = Common::CoarseNowNs();
+	if (now >= next.load(std::memory_order_relaxed)) {
+		next.store(now + 2'000'000'000ll, std::memory_order_relaxed);
+		enabled.store(!std::filesystem::exists("C:/Dev/kyty_linkversions_off"), std::memory_order_relaxed);
+	}
+	return enabled.load(std::memory_order_relaxed);
+}
 } // namespace
 
 void MarkFunctionUnlinkable(uint64_t address) {
 	std::scoped_lock lock {g_unlinkable_mutex};
-	g_unlinkable_functions.insert(address);
+	if (g_unlinkable_functions.insert(address).second) g_unlinkable_generation++;
 }
 
 bool IsFunctionUnlinkable(uint64_t address) {
@@ -453,16 +468,57 @@ bool SplitFingerprintEnabled() {
 	return enabled;
 }
 
+namespace {
+// [diag] Where a source refresh goes ("[diag] source refresh 2s"), per thread.
+struct DiagRefresh {
+	uint64_t calls = 0, table_reads = 0, table_shared = 0, unchanged = 0, relinks = 0,
+	         relinks_pass0 = 0, code_reads = 0, code_words = 0, switched = 0;
+	double   walk = 0, table_read = 0, table_parse = 0, table_copy = 0, check = 0, relink = 0;
+	int64_t  last = 0;
+};
+thread_local DiagRefresh t_diag_refresh;
+double DiagMs(std::chrono::steady_clock::time_point from) {
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+}
+struct DiagRefreshReport {
+	~DiagRefreshReport() {
+		auto& d = t_diag_refresh;
+		const auto now = Common::CoarseNowNs();
+		if (now - d.last < 2'000'000'000ll) return;
+		if (d.last != 0 && d.calls != 0)
+			std::fprintf(stderr,
+			             "[diag] source refresh 2s: %llu calls: walk %.1f ms, table read %.1f ms in %llu (%llu shared), "
+			             "parse %.1f, shared copy %.1f, "
+			             "linked check %.1f (%llu unchanged, %llu earlier links reused), relink %.1f in %llu (%llu pass 0); code reads %llu (%llu KB)\n",
+			             (unsigned long long)d.calls, d.walk, d.table_read, (unsigned long long)d.table_reads,
+			             (unsigned long long)d.table_shared,
+			             d.table_parse, d.table_copy, d.check, (unsigned long long)d.unchanged,
+			             (unsigned long long)d.switched, d.relink,
+			             (unsigned long long)d.relinks, (unsigned long long)d.relinks_pass0,
+			             (unsigned long long)d.code_reads, (unsigned long long)(d.code_words * 4u / 1024u));
+		d      = {};
+		d.last = now;
+	}
+};
+} // namespace
+
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime) {
 	EXIT_IF(source.unsupported_call_pc != UINT32_MAX);
+	const DiagRefreshReport diag_report;
+	auto&                   diag = t_diag_refresh;
+	diag.calls++;
+	auto  diag_at = std::chrono::steady_clock::now();
 	auto& reads = source.reads;
 	reads.clear();
 	std::vector<uint32_t> flat;
 	const bool walked = IR::WalkSrt(source.call_targets, runtime, flat, &reads);
+	diag.walk += DiagMs(diag_at);
 	const auto read_code = [&](uint64_t address, std::span<uint32_t> words) {
 		if (runtime.read_specialization_memory == nullptr ||
 		    !runtime.read_specialization_memory(runtime.userdata, address, words)) return false;
 		reads.emplace_back(address, words.size_bytes());
+		diag.code_reads++;
+		diag.code_words += words.size();
 		return true;
 	};
 	for (auto& site: source.calls) {
@@ -493,17 +549,41 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			    table_cache.stride == site.table_stride && table_cache.low == site.table_dword_offset[0] &&
 			    table_cache.high == site.table_dword_offset[1]) {
 				if (bytes != 0u) reads.emplace_back(table.Base48(), bytes);
+				const auto diag_copy = std::chrono::steady_clock::now();
 				site.table_entries = table_cache.entries;
 				site.address       = 0;
+				diag.table_copy += DiagMs(diag_copy);
+				diag.table_shared++;
 				continue;
 			}
-			std::vector<uint32_t> words(entries * site.table_stride / sizeof(uint32_t));
+			const auto diag_read = std::chrono::steady_clock::now();
+			// Kept between calls: a fresh 5.76 MB vector per dispatch is a VirtualAlloc, 1400 page
+			// faults and a VirtualFree each time. Every word is overwritten by the read below.
+			thread_local std::vector<uint32_t> words;
+			words.resize(entries * site.table_stride / sizeof(uint32_t));
 			if (!words.empty() && !read_code(table.Base48(), words))
 				EXIT("shader call at pc 0x%08x cannot read its function table at 0x%016llx",
 				     call.pc, static_cast<unsigned long long>(table.Base48()));
+			diag.table_read += DiagMs(diag_read);
+			diag.table_reads++;
+			const auto diag_parse = std::chrono::steady_clock::now();
 			site.table_entries.clear();
-			std::unordered_set<uint64_t> seen; // (high, low) of entries without data registers
-			uint64_t                     used_rows = 0;
+			// (high, low) of entries without data registers, in an open-addressed set: the table has
+			// ~60,000 used rows for ~200 targets, and a node-based set cost a third of a ms per parse.
+			// Keys are never 0 (rows with a null target are skipped); 4096 targets at most (below).
+			constexpr size_t SeenSlots = size_t {1} << 14u;
+			thread_local std::vector<uint64_t> seen;
+			seen.assign(SeenSlots, 0u);
+			const auto first_sight = [&](uint64_t key) {
+				for (size_t slot = (key * 0x9E3779B97F4A7C15ull) >> 50u;; slot = (slot + 1u) & (SeenSlots - 1u)) {
+					if (seen[slot] == key) return false;
+					if (seen[slot] == 0u) {
+						seen[slot] = key;
+						return true;
+					}
+				}
+			};
+			uint64_t used_rows = 0;
 			for (uint64_t entry = 0; entry < entries; ++entry) {
 				const auto first = entry * site.table_stride / sizeof(uint32_t);
 				const auto low   = words[first + site.table_dword_offset[0] / sizeof(uint32_t)];
@@ -513,8 +593,10 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				if (address == 0u) continue;
 				++used_rows;
 				if (site.table_data.empty()) {
-					if (seen.insert((uint64_t {high} << 32u) | low).second)
+					if (first_sight((uint64_t {high} << 32u) | low)) {
 						site.table_entries.push_back({low, high, address, {}});
+						if (site.table_entries.size() > 4096u) break; // refused below
+					}
 					continue;
 				}
 				ShaderSource::Call::TableEntry candidate {low, high, address, {}};
@@ -545,6 +627,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				table_cache = {runtime.call_table_generation, table.Base48(), bytes, site.table_stride,
 				               site.table_dword_offset[0], site.table_dword_offset[1], site.table_entries};
 			site.address = 0;
+			diag.table_parse += DiagMs(diag_parse);
 			continue;
 		}
 		uint32_t low = 0, high = 0;
@@ -557,9 +640,15 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		site.address = address;
 	}
 	const auto query_reads = reads.size();
-	if (source.linked) {
-		// Unchanged when every call site resolves as before and no linked function's code changed.
-		auto& linked    = *source.linked;
+	diag_at = std::chrono::steady_clock::now();
+	struct DiagTail {
+		DiagRefresh&                            diag;
+		std::chrono::steady_clock::time_point& at;
+		bool                                    relinking = false;
+		~DiagTail() { (relinking ? diag.relink : diag.check) += DiagMs(at); }
+	} diag_tail {diag, diag_at};
+	// A link still holds when every call site resolves as it did and no linked function's code changed.
+	const auto same_link = [&](ShaderSource::Linked& linked) {
 		bool  unchanged = linked.table_entries.size() == source.calls.size() &&
 		                 linked.call_addresses.size() == source.calls.size();
 		for (size_t i = 0; unchanged && i < source.calls.size(); ++i) {
@@ -580,9 +669,32 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			unchanged = read_code(function.address, linked.observed_function) &&
 			            std::ranges::equal(expected, linked.observed_function);
 		}
-		if (unchanged) return linked.decoded;
-		reads.resize(query_reads);
+		if (!unchanged) reads.resize(query_reads);
+		return unchanged;
+	};
+	if (source.linked) {
+		if (same_link(*source.linked)) {
+			diag.unchanged++;
+			return source.linked->decoded;
+		}
+		// An earlier link whose entries are back takes the current one's place (and the reverse).
+		const auto generation = g_unlinkable_generation.load();
+		for (size_t i = 0; LinkVersionsEnabled() && i < source.other_links.size(); ++i) {
+			auto& other = source.other_links[i];
+			if (other.unlinkable_generation != generation || !same_link(other)) continue;
+			std::swap(*source.linked, other);
+			source.split_functions = source.linked->split_functions;
+			++source.revision;
+			diag.switched++;
+			return source.linked->decoded;
+		}
 	}
+	const auto link_generation = g_unlinkable_generation.load();
+	diag.check += DiagMs(diag_at);
+	diag_at             = std::chrono::steady_clock::now();
+	diag_tail.relinking = true;
+	diag.relinks++;
+	diag.relinks_pass0 += source.split_target == 0u ? 1u : 0u;
 	ShaderSource::Linked linked {.code = source.code, .decoded = source.decoded};
 	const auto& last = source.decoded.instructions.back();
 	EXIT_NOT_IMPLEMENTED(last.opcode != Decoder::Opcode::S_ENDPGM);
@@ -1077,6 +1189,13 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	        ? 0u
 	        : std::ranges::max_element(linked.functions, {}, &ShaderSource::Linked::Function::size)->size);
 
+	linked.split_functions       = source.split_functions;
+	linked.unlinkable_generation = link_generation;
+	if (source.linked && LinkVersionsEnabled()) {
+		constexpr size_t MaxOtherLinks = 3;
+		if (source.other_links.size() >= MaxOtherLinks) source.other_links.pop_back();
+		source.other_links.insert(source.other_links.begin(), std::move(*source.linked));
+	}
 	source.linked = std::move(linked);
 	++source.revision;
 	return source.linked->decoded;

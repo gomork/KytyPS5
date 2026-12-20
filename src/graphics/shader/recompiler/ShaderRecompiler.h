@@ -79,6 +79,10 @@ struct ShaderSource {
 		std::vector<uint64_t> call_addresses;
 		// Values of decoded.link_operands' link constants, passed as extra user data.
 		std::vector<uint32_t> link_constants;
+		// The source's split_functions as this link left them, and how many functions were
+		// known as unlinkable when it was made (a link kept aside is reused only if none came since).
+		std::vector<uint64_t> split_functions;
+		uint64_t              unlinkable_generation = 0;
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
@@ -88,6 +92,9 @@ struct ShaderSource {
 	uint32_t wave_size = 64;
 	ShaderType stage = ShaderType::Compute;
 	std::optional<Linked> linked;
+	// Earlier links, newest first: a game that alternates two call tables frame by frame (this
+	// frame's and the last one's) gets its link back instead of linking again every dispatch.
+	std::vector<Linked> other_links;
 	uint64_t revision = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 	// Split table calls: the dispatch runs once per group of linked functions (KYTY_SPLIT_GROUP
