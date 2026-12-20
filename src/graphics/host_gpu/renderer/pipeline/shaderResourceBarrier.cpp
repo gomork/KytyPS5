@@ -255,7 +255,7 @@ struct OverlapBlock {
 // Guest addresses below 2^37 in 64 KiB blocks, and in 16 MiB superblocks for ranges over 1 MiB.
 constexpr uint64_t OverlapLimit      = uint64_t {1} << 37u;
 constexpr uint32_t OverlapBlockBits  = 16, OverlapSuperBits = 24;
-constexpr uint64_t OverlapSmallBlocks = 16;
+constexpr uint64_t OverlapSmallBlocks = 256; // ranges up to 16 MiB are tracked block by block
 struct OverlapLane {
 	std::vector<OverlapBlock> blocks;  // small ranges: by block
 	std::vector<OverlapBlock> supers;  // large ranges: by superblock
@@ -308,8 +308,19 @@ void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write) {
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	own.Allocate();
 	other.Allocate();
-	g_ov.notes++;
 	const auto tick = g_ov.tick;
+	{
+		// The same binding again in this command buffer (draw after draw): already checked and marked.
+		struct Recent {
+			uint64_t vaddr = 0, size = 0, tick = 0;
+			bool     write = false;
+		};
+		static std::array<Recent, 1024> recent {};
+		auto& slot = recent[((vaddr >> 6u) ^ (vaddr >> 20u) ^ size ^ (write ? 0x155u : 0u)) & 1023u];
+		if (slot.vaddr == vaddr && slot.size == size && slot.tick == tick && slot.write == write) return;
+		slot = {vaddr, size, tick, write};
+	}
+	g_ov.notes++;
 	OverlapDepend(other.writes_anywhere, "the other queue wrote by address");
 	if (write) OverlapDepend(other.reads_everything, "the other queue reads everything written");
 	if (write) own.any_write = tick;
