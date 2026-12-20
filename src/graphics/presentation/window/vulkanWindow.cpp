@@ -681,12 +681,26 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		std::vector<vk::QueueFamilyProperties> families(family_count);
 		physical_device.getQueueFamilyProperties(&family_count, families.data());
 		graphics.queue_count = queue_family < family_count && families[queue_family].queueCount >= 2u ? 2u : 1u;
+		// A compute-only family: the driver's separate compute engine.
+		for (uint32_t family = 0; family < family_count; ++family) {
+			const auto flags = families[family].queueFlags;
+			if (family != queue_family && (flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics) &&
+			    families[family].queueCount >= 1u) {
+				graphics.async_family = family;
+				break;
+			}
+		}
 	}
-	const vk::DeviceQueueCreateInfo queue_create_info {
-	    .queueFamilyIndex = queue_family, .queueCount = graphics.queue_count, .pQueuePriorities = queue_priorities.data()};
+	const std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {
+	    vk::DeviceQueueCreateInfo {.queueFamilyIndex = queue_family,
+	                               .queueCount       = graphics.queue_count,
+	                               .pQueuePriorities = queue_priorities.data()},
+	    vk::DeviceQueueCreateInfo {.queueFamilyIndex = graphics.async_family == UINT32_MAX ? 0u : graphics.async_family,
+	                               .queueCount       = 1,
+	                               .pQueuePriorities = queue_priorities.data()}};
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
-	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = 1,
-	                                        .pQueueCreateInfos       = &queue_create_info,
+	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = graphics.async_family == UINT32_MAX ? 1u : 2u,
+	                                        .pQueueCreateInfos       = queue_create_infos.data(),
 	                                        .enabledExtensionCount   = extension_count,
 	                                        .ppEnabledExtensionNames = device_extensions.data(),
 	                                        .pEnabledFeatures        = &device_features};
@@ -1080,6 +1094,7 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	if (graphic_ctx.queue_count >= 2u) graphic_ctx.device.getQueue(graphic_ctx.queue_family, 1, &graphic_ctx.compute_queue);
+	if (graphic_ctx.async_family != UINT32_MAX) graphic_ctx.device.getQueue(graphic_ctx.async_family, 0, &graphic_ctx.async_queue);
 	LOGF("Vulkan queues: %u of family %u in use\n", graphic_ctx.queue_count, graphic_ctx.queue_family);
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);

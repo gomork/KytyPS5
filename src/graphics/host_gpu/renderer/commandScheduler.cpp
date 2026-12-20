@@ -7,6 +7,8 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/sync.h"
 
+#include "gpu_blit_shaders/gpu_queue_probe_spv.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
@@ -602,11 +604,173 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 	return g_deferred_callback_scheduler != nullptr;
 }
 
+namespace {
+// [diag] KYTY_QUEUE_PROBE=1: do this driver's queues run work side by side? Once, on the idle GPU
+// before any guest work. A job is one compute invocation looping for ~30 ms (shaders/
+// gpu_queue_probe.comp): it occupies one wave, so two jobs on two queues take the time of one if
+// the queues run concurrently and the time of two if their work is taken in turn. Measured for two
+// queues of the main family and for the main family beside the compute-only family.
+void QueueConcurrencyProbe(GraphicContext& g) {
+	static bool done = false;
+	if (done) return;
+	done = true;
+	const char* wanted = std::getenv("KYTY_QUEUE_PROBE");
+	if (wanted == nullptr || wanted[0] != '1') return;
+	const auto device = g.device;
+	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, 16u};
+	vk::PipelineLayoutCreateInfo layout_info {};
+	layout_info.pushConstantRangeCount = 1;
+	layout_info.pPushConstantRanges    = &push;
+	vk::PipelineLayout layout;
+	RequireVulkanSuccess(device.createPipelineLayout(&layout_info, nullptr, &layout), "create queue probe layout");
+	const auto pipeline = CreateComputePipeline(device, GPU_QUEUE_PROBE_SPV, layout, "create queue probe pipeline");
+	// The result buffer, usable from both families.
+	const std::array<uint32_t, 2> families {g.queue_family, g.async_family};
+	vk::BufferCreateInfo          buffer_info {};
+	buffer_info.size  = 256;
+	buffer_info.usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	if (g.async_queue) {
+		buffer_info.sharingMode           = vk::SharingMode::eConcurrent;
+		buffer_info.queueFamilyIndexCount = 2;
+		buffer_info.pQueueFamilyIndices   = families.data();
+	}
+	vk::Buffer buffer;
+	RequireVulkanSuccess(device.createBuffer(&buffer_info, nullptr, &buffer), "create queue probe buffer");
+	const auto requirements = device.getBufferMemoryRequirements(buffer);
+	const auto memory_props = g.physical_device.getMemoryProperties();
+	uint32_t   memory_type  = UINT32_MAX;
+	for (uint32_t i = 0; i < memory_props.memoryTypeCount; ++i) {
+		if (((requirements.memoryTypeBits >> i) & 1u) != 0u &&
+		    (memory_props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+			memory_type = i;
+			break;
+		}
+	}
+	if (memory_type == UINT32_MAX) return;
+	vk::MemoryAllocateFlagsInfo allocate_flags {};
+	allocate_flags.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
+	vk::MemoryAllocateInfo allocate {};
+	allocate.pNext           = &allocate_flags;
+	allocate.allocationSize  = requirements.size;
+	allocate.memoryTypeIndex = memory_type;
+	vk::DeviceMemory memory;
+	RequireVulkanSuccess(device.allocateMemory(&allocate, nullptr, &memory), "allocate queue probe memory");
+	RequireVulkanSuccess(device.bindBufferMemory(buffer, memory, 0), "bind queue probe memory");
+	vk::BufferDeviceAddressInfo address_info {};
+	address_info.buffer = buffer;
+	const uint64_t address = device.getBufferAddress(&address_info);
+
+	struct Lane {
+		const char*       name;
+		vk::Queue         queue;
+		uint32_t          family;
+		vk::CommandPool   pool;
+		vk::CommandBuffer commands;
+		vk::Fence         fence;
+	};
+	std::vector<Lane> lanes;
+	lanes.push_back({"queue 0 of the main family", g.queue, g.queue_family, nullptr, nullptr, nullptr});
+	if (g.compute_queue) lanes.push_back({"queue 1 of the main family", g.compute_queue, g.queue_family, nullptr, nullptr, nullptr});
+	if (g.async_queue) lanes.push_back({"the compute-only family's queue", g.async_queue, g.async_family, nullptr, nullptr, nullptr});
+	for (auto& lane: lanes) {
+		vk::CommandPoolCreateInfo pool_info {};
+		pool_info.queueFamilyIndex = lane.family;
+		pool_info.flags            = vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
+		RequireVulkanSuccess(device.createCommandPool(&pool_info, nullptr, &lane.pool), "create queue probe pool");
+		vk::CommandBufferAllocateInfo allocate_commands {};
+		allocate_commands.commandPool        = lane.pool;
+		allocate_commands.level              = vk::CommandBufferLevel::ePrimary;
+		allocate_commands.commandBufferCount = 1;
+		RequireVulkanSuccess(device.allocateCommandBuffers(&allocate_commands, &lane.commands), "allocate queue probe commands");
+		vk::FenceCreateInfo fence_info {};
+		RequireVulkanSuccess(device.createFence(&fence_info, nullptr, &lane.fence), "create queue probe fence");
+	}
+	// Runs one job on each of the given lanes at once; milliseconds until all are done.
+	const auto run = [&](std::initializer_list<size_t> set, uint32_t iterations) {
+		std::vector<vk::Fence> fences;
+		uint32_t               slot = 0;
+		for (const auto index: set) {
+			auto& lane = lanes[index];
+			vk::CommandBufferBeginInfo begin {};
+			begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+			(void)lane.commands.begin(&begin);
+			lane.commands.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+			struct {
+				uint64_t result;
+				uint32_t iterations, slot;
+			} parameters {address, iterations, slot++};
+			lane.commands.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
+			lane.commands.dispatch(1, 1, 1);
+			(void)lane.commands.end();
+			fences.push_back(lane.fence);
+		}
+		const auto start = std::chrono::steady_clock::now();
+		for (const auto index: set) {
+			auto&          lane = lanes[index];
+			vk::SubmitInfo submit {};
+			submit.commandBufferCount = 1;
+			submit.pCommandBuffers    = &lane.commands;
+			Common::LockGuard lock(g.queue_mutex);
+			(void)lane.queue.submit(1, &submit, lane.fence);
+		}
+		const auto result = device.waitForFences(static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, 20'000'000'000ull);
+		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		(void)device.resetFences(static_cast<uint32_t>(fences.size()), fences.data());
+		return result == vk::Result::eSuccess ? ms : -1.0;
+	};
+	// The loop length for ~30 ms on the first lane (the first runs also wake the GPU up).
+	uint32_t iterations = 1u << 18u;
+	for (int i = 0; i < 4; ++i) (void)run({0}, iterations);
+	while (iterations < (1u << 30u)) {
+		const auto ms = run({0}, iterations);
+		if (ms < 0.0 || ms >= 25.0) break;
+		iterations *= 2u;
+	}
+	const auto best = [&](std::initializer_list<size_t> set) {
+		double value = 1e9;
+		for (int i = 0; i < 5; ++i) {
+			const auto ms = run(set, iterations);
+			if (ms > 0.0) value = std::min(value, ms);
+		}
+		return value;
+	};
+	std::fprintf(stderr, "[probe] queue concurrency: one job = one compute invocation looping %u times\n", iterations);
+	std::vector<double> alone;
+	for (size_t i = 0; i < lanes.size(); ++i) {
+		alone.push_back(best({i}));
+		std::fprintf(stderr, "[probe]   alone on %s: %.1f ms\n", lanes[i].name, alone.back());
+	}
+	for (size_t i = 1; i < lanes.size(); ++i) {
+		const auto both = best({0, i});
+		const auto one  = std::max(alone[0], alone[i]);
+		const auto sum  = alone[0] + alone[i];
+		std::fprintf(stderr, "[probe]   %s + %s at once: %.1f ms (side by side would be ~%.1f, in turn ~%.1f) -> %s\n",
+		             lanes[0].name, lanes[i].name, both, one, sum,
+		             both < one * 1.3 ? "CONCURRENT" : both > sum * 0.8 ? "IN TURN" : "in between");
+	}
+	if (lanes.size() >= 3u) {
+		const auto both = best({1, 2});
+		std::fprintf(stderr, "[probe]   %s + %s at once: %.1f ms (alone %.1f and %.1f)\n", lanes[1].name, lanes[2].name, both,
+		             alone[1], alone[2]);
+	}
+	std::fflush(stderr);
+	for (auto& lane: lanes) {
+		device.destroyFence(lane.fence);
+		device.destroyCommandPool(lane.pool);
+	}
+	device.destroyBuffer(buffer);
+	device.freeMemory(memory);
+	device.destroyPipeline(pipeline);
+	device.destroyPipelineLayout(layout);
+}
+} // namespace
+
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
 	ClockSyncCalibrate(graphics);
+	QueueConcurrencyProbe(graphics);
 }
 
 CommandScheduler::~CommandScheduler() {

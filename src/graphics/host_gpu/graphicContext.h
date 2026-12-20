@@ -68,6 +68,10 @@ struct GraphicContext {
 	// (CommandScheduler::Submit); null when the family has only one queue.
 	vk::Queue                          compute_queue = nullptr;
 	uint32_t                           queue_count   = 1;
+	// A queue of a compute-only family (compute and transfer, no graphics), where the device has one:
+	// the driver's separate compute engine. Used by the queue concurrency probe so far.
+	vk::Queue                          async_queue   = nullptr;
+	uint32_t                           async_family  = UINT32_MAX;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;

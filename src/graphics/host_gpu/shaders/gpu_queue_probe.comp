@@ -1,0 +1,27 @@
+#version 460
+// [diag] Queue concurrency probe (KYTY_QUEUE_PROBE=1): one invocation runs a loop of `iterations`
+// steps and stores the result. A single wave working alone leaves nearly all of the GPU free, so
+// two of these submitted to two queues finish in the time of one if the queues really run side by
+// side, and in the time of two if the driver takes their work in turn.
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Result {
+	uint value[];
+};
+
+layout(push_constant, std430) uniform Parameters {
+	Result result;
+	uint   iterations;
+	uint   slot;
+} p;
+
+void main() {
+	uint x = p.slot + 1u;
+	for (uint i = 0u; i < p.iterations; ++i) {
+		x = x * 1664525u + 1013904223u;
+		x ^= x >> 13u;
+	}
+	p.result.value[p.slot] = x;
+}
