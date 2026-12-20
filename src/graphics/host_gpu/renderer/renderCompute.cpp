@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/diagSwitch.h"
+#include <map>
 #include <algorithm>
 #include <bit>
 #include <functional>
@@ -446,13 +447,15 @@ struct DiagGpuTimer {
 	static constexpr uint32_t               Pairs     = 16384;
 	uint32_t                                next      = 0;
 	std::array<int8_t, Pairs>               kinds {};
-	std::array<double, 5>                   ms {}; // material passes, other compute, draws, split pass 0, split passes 1..N
+	std::array<double, 6>                   ms {}; // material passes, other compute, draws, split pass 0, split passes 1..N, recorders
+	std::array<const char*, Pairs>          names {}; // recorder of each pair (kind 5)
+	std::map<const char*, std::pair<double, uint64_t>> by_recorder;
 	std::array<uint64_t, Pairs>             hashes {}; // program of each pair (other compute)
 	std::unordered_map<uint64_t, std::pair<double, uint64_t>> by_program; // other compute: ms, count
 	std::unordered_map<uint64_t, std::pair<double, uint64_t>> by_draw;    // draws by pixel shader: ms, count
 	// Draws without host query reset: pairs reset in the command buffer before the render pass.
 	uint32_t                                armed_next = 0, armed_end = 0;
-	std::array<uint64_t, 5>                 count {};
+	std::array<uint64_t, 6>                 count {};
 	// Material passes by GPU time: < 0.02, 0.05, 0.1, 0.2, 0.5, 1 ms, and longer.
 	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
 	std::array<uint64_t, 7>                 bucket_count {};
@@ -487,6 +490,11 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 		}
 		if (t.kinds[pair] == 2) {
 			auto& entry = t.by_draw[t.hashes[pair]];
+			entry.first += ms;
+			entry.second++;
+		}
+		if (t.kinds[pair] == 5) {
+			auto& entry = t.by_recorder[t.names[pair]];
 			entry.first += ms;
 			entry.second++;
 		}
@@ -579,6 +587,20 @@ int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind
 			programs += fmt::format(" 0x{:016x}:{:.0f}ms/{}x", top[i].second, top[i].first / seconds,
 			                        t.by_program[top[i].second].second);
 		std::fprintf(stderr, "[diag] other compute by program (ms/s, dispatches over %.1f s):%s\n", seconds, programs.c_str());
+		if (!t.by_recorder.empty()) {
+			std::vector<std::pair<double, const char*>> recorders;
+			double                                      total = 0.0;
+			for (const auto& [name, entry]: t.by_recorder) {
+				recorders.emplace_back(entry.first, name);
+				total += entry.first;
+			}
+			std::sort(recorders.begin(), recorders.end(), std::greater<>());
+			std::string list;
+			for (const auto& [ms, name]: recorders)
+				list += fmt::format(" [{}: {:.1f} ms/s in {}]", name, ms / seconds, t.by_recorder[name].second);
+			std::fprintf(stderr, "[diag] gpu time by recorder (over %.1f s): %.0f ms/s:%s\n", seconds, total / seconds, list.c_str());
+			t.by_recorder.clear();
+		}
 		t.by_program.clear();
 		if (!t.by_draw.empty()) {
 			std::vector<std::pair<double, uint64_t>> draws;
@@ -613,6 +635,16 @@ void DiagGpuTimerEnd(vk::CommandBuffer buffer, int pair) {
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, g_gpu_timer->pool, static_cast<uint32_t>(pair) * 2u + 1u);
 }
 } // namespace
+
+// [diag] GPU time of other recorders (kind 5), by name.
+int DiagGpuScopeBegin(const CommandBuffer& command, const char* name) {
+	const int pair = DiagGpuTimerBegin(command.GetContext(), command.RawForDiag(), 5);
+	if (pair >= 0) g_gpu_timer->names[static_cast<size_t>(pair)] = name;
+	return pair;
+}
+void DiagGpuScopeEnd(const CommandBuffer& command, int pair) {
+	DiagGpuTimerEnd(command.RawForDiag(), pair);
+}
 
 // [diag] GPU time of draws (kind 2), reported with the compute times.
 int DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer, uint64_t hash) {
@@ -1643,6 +1675,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 
 uint64_t RenderExecutor::RecordThreadDimsConversion(vk::CommandBuffer command, uint64_t threads_address,
                                                     const uint32_t (&group_size)[3]) {
+	const DiagGpuScope gpu_scope(m_context.GetCommandScheduler(), "thread-count conversion");
 	constexpr uint64_t Slot  = 16u; // VkDispatchIndirectCommand, padded
 	constexpr uint32_t Slots = 4096u;
 	auto&              graphics = m_context.GetGraphics();

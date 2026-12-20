@@ -533,6 +533,29 @@ void DiagMarkGpuThread() {
 	g_is_gpu_thread = true;
 }
 
+int  DiagGpuScopeBegin(const CommandBuffer& command, const char* name); // renderCompute.cpp
+void DiagGpuScopeEnd(const CommandBuffer& command, int pair);
+
+static int g_diag_gpu_scope_depth = 0;
+DiagGpuScope::DiagGpuScope(CommandScheduler& scheduler, const char* name): m_scheduler(scheduler) {
+	if (!g_is_gpu_thread || !Common::DiagGpuTimersOn()) return;
+	m_counted = true;
+	if (g_diag_gpu_scope_depth++ > 0) return; // nested: the outer scope counts
+	auto& command = m_scheduler.Current();
+	if (command.Rendering()) return; // its queries are reset in the buffer, which a render pass does not allow
+	m_pair = DiagGpuScopeBegin(command, name);
+}
+DiagGpuScope::~DiagGpuScope() {
+	if (!m_counted) return;
+	g_diag_gpu_scope_depth--;
+	if (m_pair < 0) return;
+	// After a submit inside the scope (a download waits) the stamp lands at the start of the next
+	// buffer, which is when the copy has finished.
+	auto& command = m_scheduler.Current();
+	if (command.Rendering()) command.EndRendering();
+	DiagGpuScopeEnd(command, m_pair);
+}
+
 void DiagAddGpuThreadWork(uint64_t ns) {
 	g_gpu_thread_work_ns.fetch_add(ns, std::memory_order_relaxed);
 }

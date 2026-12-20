@@ -31,6 +31,22 @@ int  DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer, uin
 // Before a render pass begins: resets timer queries for its draws (a reset is not allowed inside).
 void DiagGpuDrawTimerArm(RenderContext& context, vk::CommandBuffer buffer);
 void DiagGpuDrawTimerEnd(vk::CommandBuffer buffer, int pair);
+// [diag] GPU time of a recorder that is neither a draw nor a dispatch (copies, uploads, readbacks,
+// clears...), by name, with the GPU timers on: "[diag] gpu time by recorder". Not inside a render pass
+// (the queries are reset in the buffer), and not nested: the outermost scope counts.
+class CommandScheduler;
+class DiagGpuScope {
+public:
+	DiagGpuScope(CommandScheduler& scheduler, const char* name);
+	~DiagGpuScope();
+	DiagGpuScope(const DiagGpuScope&)            = delete;
+	DiagGpuScope& operator=(const DiagGpuScope&) = delete;
+
+private:
+	CommandScheduler& m_scheduler;
+	int               m_pair = -1;
+	bool              m_counted = false;
+};
 
 class CommandScheduler {
 public:

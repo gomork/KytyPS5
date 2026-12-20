@@ -1874,6 +1874,7 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 
 void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
                               const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) {
+	const DiagGpuScope gpu_scope(m_scheduler, "image clears");
 	auto& image = m_slot_images[id];
 	const auto aspects = ImageAspectMask(image.backing.format);
 	EXIT_IF(range.baseMipLevel >= image.info.resources.levels);
@@ -2100,6 +2101,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	// Second host queue, overlap: a copy of an image (tracked per image) into a staging region of its
 	// own; its data reaches guest memory when its tick is done.
 	const CommandBufferPlainScope overlap_scope;
+	const DiagGpuScope            gpu_scope(m_scheduler, "image downloads");
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;

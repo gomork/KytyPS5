@@ -132,6 +132,7 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		NoteCacheModification(address, chunk, m_scheduler.CurrentTick());
 		OverlapNoteCopy(address, chunk, true);
 		const CommandBufferPlainScope plain_scope;
+		const DiagGpuScope            gpu_scope(m_scheduler, "write data");
 		const auto command = m_scheduler.Current().Handle();
 		vk::BufferMemoryBarrier2 before {};
 		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
@@ -584,6 +585,7 @@ uint64_t BufferCache::RecordReadback() {
 	batch.seq   = m_write_seq;
 	batch.begin = m_readback_head;
 	const CommandBufferPlainScope overlap_scope; // copies of known ranges
+	const DiagGpuScope            gpu_scope(m_scheduler, "readback copies");
 	for (const auto& [b, e]: ranges) OverlapNoteCopy(b, e - b, false);
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
@@ -828,6 +830,7 @@ uint64_t BufferCache::RecordLazyScan() {
 	(void)complete;
 	// The scan reads the write-tracking bits of what was written: whatever wrote them must be done.
 	const CommandBufferPlainScope overlap_scope;
+	const DiagGpuScope            gpu_scope(m_scheduler, "write-tracking scan");
 	OverlapNoteReadsEverything();
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
@@ -1296,6 +1299,7 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	const CommandBufferPlainScope overlap_scope; // a copy of a known range, then a wait
+	const DiagGpuScope            gpu_scope(m_scheduler, "buffer downloads");
 	OverlapNoteCopy(vaddr, size, false);
 	// Fast faults served inside this download's GPU waits must not touch its range.
 	struct Guard {
@@ -2119,6 +2123,7 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 }
 
 void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score) {
+	const DiagGpuScope gpu_scope(m_scheduler, "buffer merges");
 	auto& new_buffer = m_slot_buffers[new_id];
 	auto& overlap    = m_slot_buffers[overlap_id];
 	if (accumulate_stream_score) {
@@ -2286,6 +2291,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const CommandBufferPlainScope plain_scope; // an upload leaves a command buffer of plain compute work plain
+	const DiagGpuScope            gpu_scope(m_scheduler, "uploads");
 	const auto              native = command.Handle();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
@@ -2539,6 +2545,7 @@ int DiagGpuCopyCovers(uint64_t address) {
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
 	const CommandBufferPlainScope overlap_scope; // a fill of a known range
+	const DiagGpuScope            gpu_scope(m_scheduler, "dma fills");
 	if (is_gds) OverlapNoteShared("GDS");
 	else OverlapNoteBuffer(vaddr, size, true);
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
@@ -2625,6 +2632,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
                              bool src_gds) {
 	// Second host queue, overlap: a copy between known ranges (the GDS is shared by the queues).
 	const CommandBufferPlainScope overlap_scope;
+	const DiagGpuScope            gpu_scope(m_scheduler, "dma copies");
 	if (dst_gds || src_gds) OverlapNoteShared("GDS");
 	if (!dst_gds) OverlapNoteBuffer(dst_vaddr, size, true);
 	if (!src_gds) OverlapNoteBuffer(src_vaddr, size, false);

@@ -135,6 +135,8 @@ public:
 	// Handle(), so a buffer nobody asked for holds no work.
 	[[nodiscard]] bool Recorded() const noexcept { return m_recorded; }
 	[[nodiscard]] bool Rendering() const noexcept { return m_rendering; } // a render pass is open
+	// [diag] The handle without the recorder bookkeeping, for timer stamps around a recorder.
+	[[nodiscard]] vk::CommandBuffer RawForDiag() const noexcept { return m_buffer; }
 	void FirstUse() const noexcept; // the buffer's first recorder: its scheduler may still change its lane
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
