@@ -135,6 +135,7 @@ const char* g_diag_cb_op       = "";
 int         DiagCurrentGuestQueue();        // graphicsRun.cpp
 std::string DiagSymbolName(void* address); // [diag] bufferCache.cpp
 static std::map<std::pair<uint32_t, void*>, uint64_t> g_diag_recorders;
+static std::map<void*, uint64_t>                      g_diag_graphics_recorders;
 static std::unordered_map<std::string, uint64_t>      g_diag_empty_kinds;
 
 namespace {
@@ -206,6 +207,8 @@ void CommandBufferHook(vk::CommandBuffer buffer) {
 		if ((g_cb.reasons & bit) == 0u && ReasonsWanted()) g_diag_recorders[{bit, _ReturnAddress()}]++;
 		g_cb.reasons |= bit;
 		g_cb_plain_watch = ReasonsWanted();
+		// [diag] Every undeclared recorder in graphics-queue buffers, by the function that took the handle.
+		if (g_cb_plain_watch && DiagCurrentGuestQueue() == 0) g_diag_graphics_recorders[_ReturnAddress()]++;
 	}
 }
 
@@ -579,6 +582,17 @@ void OverlapSizing(uint64_t tick, uint64_t done) {
 		std::fprintf(stderr, "[diag] overlap: %llu end-of-pipe labels of the graphics queue written at once\n",
 		             static_cast<unsigned long long>(g_ov_immediate_labels));
 		g_ov_immediate_labels = 0;
+		if (!g_diag_graphics_recorders.empty()) {
+			std::vector<std::pair<uint64_t, void*>> who;
+			for (const auto& [address, count]: g_diag_graphics_recorders) who.emplace_back(count, address);
+			std::ranges::sort(who, std::greater<>());
+			std::string text;
+			for (size_t i = 0; i < who.size() && i < 40u; ++i)
+				text += fmt::format(" [{}x {}]", who[i].first, DiagSymbolName(who[i].second).substr(0, 80));
+			std::fprintf(stderr, "[diag] overlap: undeclared recorders in graphics buffers (%zu functions):%s\n", who.size(),
+			             text.c_str());
+			g_diag_graphics_recorders.clear();
+		}
 		last = now;
 	}
 }
