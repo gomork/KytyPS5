@@ -582,6 +582,8 @@ uint64_t BufferCache::RecordReadback() {
 	ReadbackBatch batch;
 	batch.seq   = m_write_seq;
 	batch.begin = m_readback_head;
+	const CommandBufferPlainScope overlap_scope; // copies of known ranges
+	for (const auto& [b, e]: ranges) OverlapNoteBuffer(b, e - b, false);
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto        native = command.Handle();
@@ -823,6 +825,9 @@ uint64_t BufferCache::RecordLazyScan() {
 	m_lazy_pending      = {};
 	if (copies.empty()) return 0;
 	(void)complete;
+	// The scan reads the write-tracking bits of what was written: whatever wrote them must be done.
+	const CommandBufferPlainScope overlap_scope;
+	OverlapNoteReadsEverything();
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto        native = command.Handle();
@@ -1289,6 +1294,8 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	const CommandBufferPlainScope overlap_scope; // a copy of a known range, then a wait
+	OverlapNoteBuffer(vaddr, size, false);
 	// Fast faults served inside this download's GPU waits must not touch its range.
 	struct Guard {
 		BufferCache& cache;
@@ -2303,6 +2310,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	ServeFastRequests(); // guest read faults that only need unprotecting
 	if (is_written) ForgetKnownDwords(vaddr, size);
 	if (is_written) NoteCacheModification(vaddr, size, m_scheduler.CurrentTick());
+	else OverlapNoteBuffer(vaddr, size, false);
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
@@ -2525,6 +2533,9 @@ int DiagGpuCopyCovers(uint64_t address) {
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
+	const CommandBufferPlainScope overlap_scope; // a fill of a known range
+	if (is_gds) OverlapNoteShared("GDS");
+	else OverlapNoteBuffer(vaddr, size, true);
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
 	}
@@ -2607,6 +2618,11 @@ bool KnownGpuDword(uint64_t vaddr, uint32_t& value) {
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
+	// Second host queue, overlap: a copy between known ranges (the GDS is shared by the queues).
+	const CommandBufferPlainScope overlap_scope;
+	if (dst_gds || src_gds) OverlapNoteShared("GDS");
+	if (!dst_gds) OverlapNoteBuffer(dst_vaddr, size, true);
+	if (!src_gds) OverlapNoteBuffer(src_vaddr, size, false);
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||

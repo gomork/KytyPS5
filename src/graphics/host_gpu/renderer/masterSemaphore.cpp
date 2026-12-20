@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
@@ -24,9 +25,67 @@ MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics)
 
 MasterSemaphore::~MasterSemaphore() {
 	m_graphics.device.destroySemaphore(m_semaphore, nullptr);
+	if (m_second) m_graphics.device.destroySemaphore(m_second, nullptr);
+}
+
+void MasterSemaphore::EnableSecondLane() {
+	if (TwoLanes()) return;
+	std::lock_guard lock(m_lane_mutex);
+	if (TwoLanes()) return;
+	// The first lane's semaphore has counted every tick so far; the second starts where it stands.
+	uint64_t counter = 0;
+	EXIT_NOT_IMPLEMENTED(m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter) != vk::Result::eSuccess);
+	vk::SemaphoreTypeCreateInfo type_info {};
+	type_info.semaphoreType = vk::SemaphoreType::eTimeline;
+	type_info.initialValue  = counter;
+	vk::SemaphoreCreateInfo create_info {};
+	create_info.pNext = &type_info;
+	const auto result = m_graphics.device.createSemaphore(&create_info, nullptr, &m_second);
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || m_second == nullptr);
+	// Everything submitted and not yet counted is on the first lane.
+	for (uint64_t tick = counter + 1u; tick < m_current_tick.load(std::memory_order_acquire); ++tick) {
+		m_pending[0].push_back(tick);
+	}
+	m_two_lanes.store(true, std::memory_order_release);
+}
+
+uint64_t MasterSemaphore::BeginSubmit(int lane) {
+	std::lock_guard lock(m_lane_mutex);
+	const auto tick = m_current_tick.load(std::memory_order_acquire);
+	m_pending[static_cast<size_t>(lane)].push_back(tick);
+	m_current_tick.store(tick + 1u, std::memory_order_release);
+	m_lane_submitted.notify_all();
+	return tick;
+}
+
+uint64_t MasterSemaphore::LastPendingTick(int lane) {
+	std::lock_guard lock(m_lane_mutex);
+	const auto& pending = m_pending[static_cast<size_t>(lane)];
+	return pending.empty() ? 0u : pending.back();
 }
 
 void MasterSemaphore::Refresh() {
+	if (TwoLanes()) {
+		std::array<uint64_t, 2> counter {};
+		EXIT_NOT_IMPLEMENTED(m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter[0]) != vk::Result::eSuccess);
+		EXIT_NOT_IMPLEMENTED(m_graphics.device.getSemaphoreCounterValue(m_second, &counter[1]) != vk::Result::eSuccess);
+		uint64_t done = 0;
+		{
+			std::lock_guard lock(m_lane_mutex);
+			// Done: everything submitted, unless a lane still has an unfinished buffer before that.
+			done = m_current_tick.load(std::memory_order_acquire) - 1u;
+			for (size_t lane = 0; lane < 2u; ++lane) {
+				auto& pending = m_pending[lane];
+				while (!pending.empty() && pending.front() <= counter[lane]) pending.pop_front();
+				if (!pending.empty()) done = std::min(done, pending.front() - 1u);
+			}
+		}
+		auto known = m_gpu_tick.load(std::memory_order_acquire);
+		while (known < done &&
+		       !m_gpu_tick.compare_exchange_weak(known, done, std::memory_order_release, std::memory_order_relaxed)) {
+		}
+		return;
+	}
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
@@ -76,6 +135,34 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	wait_info.semaphoreCount = 1;
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
+	// Two lanes: until each lane's newest buffer up to this tick is done.
+	std::array<vk::Semaphore, 2> lane_semaphores {};
+	std::array<uint64_t, 2>      lane_values {};
+	if (TwoLanes()) {
+		uint32_t count = 0;
+		{
+			std::unique_lock lock(m_lane_mutex);
+			// The tick of a buffer that is not submitted yet (the priority thread waits for the open
+			// buffer's): a timeline semaphore would simply not have reached it; here the lanes'
+			// lists do not know it yet, so first until it has been given out.
+			m_lane_submitted.wait(lock, [&] { return m_current_tick.load(std::memory_order_acquire) > tick; });
+			for (size_t lane = 0; lane < 2u; ++lane) {
+				const auto& pending = m_pending[lane];
+				const auto  after   = std::upper_bound(pending.begin(), pending.end(), tick);
+				if (after == pending.begin()) continue; // nothing unfinished up to the tick on this lane
+				lane_semaphores[count] = lane == 0 ? m_semaphore : m_second;
+				lane_values[count]     = *(after - 1);
+				count++;
+			}
+		}
+		if (count == 0u) {
+			Refresh();
+			return;
+		}
+		wait_info.semaphoreCount = count;
+		wait_info.pSemaphores    = lane_semaphores.data();
+		wait_info.pValues        = lane_values.data();
+	}
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);

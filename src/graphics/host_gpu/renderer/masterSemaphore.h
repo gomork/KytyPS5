@@ -4,7 +4,11 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 
 namespace Libs::Graphics {
 
@@ -43,11 +47,29 @@ public:
 	void Refresh();
 	void Wait(uint64_t tick);
 
+	// Two lanes (second host queue). Ticks stay global: one per command buffer, in recording order.
+	// Each lane has a timeline semaphore of its own, signalled with the ticks of the buffers submitted
+	// to its queue, so the lanes may finish out of order. "Tick T is done" (KnownGpuTick, IsFree,
+	// Wait) keeps meaning that every buffer up to T is done, on both lanes. Off until
+	// EnableSecondLane(); then it stays on for this semaphore's life.
+	void                        EnableSecondLane();
+	[[nodiscard]] bool          TwoLanes() const noexcept { return m_two_lanes.load(std::memory_order_acquire); }
+	[[nodiscard]] vk::Semaphore Handle(int lane) const noexcept { return lane == 0 ? m_semaphore : m_second; }
+	// Gives the open buffer its tick and registers it on a lane; before the buffer is submitted.
+	[[nodiscard]] uint64_t BeginSubmit(int lane);
+	// The newest tick submitted on a lane, 0 if none is left unfinished there.
+	[[nodiscard]] uint64_t LastPendingTick(int lane);
+
 private:
 	GraphicContext&       m_graphics;
 	vk::Semaphore         m_semaphore = nullptr;
+	vk::Semaphore         m_second    = nullptr;
 	std::atomic<uint64_t> m_gpu_tick {0};
 	std::atomic<uint64_t> m_current_tick {1};
+	std::atomic<bool>     m_two_lanes {false};
+	std::mutex            m_lane_mutex;
+	std::condition_variable m_lane_submitted; // a tick was given out (BeginSubmit)
+	std::array<std::deque<uint64_t>, 2> m_pending; // per lane: submitted ticks not yet seen done, ascending
 };
 
 } // namespace Libs::Graphics

@@ -1076,11 +1076,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	static uint32_t diag_sample = 0;
 	const bool      diag_timed  = (++diag_sample & 15u) == 0u;
 	const auto      diag_start  = diag_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	// Second host queue, overlap: what this stage's shader touches.
+	if (program.info.uses_dma) OverlapNoteAnywhere(false);
+	if (program.has_address_writes) OverlapNoteAnywhere(true);
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
 		uint32_t   buffer_offset = 0;
 		const auto& source       = prepared.buffer_sources[index];
+		OverlapNoteBuffer(source.address, source.size, resource.written);
 		const bool tracked = resource.written && resource.track_writes &&
 		                     track != ShaderRecompiler::IR::PushData::NoStart &&
 		                     m_context.GetBufferCache().WriteTrackAddress() != 0u &&

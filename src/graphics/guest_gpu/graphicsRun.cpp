@@ -1802,6 +1802,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// downloads GPU-written bytes under the label before the store.
 	// Lazy protection: written pages are protected before any other signal reaches the guest.
 	if (data_sel != 0) m_renderer.GetBufferCache().LazyScanNow();
+	// Second host queue, overlap: this label reaches the guest now, whatever its queue's GPU work.
+	if (data_sel != 0 || interrupt) OverlapNoteImmediateLabel();
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();

@@ -233,7 +233,283 @@ std::string CommandBufferOtherWorkNames(uint32_t kinds) {
 	return names;
 }
 
-void CommandBufferBegin() {
+namespace {
+bool    g_overlap_enabled    = false;
+int64_t g_overlap_enabled_at = 0;
+// The tracking runs for the measurement and for the real thing.
+bool OverlapMeasureOn() {
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked            = now;
+		const bool enabled = std::filesystem::exists("C:/Dev/kyty_queue2_overlap");
+		if (enabled && !g_overlap_enabled) g_overlap_enabled_at = now;
+		g_overlap_enabled = enabled;
+		on                = enabled || std::filesystem::exists("C:/Dev/kyty_overlap_measure");
+	}
+	return on;
+}
+struct OverlapBlock {
+	uint64_t write = 0, read = 0;
+};
+// Guest addresses below 2^37 in 64 KiB blocks, and in 16 MiB superblocks for ranges over 1 MiB.
+constexpr uint64_t OverlapLimit      = uint64_t {1} << 37u;
+constexpr uint32_t OverlapBlockBits  = 16, OverlapSuperBits = 24;
+constexpr uint64_t OverlapSmallBlocks = 16;
+struct OverlapLane {
+	std::vector<OverlapBlock> blocks;  // small ranges: by block
+	std::vector<OverlapBlock> supers;  // large ranges: by superblock
+	std::vector<OverlapBlock> summary; // the newest small access inside each superblock
+	uint64_t writes_anywhere = 0, reads_everything = 0, any_write = 0, newest = 0;
+	uint64_t last_tick = 0; // the lane's newest submitted buffer
+	void Allocate() {
+		if (!blocks.empty()) return;
+		blocks.resize(OverlapLimit >> OverlapBlockBits);
+		supers.resize(OverlapLimit >> OverlapSuperBits);
+		summary.resize(OverlapLimit >> OverlapSuperBits);
+	}
+};
+std::array<OverlapLane, 2> g_ov_lanes;
+// An end-of-pipe label of the graphics queue that reached the guest before its work was done (the
+// immediate label path): compute work recorded after it may rely on that work, so it waits for it.
+uint64_t g_ov_label_floor = 0;
+struct OverlapOpen {
+	uint64_t    tick   = 0;
+	uint64_t    dep    = 0; // the newest tick of the other lane it conflicts with
+	const char* why    = "";
+	const char* shared = nullptr;
+	uint32_t    notes  = 0;
+} g_ov;
+void OverlapDepend(uint64_t tick, const char* why) {
+	if (tick > g_ov.dep) {
+		g_ov.dep = tick;
+		g_ov.why = why;
+	}
+}
+int OverlapLaneNow() {
+	const auto queue = DiagCurrentGuestQueue();
+	return queue < 0 ? -1 : queue > 0 ? 1 : 0;
+}
+} // namespace
+
+// The rules. Tracked: bound guest ranges (a write conflicts with the other queue's reads and writes of
+// the range, a read with its writes), images, and what is reported as shared. NOT a conflict: a shader
+// that READS memory by address against the other queue's writes. Those reads cannot be narrowed down,
+// and they need not be: the console runs the two queues side by side, so work the game submits to one
+// queue without waiting for the other is independent of it as far as the game is concerned, and the
+// game's waits are honoured because a label reaches it only when the work in front of it is done
+// (where a label is written at once instead, see OverlapNoteImmediateLabel). What is tracked beyond
+// that guards the emulator's own state: host buffers being merged or copied, image layouts.
+void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write) {
+	if (size == 0u || !OverlapMeasureOn()) return;
+	const int lane = OverlapLaneNow();
+	if (lane < 0) return;
+	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
+	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
+	own.Allocate();
+	other.Allocate();
+	g_ov.notes++;
+	const auto tick = g_ov.tick;
+	OverlapDepend(other.writes_anywhere, "the other queue wrote by address");
+	if (write) OverlapDepend(other.reads_everything, "the other queue reads everything written");
+	if (write) own.any_write = tick;
+	own.newest = tick;
+	const auto end = vaddr + size;
+	if (end > OverlapLimit || end < vaddr) {
+		// Outside the tracked space: like an access anywhere.
+		OverlapDepend(write ? other.newest : other.any_write, "a range outside the tracked space");
+		if (write) own.writes_anywhere = tick;
+		return;
+	}
+	const auto first_super = vaddr >> OverlapSuperBits, last_super = (end - 1u) >> OverlapSuperBits;
+	const auto first = vaddr >> OverlapBlockBits, last = (end - 1u) >> OverlapBlockBits;
+	if (last - first < OverlapSmallBlocks) {
+		for (uint64_t block = first; block <= last; ++block) {
+			const auto& theirs = other.blocks[block];
+			OverlapDepend(theirs.write, "a range the other queue wrote");
+			if (write) OverlapDepend(theirs.read, "a range the other queue reads");
+			auto& mine = own.blocks[block];
+			(write ? mine.write : mine.read) = tick;
+		}
+		for (uint64_t super = first_super; super <= last_super; ++super) {
+			const auto& theirs = other.supers[super];
+			OverlapDepend(theirs.write, "a large range the other queue wrote");
+			if (write) OverlapDepend(theirs.read, "a large range the other queue reads");
+			auto& mine = own.summary[super];
+			(write ? mine.write : mine.read) = tick;
+		}
+	} else {
+		for (uint64_t super = first_super; super <= last_super; ++super) {
+			const auto& by_large = other.supers[super];
+			const auto& by_small = other.summary[super];
+			OverlapDepend(std::max(by_large.write, by_small.write), "a range the other queue wrote (large)");
+			if (write) OverlapDepend(std::max(by_large.read, by_small.read), "a range the other queue reads (large)");
+			auto& mine = own.supers[super];
+			(write ? mine.write : mine.read) = tick;
+		}
+	}
+}
+
+// A shader that addresses memory directly. Reading: no conflict (see the rules above). Writing: it
+// may write anywhere, so it conflicts with everything of the other queue, and everything with it.
+void OverlapNoteAnywhere(bool write) {
+	if (!write || !OverlapMeasureOn()) return;
+	const int lane = OverlapLaneNow();
+	if (lane < 0) return;
+	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
+	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
+	g_ov.notes++;
+	OverlapDepend(other.newest, "writes by address");
+	own.writes_anywhere = own.any_write = own.newest = g_ov.tick;
+}
+
+// A recorder that reads whatever was written before it (the write-tracking scan): after every
+// writer of the other queue, and before its later writers.
+void OverlapNoteReadsEverything() {
+	if (!OverlapMeasureOn()) return;
+	const int lane = OverlapLaneNow();
+	if (lane < 0) return;
+	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
+	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
+	OverlapDepend(other.any_write, "it reads everything written (write-tracking scan)");
+	own.reads_everything = own.newest = g_ov.tick;
+}
+
+// The immediate label path wrote an end-of-pipe label of the graphics queue while this buffer (and
+// the ones before it) may still be unfinished.
+static uint64_t g_ov_immediate_labels = 0;
+void OverlapNoteImmediateLabel() {
+	if (!OverlapMeasureOn()) return;
+	if (OverlapLaneNow() != 0) return;
+	g_ov_immediate_labels++;
+	g_ov_label_floor = std::max(g_ov_label_floor, g_ov.tick);
+}
+
+void OverlapNoteImage(std::array<uint64_t, 2>& last_use) {
+	if (!OverlapMeasureOn()) return;
+	const int lane = OverlapLaneNow();
+	if (lane < 0) return;
+	g_ov.notes++;
+	OverlapDepend(last_use[static_cast<size_t>(1 - lane)], "an image the other queue used");
+	last_use[static_cast<size_t>(lane)] = g_ov.tick;
+	g_ov_lanes[lane].newest             = g_ov.tick;
+}
+
+void OverlapNoteShared(const char* what) {
+	if (g_ov.shared == nullptr) g_ov.shared = what;
+}
+
+uint64_t OverlapDependency(uint64_t newest) {
+	static uint64_t buffers = 0, less = 0, none = 0;
+	static auto     last = std::chrono::steady_clock::now();
+	uint64_t        dependency = newest;
+	// The tracking has to have seen everything that is still unfinished: full order for the first
+	// seconds after the switch appeared.
+	if (OverlapMeasureOn() && g_overlap_enabled && Common::CoarseNowNs() - g_overlap_enabled_at > 4'000'000'000ll) {
+		buffers++;
+		if (g_cb.plain && g_ov.shared == nullptr) {
+			dependency = std::min(newest, std::max(g_ov.dep, g_ov_label_floor));
+			if (dependency < newest) less++;
+			if (dependency == 0u) none++;
+		}
+		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] overlap active 2s: %llu compute buffers with graphics work pending, %llu wait for "
+			             "less than the newest graphics buffer (%llu of them for none)\n",
+			             static_cast<unsigned long long>(buffers), static_cast<unsigned long long>(less),
+			             static_cast<unsigned long long>(none));
+			buffers = less = none = 0;
+			last = now;
+		}
+	}
+	return dependency;
+}
+
+void OverlapSizing(uint64_t tick, uint64_t done) {
+	if (!OverlapMeasureOn()) return;
+	const int lane = OverlapLaneNow();
+	if (lane < 0) return;
+	const auto other = static_cast<size_t>(1 - lane);
+	// Per lane of the buffer being submitted: what it would have to wait for on the other lane.
+	struct Stats {
+		uint64_t buffers = 0, undeclared = 0, shared = 0, nothing_pending = 0, independent = 0, partly = 0, newest = 0,
+		         skipped = 0, pending_sum = 0;
+		std::unordered_map<std::string, uint64_t> why_default, why_dep;
+	};
+	static std::array<Stats, 2>                stats;
+	static std::array<std::deque<uint64_t>, 2> pending; // per lane: ticks of its buffers not known done
+	static auto                                last = std::chrono::steady_clock::now();
+	for (auto& ticks: pending)
+		while (!ticks.empty() && ticks.front() <= done) ticks.pop_front();
+	auto&      st            = stats[static_cast<size_t>(lane)];
+	const auto newest_other  = g_ov_lanes[other].last_tick;
+	const auto& other_pending = pending[other];
+	st.buffers++;
+	// A graphics buffer is never "declared" yet (draws use recorders of many kinds); it is sized as if it were.
+	const bool undeclared = lane == 1 && !g_cb.plain;
+	if (lane == 0 && !g_cb.plain) st.undeclared++;
+	if (undeclared) {
+		st.undeclared++;
+		st.why_default[fmt::format("recorder: {:02x} {}", g_cb.first_opcode, g_cb.first_op)]++;
+	} else if (g_ov.shared != nullptr) {
+		st.shared++;
+		st.why_default[std::string("shared: ") + g_ov.shared]++;
+	} else if (other_pending.empty()) {
+		st.nothing_pending++;
+	} else {
+		if (lane == 1) {
+			OverlapDepend(std::min(g_ov_label_floor, newest_other), "an end-of-pipe label written before its work was done");
+		}
+		st.pending_sum += other_pending.size();
+		if (g_ov.dep <= done) {
+			st.independent++;
+			st.skipped += other_pending.size();
+		} else if (g_ov.dep < newest_other) {
+			st.partly++;
+			for (const auto t: other_pending)
+				if (t > g_ov.dep) st.skipped++;
+			st.why_dep[g_ov.why]++;
+		} else {
+			st.newest++;
+			st.why_dep[g_ov.why]++;
+		}
+	}
+	pending[static_cast<size_t>(lane)].push_back(tick);
+	g_ov_lanes[static_cast<size_t>(lane)].last_tick = tick;
+	if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+		const auto top = [](std::unordered_map<std::string, uint64_t>& map) {
+			std::vector<std::pair<uint64_t, std::string>> list;
+			for (const auto& [text, count]: map) list.emplace_back(count, text);
+			std::ranges::sort(list, std::greater<>());
+			std::string text;
+			for (size_t i = 0; i < list.size() && i < 10u; ++i) text += fmt::format(" [{}x {}]", list[i].first, list[i].second);
+			map.clear();
+			return text;
+		};
+		const char* names[] = {"graphics", "compute"};
+		for (size_t l = 0; l < 2u; ++l) {
+			auto& x = stats[l];
+			std::fprintf(stderr, "[diag] overlap 2s %s: %llu buffers: %llu undeclared recorder, %llu shared resource, %llu nothing "
+			             "pending on the other queue; of the rest %llu INDEPENDENT, %llu depend on an older buffer only, %llu on "
+			             "the newest (pending buffers of the other queue they need not wait for: %llu of %llu)\n",
+			             names[l], static_cast<unsigned long long>(x.buffers), static_cast<unsigned long long>(x.undeclared),
+			             static_cast<unsigned long long>(x.shared), static_cast<unsigned long long>(x.nothing_pending),
+			             static_cast<unsigned long long>(x.independent), static_cast<unsigned long long>(x.partly),
+			             static_cast<unsigned long long>(x.newest), static_cast<unsigned long long>(x.skipped),
+			             static_cast<unsigned long long>(x.pending_sum));
+			std::fprintf(stderr, "[diag] overlap %s: full order because:%s\n", names[l], top(x.why_default).c_str());
+			std::fprintf(stderr, "[diag] overlap %s: dependencies because:%s\n", names[l], top(x.why_dep).c_str());
+			x.buffers = x.undeclared = x.shared = x.nothing_pending = x.independent = x.partly = x.newest = x.skipped = x.pending_sum = 0;
+		}
+		std::fprintf(stderr, "[diag] overlap: %llu end-of-pipe labels of the graphics queue written at once\n",
+		             static_cast<unsigned long long>(g_ov_immediate_labels));
+		g_ov_immediate_labels = 0;
+		last = now;
+	}
+}
+
+void CommandBufferBegin(uint64_t tick) {
+	g_ov                = {};
+	g_ov.tick           = tick;
 	g_cb.plain          = true;
 	g_cb.reasons        = 0;
 	g_cb.packets        = {};
@@ -256,13 +532,17 @@ void NoteCacheModification(uint64_t vaddr, uint64_t size, uint64_t tick) {
 	if (size == 0u) return;
 	if (!g_cache_mods.empty()) {
 		auto& last = g_cache_mods.back();
-		if (last.tick == tick && last.begin == vaddr && last.end == vaddr + size) return;
+		if (last.tick == tick && last.begin == vaddr && last.end == vaddr + size) {
+			OverlapNoteBuffer(vaddr, size, true);
+			return;
+		}
 	}
 	if (g_cache_mods.size() >= 16384u) {
 		g_cache_mods_overflow_tick = std::max(g_cache_mods_overflow_tick, g_cache_mods.front().tick);
 		g_cache_mods.pop_front();
 	}
 	g_cache_mods.push_back({vaddr, vaddr + size, tick, DiagCurrentGuestQueue() > 0});
+	OverlapNoteBuffer(vaddr, size, true);
 }
 
 static std::unordered_map<std::string, uint64_t> g_diag_first_other;

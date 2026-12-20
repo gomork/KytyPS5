@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/graphicContext.h"
 
+#include <array>
 #include <span>
 #include <string>
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -63,7 +64,27 @@ private:
 // uploads, and (b) none of those ranges was modified on the GPU by an unfinished graphics-queue
 // buffer (a written binding, an upload, a fill, a copy, a merge). "[diag] queue2 sizing 2s" says
 // how many qualify.
-void CommandBufferBegin();                 // a new command buffer starts recording
+void CommandBufferBegin(uint64_t tick = 0); // a new command buffer starts recording (tick: the one it will get)
+
+// Second host queue, overlap (MEASURE ONLY so far; file C:/Dev/kyty_overlap_measure): what the command
+// buffer being recorded touches, so that a compute-queue buffer need only wait for the newest unfinished
+// graphics-queue buffer it conflicts with. Guest buffer ranges are tracked per queue in 64 KiB blocks
+// (last write tick, last read tick): a write conflicts with the other queue's reads and writes, a read
+// with its writes. Shaders that address memory directly count as reading (or writing) anywhere. Any use
+// of an image conflicts with the other queue's last use of it. Anything else the queues share is
+// reported with OverlapNoteShared and keeps the full order.
+void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write);
+void OverlapNoteAnywhere(bool write);
+void OverlapNoteReadsEverything();
+void OverlapNoteImmediateLabel();
+void OverlapNoteImage(std::array<uint64_t, 2>& last_use);
+void OverlapNoteShared(const char* what);
+void OverlapSizing(uint64_t tick, uint64_t done);
+// Overlap for real (OPT-IN: file C:/Dev/kyty_queue2_overlap, with kyty_queue2_on and kyty_queue2_lanes):
+// the tick of the graphics queue the open compute-queue buffer has to wait for. `newest` is the
+// graphics queue's newest unfinished buffer, which is also the answer whenever the buffer holds an
+// undeclared recorder or a shared resource, and for the first seconds after the switch appears.
+[[nodiscard]] uint64_t OverlapDependency(uint64_t newest);
 // While alive, taking the command buffer's handle does not end its "plain work only" state: for
 // buffer uploads.
 class CommandBufferPlainScope {

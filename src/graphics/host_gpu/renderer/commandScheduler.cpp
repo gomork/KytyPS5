@@ -81,6 +81,9 @@ struct DiagFrame {
 	};
 	std::vector<TickWait> waits;
 	int                   last_slot = -1; // the slot of the buffer DiagFrameEnd just closed
+	std::array<uint64_t, 2> lane_end {};        // host clock: end of each guest queue's newest buffer
+	std::array<double, 2>   lane_lost_ms {};    // time its buffers stood behind the other queue's
+	std::array<uint64_t, 2> lane_lost_count {};
 	uint64_t              diag_ticks_noted = 0, diag_stamps_placed = 0;
 };
 std::mutex            g_frame_mutex;
@@ -152,6 +155,22 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 			    static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>(data[2]) * ticks) + offset)};
 			f.tick[slot] = 0;
 			f.diag_stamps_placed++;
+			// [diag] What the single line costs: how much earlier this buffer could have begun if it had
+			// not stood behind the other guest queue's buffers (it was submitted, and its own queue's
+			// previous buffer was done). An upper bound for what overlapping the queues can give.
+			if (owner < 2u) {
+				const auto& t      = f.tick_times[(f.tick_times.size() + 0u) % f.tick_times.size()];
+				(void)t;
+				const auto begin_h = static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>(data[0]) * ticks) + offset);
+				const auto end_h   = static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>(data[2]) * ticks) + offset);
+				const auto ready   = std::max(f.submit_host[slot], f.lane_end[owner]);
+				const auto other   = std::min(f.lane_end[1u - owner], begin_h);
+				if (other > ready) {
+					f.lane_lost_ms[owner] += static_cast<double>(other - ready) / 1e5;
+					f.lane_lost_count[owner]++;
+				}
+				f.lane_end[owner] = std::max(f.lane_end[owner], end_h);
+			}
 		}
 		f.max_buffer_ms = std::max(f.max_buffer_ms, static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6);
 		f.last_end      = std::max(f.last_end, data[2]);
@@ -408,6 +427,12 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 			afters.push_back(ms(w.end, t.end) * 1000.0 - (t.end > w.end ? static_cast<double>(t.end - w.end) / 100.0 : 0.0));
 			before_submit += ms(w.begin, t.submit);
 		}
+		std::fprintf(stderr, "[diag] behind the other queue 2s: graphics buffers %.0f ms/s in %llu buffers, compute buffers %.0f "
+		             "ms/s in %llu (submitted, own queue done, waiting for the other queue's buffer to end)\n",
+		             f.lane_lost_ms[0] / seconds, static_cast<unsigned long long>(f.lane_lost_count[0]),
+		             f.lane_lost_ms[1] / seconds, static_cast<unsigned long long>(f.lane_lost_count[1]));
+		f.lane_lost_ms    = {};
+		f.lane_lost_count = {};
 		std::fprintf(stderr, "[diag] wait anatomy counts: %zu waits noted, %llu matched, %llu dropped, %zu kept; ticks noted %llu, "
 		             "stamps placed %llu\n", f.waits.size(), static_cast<unsigned long long>(matched),
 		             static_cast<unsigned long long>(missing), keep.size(), static_cast<unsigned long long>(f.diag_ticks_noted),
@@ -830,7 +855,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		m_ops_at_tick = false;
 	}
 	DiagFrameBegin(m_graphics, m_command.m_buffer);
-	if (g_is_gpu_thread) CommandBufferBegin();
+	if (g_is_gpu_thread) CommandBufferBegin(m_master.CurrentTick());
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -1052,17 +1077,48 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	uint64_t   tick;
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
-		tick = m_master.NextTick();
-		if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
-		submit.AddSignal(m_master.Handle(), tick);
-		if (to_compute != last_on_compute && tick > 1u) {
-			// After the previous buffer, which ran on the other queue.
-			submit.AddWait(m_master.Handle(), tick - 1u);
-			diag_cross++;
+		// Two lanes (file C:/Dev/kyty_queue2_lanes, with kyty_queue2_on): each host queue signals a
+		// timeline of its own, and a buffer waits for the other queue's newest unfinished buffer. That
+		// is the same order as below; it is the base for buffers that wait for less.
+		static int64_t lanes_checked = 0;
+		static bool    lanes_on      = false;
+		if (const auto now = Common::CoarseNowNs(); now - lanes_checked > 2'000'000'000ll) {
+			lanes_checked = now;
+			lanes_on      = std::filesystem::exists("C:/Dev/kyty_queue2_lanes");
+		}
+		if (to_compute && lanes_on && !m_master.TwoLanes() && submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
+			m_master.EnableSecondLane();
+		}
+		if (m_master.TwoLanes()) {
+			const int lane       = to_compute ? 1 : 0;
+			auto      dependency = m_master.LastPendingTick(1 - lane);
+			// A compute-queue buffer need only wait for the newest graphics-queue buffer it conflicts with.
+			if (lane == 1 && g_is_gpu_thread && dependency != 0u) dependency = OverlapDependency(dependency);
+			if (dependency != 0u && submit.num_wait_semaphores >= SubmitInfo::MaxSemaphores) {
+				// No wait slot left for the other lane: wait for it here.
+				m_master.Wait(dependency);
+			}
+			tick = m_master.BeginSubmit(lane);
+			if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
+			submit.AddSignal(m_master.Handle(lane), tick);
+			if (dependency != 0u && submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
+				submit.AddWait(m_master.Handle(1 - lane), dependency);
+				diag_cross++;
+			}
+		} else {
+			tick = m_master.NextTick();
+			if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
+			submit.AddSignal(m_master.Handle(), tick);
+			if (to_compute != last_on_compute && tick > 1u) {
+				// After the previous buffer, which ran on the other queue.
+				submit.AddWait(m_master.Handle(), tick - 1u);
+				diag_cross++;
+			}
 		}
 		if (g_is_gpu_thread) {
 			m_master.Refresh();
 			DiagQueue2Sizing(tick, m_master.KnownGpuTick());
+			OverlapSizing(tick, m_master.KnownGpuTick());
 		}
 		g_diag_submits[tick % g_diag_submits.size()] = {tick, to_compute, to_compute != last_on_compute && tick > 1u,
 		                                                submit.num_wait_semaphores, submit.num_signal_semaphores};

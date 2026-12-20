@@ -1081,6 +1081,8 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_group_x,
                                         uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                         bool async_compute) {
+	// Second host queue, overlap: a dispatch touches bound buffer ranges and images, which are tracked.
+	const CommandBufferPlainScope overlap_scope;
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -1210,6 +1212,17 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	// From here to the dispatch nothing but this dispatch is recorded: a batch stays open.
 	thread_local std::vector<ComputeAccess> batch_accesses;
 	bool                                    batch_reads_anything = false;
+	{
+		// Second host queue, overlap: what the queues share beyond bound ranges and images.
+		const auto& overlap_module = *input_info.stage.module;
+		if (!overlap_module.function_code.empty() || overlap_module.info.split_fingerprint != 0u ||
+		    m_context.GetPipelineCache().SplitPass() != 0u) {
+			OverlapNoteShared("a split or linked dispatch");
+		}
+		if (overlap_module.info.info.uses_gds) OverlapNoteShared("GDS");
+		if (overlap_module.info.info.uses_image_heap) OverlapNoteShared("the image heap");
+		if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) OverlapNoteShared("a shared memory buffer");
+	}
 	const bool batched = ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
 	                                          batch_accesses, batch_reads_anything);
 	g_diag_cb_op = batched ? "direct, batched" : "direct, not batchable";
@@ -1345,6 +1358,7 @@ void DiagBindingsNear(uint64_t address, uint64_t size); // [diag] descriptors.cp
 void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                           bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
+	const CommandBufferPlainScope overlap_scope; // as in DispatchDirectPass
 	const bool thread_dimensions = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	Common::LockGuard lock(m_context.GetMutex());
 	// The arguments as guest memory holds them, when no GPU write to them is outstanding.
@@ -1566,6 +1580,17 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	// on the GPU, behind the conversion's own barriers.
 	thread_local std::vector<ComputeAccess> batch_accesses;
 	bool                                    batch_reads_anything = false;
+	{
+		// Second host queue, overlap: what the queues share beyond bound ranges and images.
+		const auto& overlap_module = *input_info.stage.module;
+		if (!overlap_module.function_code.empty() || overlap_module.info.split_fingerprint != 0u ||
+		    m_context.GetPipelineCache().SplitPass() != 0u) {
+			OverlapNoteShared("a split or linked dispatch");
+		}
+		if (overlap_module.info.info.uses_gds) OverlapNoteShared("GDS");
+		if (overlap_module.info.info.uses_image_heap) OverlapNoteShared("the image heap");
+		if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) OverlapNoteShared("a shared memory buffer");
+	}
 	const bool batched = cpu_groups && ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
 	                                                        batch_accesses, batch_reads_anything);
 	g_diag_cb_op = batched ? "indirect, batched" : cpu_groups ? "indirect, not batchable" : "indirect, counts on the GPU";
