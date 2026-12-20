@@ -23,6 +23,7 @@
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
+#include <filesystem>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
@@ -1095,6 +1096,10 @@ void WindowContext::CreateVulkan() {
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	if (graphic_ctx.queue_count >= 2u) graphic_ctx.device.getQueue(graphic_ctx.queue_family, 1, &graphic_ctx.compute_queue);
 	if (graphic_ctx.async_family != UINT32_MAX) graphic_ctx.device.getQueue(graphic_ctx.async_family, 0, &graphic_ctx.async_queue);
+	graphic_ctx.shared_families = {graphic_ctx.queue_family, graphic_ctx.async_family};
+	graphic_ctx.async_shared    = graphic_ctx.async_queue != nullptr && std::filesystem::exists("C:/Dev/kyty_asyncqueue_on");
+	LOGF("Vulkan compute-only queue: family %u, buffers shared with it: %s\n", graphic_ctx.async_family,
+	     graphic_ctx.async_shared ? "yes" : "no");
 	LOGF("Vulkan queues: %u of family %u in use\n", graphic_ctx.queue_count, graphic_ctx.queue_family);
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);

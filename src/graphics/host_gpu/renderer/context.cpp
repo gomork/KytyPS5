@@ -24,7 +24,12 @@
 namespace Libs::Graphics {
 
 CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
-    : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
+    : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()), m_owner(&scheduler) {}
+
+void CommandBuffer::FirstUse() const noexcept {
+	// Still unrecorded here, so a lane change only ends this buffer and begins one of the other family.
+	if (m_owner != nullptr) m_owner->OnFirstUse();
+}
 
 void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || IsInvalid());
@@ -62,7 +67,8 @@ bool             g_diag_end_by_state = false;
 std::string DiagSymbolName(void* address); // [diag] bufferCache.cpp
 int         DiagCurrentGuestQueue();       // [diag] graphicsRun.cpp
 
-uint64_t g_render_pass_ends = 0;
+uint64_t g_render_pass_ends  = 0;
+bool     g_open_buffer_async = false;
 
 void CommandBuffer::BeginRendering(const RenderState& state) const {
 	const bool gpu_thread = DiagCurrentGuestQueue() >= 0;
@@ -133,6 +139,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
 	if (gpu_thread) DiagGpuDrawTimerArm(m_context, m_buffer); // [diag] before the pass: queries for its draws
 	// Not through Handle(): beginning a pass is no undeclared recorder (its attachments are tracked).
+	if (m_owner != nullptr) m_owner->RequireMainLane(); // a compute-only queue takes no render pass
 	m_recorded = true;
 	m_buffer.beginRendering(rendering);
 	m_render_state = state;

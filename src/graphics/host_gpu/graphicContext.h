@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <array>
 #include <map>
 #include <mutex>
 #include <span>
@@ -72,6 +73,16 @@ struct GraphicContext {
 	// the driver's separate compute engine. Used by the queue concurrency probe so far.
 	vk::Queue                          async_queue   = nullptr;
 	uint32_t                           async_family  = UINT32_MAX;
+	// Compute lane on the compute-only queue (start-up switch: file C:/Dev/kyty_asyncqueue_on): buffers
+	// are then created for use from both queue families.
+	bool                               async_shared  = false;
+	std::array<uint32_t, 2>            shared_families {};
+	void ShareWithAsync(vk::BufferCreateInfo& info) const {
+		if (!async_shared) return;
+		info.sharingMode           = vk::SharingMode::eConcurrent;
+		info.queueFamilyIndexCount = 2;
+		info.pQueueFamilyIndices   = shared_families.data();
+	}
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;

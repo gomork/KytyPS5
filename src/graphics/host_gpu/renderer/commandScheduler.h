@@ -64,6 +64,13 @@ public:
 	// The flush at the end of a guest submission: a command buffer that holds nothing and that
 	// nothing waits for is not submitted. Returns whether it submitted.
 	bool                      FlushIfRecorded();
+	// Compute lane on the compute-only queue (run-time switch: file C:/Dev/kyty_asyncqueue_route, with the
+	// start-up switch). A dispatch says, before anything is bound or recorded for it, whether it may
+	// run there (no images: such a queue takes no image transitions of render targets and no graphics
+	// stages). OnFirstUse: the first recorder of a buffer that no dispatch chose the lane for.
+	void                      SelectDispatchLane(bool safe);
+	void                      OnFirstUse();
+	void                      RequireMainLane();
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
@@ -80,7 +87,7 @@ public:
 private:
 	class CommandPool {
 	public:
-		CommandPool(GraphicContext& graphics, MasterSemaphore& master);
+		CommandPool(GraphicContext& graphics, MasterSemaphore& master, uint32_t family);
 		~CommandPool();
 		KYTY_CLASS_NO_COPY(CommandPool);
 
@@ -121,6 +128,16 @@ private:
 	bool m_host_read_barrier = false;
 	bool m_last_on_compute   = false; // second host queue: where this scheduler's last command buffer went
 	bool m_ops_at_tick       = false; // an operation waits for the open command buffer's tick (under m_operation_mutex)
+	// Compute lane on the compute-only queue: the pool of that family, and whether the open command
+	// buffer comes from it. `m_async_armed`: a dispatch chose the lane for the open buffer; without
+	// that, whoever records first gets the main family (see OnFirstUse).
+	std::unique_ptr<CommandPool> m_async_pool;
+	bool                         m_open_async  = false;
+	bool                         m_async_armed = false;
+	std::array<uint64_t, 8>      m_stream_tick {}; // per guest queue: its newest buffer's tick ...
+	std::array<int8_t, 8>        m_stream_lane {}; // ... and the lane that buffer went to
+	void SelectLane(bool async);
+	void BeginOpenBuffer();
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;

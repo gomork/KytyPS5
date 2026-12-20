@@ -1176,6 +1176,15 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 		thread_group_z = input_info.workgroup_counts[2];
 	}
 
+	{
+		// The lane for this dispatch, while nothing of it is bound or recorded: the compute-only queue
+		// takes it if it uses no images (no layout transitions there) and is no split or linked pass.
+		const auto& lane_module = *input_info.stage.module;
+		m_context.GetCommandScheduler().SelectDispatchLane(
+		    lane_module.function_code.empty() && lane_module.info.split_fingerprint == 0u &&
+		    m_context.GetPipelineCache().SplitPass() == 0u && lane_module.info.info.images.empty() &&
+		    !lane_module.info.info.uses_image_heap);
+	}
 	buffer.EndRendering();
 	bool records_fingerprints = false;
 	if (input_info.stage.module->info.split_fingerprint == 1u) {
@@ -1475,6 +1484,15 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	if (!m_context.GetPipelineCache().ComputePipelineReadyOrStart(input_info)) {
 		ResetBindings();
 		return;
+	}
+	{
+		// The lane for this dispatch, while nothing of it is bound or recorded: the compute-only queue
+		// takes it if it uses no images (no layout transitions there) and is no split or linked pass.
+		const auto& lane_module = *input_info.stage.module;
+		m_context.GetCommandScheduler().SelectDispatchLane(
+		    lane_module.function_code.empty() && lane_module.info.split_fingerprint == 0u &&
+		    m_context.GetPipelineCache().SplitPass() == 0u && lane_module.info.info.images.empty() &&
+		    !lane_module.info.info.uses_image_heap);
 	}
 	buffer.EndRendering();
 	bool records_fingerprints = false;

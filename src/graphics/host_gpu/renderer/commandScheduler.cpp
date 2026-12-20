@@ -541,11 +541,11 @@ void DiagAddGpuThreadWait(uint64_t ns) {
 	if (g_is_gpu_thread) g_gpu_thread_wait_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
-CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
+CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master, uint32_t family)
     : m_graphics(graphics), m_master(master) {
-	EXIT_IF(graphics.queue_family == static_cast<uint32_t>(-1));
+	EXIT_IF(family == static_cast<uint32_t>(-1));
 	vk::CommandPoolCreateInfo create {};
-	create.queueFamilyIndex = graphics.queue_family;
+	create.queueFamilyIndex = family;
 	create.flags            = vk::CommandPoolCreateFlagBits::eTransient |
 	                          vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
 	const auto result       = graphics.device.createCommandPool(&create, nullptr, &m_pool);
@@ -767,10 +767,88 @@ void QueueConcurrencyProbe(GraphicContext& g) {
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
-      m_command_pool(graphics, m_master), m_command(*this),
+      m_command_pool(graphics, m_master, graphics.queue_family), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
 	ClockSyncCalibrate(graphics);
 	QueueConcurrencyProbe(graphics);
+	if (graphics.async_shared) m_async_pool = std::make_unique<CommandPool>(graphics, m_master, graphics.async_family);
+}
+
+namespace {
+bool AsyncRouteOn() {
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_asyncqueue_route");
+	}
+	return on;
+}
+uint64_t g_diag_lane_switches = 0, g_diag_lane_flushes = 0, g_diag_lane_required = 0, g_diag_async_buffers = 0;
+} // namespace
+
+void SetOverlapHostLane(int lane); // shaderResourceBarrier.cpp
+
+// Begins m_command.m_buffer (already set) for the open lane.
+void CommandScheduler::BeginOpenBuffer() {
+	vk::CommandBufferBeginInfo begin {};
+	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	EXIT_NOT_IMPLEMENTED(m_command.m_buffer.begin(&begin) != vk::Result::eSuccess);
+	m_command.m_recorded = false;
+	DiagFrameBegin(m_graphics, m_command.m_buffer);
+	m_dynamic_state.Invalidate();
+	if (g_is_gpu_thread && m_async_pool) {
+		SetOverlapHostLane(m_open_async ? 1 : 0);
+		g_open_buffer_async = m_open_async;
+	}
+}
+
+// The open command buffer changes its lane. What is recorded is submitted first (callers are at points
+// where that is safe: nothing of the next piece of work is bound or recorded yet); an unrecorded
+// buffer is ended and left to its pool.
+void CommandScheduler::SelectLane(bool async) {
+	if (!m_async_pool || async == m_open_async || m_command.IsInvalid()) return;
+	if (m_command.Recorded() || m_host_read_barrier || ComputeBatchPending()) {
+		g_diag_lane_flushes++;
+		Flush();
+	}
+	m_command.EndRendering();
+	(void)m_command.m_buffer.end();
+	m_open_async       = async;
+	m_async_armed      = false;
+	m_command.m_buffer = (async ? *m_async_pool : m_command_pool).Commit();
+	BeginOpenBuffer();
+	g_diag_lane_switches++;
+}
+
+void CommandScheduler::SelectDispatchLane(bool safe) {
+	if (!m_async_pool || !g_is_gpu_thread) return;
+	const bool async = safe && AsyncRouteOn() && DiagCurrentGuestQueue() > 0;
+	SelectLane(async);
+	m_async_armed = async;
+	static auto last = std::chrono::steady_clock::now();
+	if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+		std::fprintf(stderr, "[diag] compute lane 2s: %llu buffers on the compute-only queue; %llu lane changes, %llu of them "
+		             "after submitting what was recorded; %llu times a recorder needed the main queue\n",
+		             static_cast<unsigned long long>(g_diag_async_buffers), static_cast<unsigned long long>(g_diag_lane_switches),
+		             static_cast<unsigned long long>(g_diag_lane_flushes), static_cast<unsigned long long>(g_diag_lane_required));
+		g_diag_async_buffers = g_diag_lane_switches = g_diag_lane_flushes = g_diag_lane_required = 0;
+		last = now;
+	}
+}
+
+// The first recorder of the open buffer. If no dispatch chose the compute lane for this buffer, it
+// records for the main family: draws, image work, anything not known to suit a compute-only queue.
+void CommandScheduler::OnFirstUse() {
+	if (m_open_async && !m_async_armed && g_is_gpu_thread) SelectLane(false);
+}
+
+// Something that a compute-only queue cannot take (a render pass, an image transition) is about to
+// be recorded.
+void CommandScheduler::RequireMainLane() {
+	if (!m_open_async || !g_is_gpu_thread) return;
+	g_diag_lane_required++;
+	SelectLane(false);
 }
 
 CommandScheduler::~CommandScheduler() {
@@ -1051,16 +1129,15 @@ CommandBuffer& CommandScheduler::Current() {
 
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
-	m_command.m_buffer = m_command_pool.Commit();
-	m_command.Begin();
-	m_command.m_recorded = false; // Begin() itself took the handle
+	// The next buffer starts on the lane of the last one; a dispatch or the first recorder changes it.
+	m_async_armed      = false;
+	m_command.m_buffer = (m_open_async && m_async_pool ? *m_async_pool : m_command_pool).Commit();
 	{
 		std::lock_guard lock(m_operation_mutex);
 		m_ops_at_tick = false;
 	}
-	DiagFrameBegin(m_graphics, m_command.m_buffer);
+	BeginOpenBuffer();
 	if (g_is_gpu_thread) CommandBufferBegin(m_master.CurrentTick());
-	m_dynamic_state.Invalidate();
 	return m_command;
 }
 
@@ -1284,6 +1361,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	static uint64_t diag_main = 0, diag_compute = 0, diag_cross = 0;
 	static auto     diag_last = std::chrono::steady_clock::now();
 	bool to_compute = queue2_on && graphics.compute_queue != nullptr && g_is_gpu_thread && DiagCurrentGuestQueue() > 0;
+	// Compute lane on the compute-only queue: the open buffer was recorded for that family.
+	const bool async_lane = m_open_async && m_async_pool != nullptr;
+	if (m_async_pool != nullptr) to_compute = async_lane;
+	if (async_lane) g_diag_async_buffers++;
 	// Changing queues needs a wait slot; without one the buffer stays on the previous buffer's queue.
 	if (to_compute != last_on_compute && submit.num_wait_semaphores >= SubmitInfo::MaxSemaphores) to_compute = last_on_compute;
 
@@ -1300,14 +1381,24 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			lanes_checked = now;
 			lanes_on      = std::filesystem::exists("C:/Dev/kyty_queue2_lanes");
 		}
-		if (to_compute && lanes_on && !m_master.TwoLanes() && submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
+		if (to_compute && (lanes_on || async_lane) && !m_master.TwoLanes() &&
+		    submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
 			m_master.EnableSecondLane();
 		}
+		if (async_lane && !m_master.TwoLanes()) m_master.EnableSecondLane();
 		if (m_master.TwoLanes()) {
 			const int lane       = to_compute ? 1 : 0;
 			auto      dependency = m_master.LastPendingTick(1 - lane);
 			// A compute-queue buffer need only wait for the newest graphics-queue buffer it conflicts with.
 			if (g_is_gpu_thread && dependency != 0u) dependency = OverlapDependency(lane, dependency);
+			// A guest queue's own work stays in order across the lanes: after its previous buffer when
+			// that went to the other lane.
+			if (const auto queue = DiagCurrentGuestQueue(); g_is_gpu_thread && queue >= 0 && queue < 8) {
+				const auto q = static_cast<size_t>(queue);
+				if (m_stream_tick[q] != 0u && m_stream_lane[q] != lane) dependency = std::max(dependency, m_stream_tick[q]);
+				m_stream_tick[q] = m_master.CurrentTick();
+				m_stream_lane[q] = static_cast<int8_t>(lane);
+			}
 			if (dependency != 0u && submit.num_wait_semaphores >= SubmitInfo::MaxSemaphores) {
 				// No wait slot left for the other lane: wait for it here.
 				m_master.Wait(dependency);
@@ -1356,7 +1447,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
-		result = (to_compute ? graphics.compute_queue : graphics.queue).submit(1, &submit_info, nullptr);
+		result = (async_lane ? graphics.async_queue : to_compute ? graphics.compute_queue : graphics.queue)
+		             .submit(1, &submit_info, nullptr);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 	if (const auto now = std::chrono::steady_clock::now(); now - diag_last > std::chrono::seconds(2)) {

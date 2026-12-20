@@ -69,6 +69,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
 	buffer_info.usage       = flags;
+	graphics.ShareWithAsync(buffer_info);
 
 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
@@ -133,6 +134,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	buffer_info.pNext = &external;
 	buffer_info.size  = size;
 	buffer_info.usage = flags;
+	graphics.ShareWithAsync(buffer_info);
 	result            = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
 	if (result != vk::Result::eSuccess) { fail("create buffer", result); return; }
 	const auto requirements = graphics.device.getBufferMemoryRequirements(m_buffer);
@@ -197,6 +199,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	buffer_info.flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 	buffer_info.size  = size;
 	buffer_info.usage = flags;
+	graphics.ShareWithAsync(buffer_info);
 	auto result       = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
 	if (result != vk::Result::eSuccess) {
 		fail("create buffer", result);

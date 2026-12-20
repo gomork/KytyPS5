@@ -128,6 +128,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
                                    std::optional<ImageSubresourceRange> range) {
+	m_scheduler.RequireMainLane(); // image transitions: not on a compute-only queue
 	OverlapNoteImage(overlap_last_use);
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;

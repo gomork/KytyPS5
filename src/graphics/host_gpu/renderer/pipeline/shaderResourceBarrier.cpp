@@ -299,7 +299,11 @@ void OverlapDepend(uint64_t tick, const char* why) {
 		g_ov.why = why;
 	}
 }
+// With the compute lane on the compute-only queue, a buffer's lane is where its scheduler put it,
+// not its guest queue (a compute-queue dispatch with images stays on the main queue).
+int g_overlap_host_lane = -1;
 int OverlapLaneNow() {
+	if (g_overlap_host_lane >= 0) return g_overlap_host_lane;
 	const auto queue = DiagCurrentGuestQueue();
 	return queue < 0 ? -1 : queue > 0 ? 1 : 0;
 }
@@ -407,6 +411,10 @@ void OverlapNote(uint64_t vaddr, uint64_t size, OverlapAccess access) {
 } // namespace
 
 // A range bound to a shader.
+void SetOverlapHostLane(int lane) {
+	g_overlap_host_lane = lane;
+}
+
 void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write) {
 	OverlapNote(vaddr, size, write ? OverlapAccess::ShaderWrite : OverlapAccess::ShaderRead);
 }
@@ -900,10 +908,12 @@ ComputeBatchScope::~ComputeBatchScope() {
 
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
 	const auto barrier = MakeShaderWriteDependency();
+	// A compute-only queue knows no graphics stages.
 	vk_buffer.pipelineBarrier(source_stages,
-	                          vk::PipelineStageFlagBits::eComputeShader |
-	                              vk::PipelineStageFlagBits::eAllGraphics |
-	                              vk::PipelineStageFlagBits::eTransfer,
+	                          g_open_buffer_async ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands}
+	                                              : vk::PipelineStageFlagBits::eComputeShader |
+	                                                    vk::PipelineStageFlagBits::eAllGraphics |
+	                                                    vk::PipelineStageFlagBits::eTransfer,
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 

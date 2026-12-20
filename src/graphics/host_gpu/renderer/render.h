@@ -106,6 +106,7 @@ bool        ComputeBatchPending();
 // recorder taking the handle clears it.
 extern bool g_cb_plain_watch;
 extern uint64_t g_render_pass_ends; // render passes ended so far (GPU thread)
+extern bool     g_open_buffer_async; // the GPU thread's open command buffer is one of the compute-only family
 void        CommandBufferHook(vk::CommandBuffer buffer);
 // [diag] What is being processed (a guest packet's opcode, and a note set by some paths), for the
 // count of what first puts other work into a compute command buffer.
@@ -125,6 +126,7 @@ public:
 	void EndRendering() const;
 
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept {
+		if (!m_recorded) [[unlikely]] FirstUse();
 		m_recorded = true;
 		if (g_compute_batch_close_due | g_cb_plain_watch) [[unlikely]] CommandBufferHook(m_buffer);
 		return m_buffer;
@@ -133,6 +135,7 @@ public:
 	// Handle(), so a buffer nobody asked for holds no work.
 	[[nodiscard]] bool Recorded() const noexcept { return m_recorded; }
 	[[nodiscard]] bool Rendering() const noexcept { return m_rendering; } // a render pass is open
+	void FirstUse() const noexcept; // the buffer's first recorder: its scheduler may still change its lane
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -153,6 +156,7 @@ private:
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
+	CommandScheduler*   m_owner  = nullptr;
 	mutable bool        m_recorded = false;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
