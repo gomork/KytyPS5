@@ -1169,6 +1169,40 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
+		if (Common::DiagTimingOn()) {
+			// [diag] What the guest issues between two compute dispatches: the packets (and event types)
+			// since the last dispatch, by how often each combination occurs, per 2 s.
+			static std::array<uint8_t, 256>                  seen {};
+			static uint64_t                                  events = 0;
+			static std::unordered_map<std::string, uint64_t> combos;
+			static auto                                      last = std::chrono::steady_clock::now();
+			if (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT) {
+				std::string key = opcode == Pm4::IT_DISPATCH_DIRECT ? "direct after" : "indirect after";
+				for (uint32_t op = 0; op < 256u; ++op)
+					if (seen[op] != 0u) key += fmt::format(" {:02x}", op);
+				if (events != 0u) {
+					key += " events";
+					for (uint32_t e = 0; e < 64u; ++e)
+						if ((events >> e) & 1u) key += fmt::format(" {}", e);
+				}
+				combos[key]++;
+				seen.fill(0u);
+				events = 0;
+				if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+					std::vector<std::pair<uint64_t, std::string>> top;
+					for (const auto& [text, count]: combos) top.emplace_back(count, text);
+					std::ranges::sort(top, std::greater<>());
+					std::string text;
+					for (size_t i = 0; i < top.size() && i < 8u; ++i) text += fmt::format(" [{}x {}]", top[i].first, top[i].second);
+					std::fprintf(stderr, "[diag] between compute dispatches 2s (packet opcodes in hex):%s\n", text.c_str());
+					combos.clear();
+					last = now;
+				}
+			} else {
+				seen[opcode] = 1u;
+				if (opcode == Pm4::IT_EVENT_WRITE) events |= uint64_t {1} << (packet[1] & 0x3fu);
+			}
+		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);

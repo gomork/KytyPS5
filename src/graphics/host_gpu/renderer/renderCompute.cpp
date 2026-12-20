@@ -393,6 +393,22 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 namespace {
 // [diag] GPU time of compute dispatches by kind (0 = linked material pass, 1 = other compute), from
 // timestamp queries around each dispatch; reported every 2 s as GPU milliseconds per second.
+// Thread-count indirect dispatches whose counts guest memory holds are dispatched directly (see
+// DispatchIndirectPass). Off with the file C:/Dev/kyty_threaddims_cpu_off.
+bool ThreadDimsOnCpuEnabled() {
+	static int64_t checked = 0;
+	static bool    on      = true;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = !std::filesystem::exists("C:/Dev/kyty_threaddims_cpu_off");
+	}
+	return on;
+}
+struct DiagThreadDims {
+	uint64_t cpu = 0, gpu = 0, gpu_known = 0, by_fill = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+} g_diag_thread_dims;
+
 struct DiagGpuTimer {
 	vk::Device                              device;
 	vk::QueryPool                           pool;
@@ -1237,11 +1253,19 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
 	const bool thread_dimensions = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	Common::LockGuard lock(m_context.GetMutex());
+	// The arguments as guest memory holds them, when no GPU write to them is outstanding.
 	vk::DispatchIndirectCommand args {};
-	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
-	    !m_context.GetBufferCache().IsHot(args_addr, sizeof(args)) &&
-	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-	    (args.x == 0 || args.y == 0 || args.z == 0)) {
+	bool args_known = !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
+	                  !m_context.GetBufferCache().IsHot(args_addr, sizeof(args)) &&
+	                  LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args));
+	if (!args_known) {
+		// Or as small command-stream fills left them (see BufferCache::m_known_dwords).
+		auto& cache = m_context.GetBufferCache();
+		args_known  = cache.KnownGpuDword(args_addr, args.x) && cache.KnownGpuDword(args_addr + 4u, args.y) &&
+		              cache.KnownGpuDword(args_addr + 8u, args.z);
+		if (args_known) g_diag_thread_dims.by_fill++;
+	}
+	if (args_known && (args.x == 0 || args.y == 0 || args.z == 0)) {
 		return;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
@@ -1389,26 +1413,59 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
+	// Thread counts the CPU can read become a direct dispatch: the group counts are worked out here,
+	// and the shader takes the thread counts inline (address 0). Otherwise a small compute shader
+	// converts them on the GPU for an indirect dispatch, which costs a second dispatch and a barrier
+	// that the first one must finish behind. Wolverine issues ~4000 such dispatches a second.
+	bool     cpu_groups = false;
+	uint32_t groups[3] {};
 	if (thread_dimensions) {
-		// The guest's arguments are thread counts: the shader reads them where they are, and the
-		// dispatch takes workgroup counts converted on the GPU.
-		const auto threads_address = args_buffer->BufferDeviceAddress() + args_offset;
-		if (const auto dword = program.bindings.dispatch_thread_dword;
-		    dword != ShaderRecompiler::IR::PushData::NoStart) {
-			bindings.shader_data[dword]      = 0;
-			bindings.shader_data[dword + 1u] = 0;
-			bindings.shader_data[dword + 2u] = 0;
-			bindings.shader_data[dword + 3u] = static_cast<uint32_t>(threads_address);
-			bindings.shader_data[dword + 4u] = static_cast<uint32_t>(threads_address >> 32u);
-		}
 		const uint32_t group_size[3] = {input_info.threads_num[0], input_info.threads_num[1],
 		                                input_info.threads_num[2]};
-		m_diag_thread_dims_tag = cs_regs.cs_regs.data_addr;
-		args_offset = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size);
-		args_buffer = m_thread_dims_ring.get();
+		const auto dword = program.bindings.dispatch_thread_dword;
+		if (args_known && ThreadDimsOnCpuEnabled()) {
+			const uint32_t threads[3] = {args.x, args.y, args.z};
+			if (dword != ShaderRecompiler::IR::PushData::NoStart) {
+				std::copy(std::begin(threads), std::end(threads), bindings.shader_data.begin() + dword);
+				bindings.shader_data[dword + 3u] = 0;
+				bindings.shader_data[dword + 4u] = 0;
+			}
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				const auto size = std::max(group_size[axis], 1u);
+				groups[axis]    = threads[axis] / size + (threads[axis] % size != 0u);
+			}
+			cpu_groups = true;
+			g_diag_thread_dims.cpu++;
+		} else {
+			const auto threads_address = args_buffer->BufferDeviceAddress() + args_offset;
+			if (dword != ShaderRecompiler::IR::PushData::NoStart) {
+				bindings.shader_data[dword]      = 0;
+				bindings.shader_data[dword + 1u] = 0;
+				bindings.shader_data[dword + 2u] = 0;
+				bindings.shader_data[dword + 3u] = static_cast<uint32_t>(threads_address);
+				bindings.shader_data[dword + 4u] = static_cast<uint32_t>(threads_address >> 32u);
+			}
+			m_diag_thread_dims_tag = cs_regs.cs_regs.data_addr;
+			args_offset = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size);
+			args_buffer = m_thread_dims_ring.get();
+			(args_known ? g_diag_thread_dims.gpu_known : g_diag_thread_dims.gpu)++;
+		}
+		if (const auto now = std::chrono::steady_clock::now(); now - g_diag_thread_dims.last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] thread-count dispatches 2s: %llu with counts read on the CPU (direct; %llu indirect "
+			             "dispatches of any kind had their counts from fills), %llu converted on the GPU (%llu of them "
+			             "readable, path off)\n",
+			             static_cast<unsigned long long>(g_diag_thread_dims.cpu),
+			             static_cast<unsigned long long>(g_diag_thread_dims.by_fill),
+			             static_cast<unsigned long long>(g_diag_thread_dims.gpu + g_diag_thread_dims.gpu_known),
+			             static_cast<unsigned long long>(g_diag_thread_dims.gpu_known));
+			g_diag_thread_dims      = {};
+			g_diag_thread_dims.last = now;
+		}
 	}
-	if (records_fingerprints)
-		m_split_fp = {.recorded = true, .arguments = args_buffer->BufferDeviceAddress() + args_offset, .groups = {}};
+	if (records_fingerprints) {
+		m_split_fp = cpu_groups ? decltype(m_split_fp) {.recorded = true, .arguments = 0, .groups = {groups[0], groups[1], groups[2]}}
+		                        : decltype(m_split_fp) {.recorded = true, .arguments = args_buffer->BufferDeviceAddress() + args_offset, .groups = {}};
+	}
 	RebindBuffers(bindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -1421,7 +1478,11 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		                                         input_info.stage.module->info.shader_hash);
 	const auto crumb = DiagBreadcrumbBegin(vk_buffer, 2u, input_info.stage.module->info.shader_hash, (uint64_t {g_diag_split_id} << 32u | g_diag_split_pass),
 	                                       0u, 0u, 0u);
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	if (cpu_groups) {
+		vk_buffer.dispatch(groups[0], groups[1], groups[2]);
+	} else {
+		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	}
 	DiagBreadcrumbEnd(vk_buffer, crumb);
 	m_context.GetBufferCache().StampWrites();
 	DiagGpuTimerEnd(vk_buffer, diag_timer);
