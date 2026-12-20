@@ -183,6 +183,7 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+thread_local const ResourcePlan*         t_walk_plan      = nullptr; // [diag] the plan being walked
 
 // [diag] What each walker's guest loads feed (bit set), by code offset of the load instruction.
 enum LoadUse : uint8_t {
@@ -215,6 +216,16 @@ struct DiagWalkerCheck {
 	std::atomic<uint64_t> clean {0}, serve_ticks {0}, clean_ticks {0}, sync_ticks {0}, waits {0}, wait_ticks {0};
 	std::atomic<uint64_t> by_kind[5] {};
 } g_diag_walker_check;
+struct DiagWaitReader {
+	uint64_t count = 0, ticks = 0, address = 0;
+	// All synchronized loads; those whose bytes were GPU-written and pending; of those, how many read a
+	// value different from the unsynchronized one (and the last such pair).
+	uint64_t loads = 0, pending = 0, differ = 0;
+	uint32_t stale = 0, value = 0;
+};
+thread_local bool     t_sync_pending = false;
+thread_local uint32_t t_sync_stale   = 0;
+std::map<std::pair<uint64_t, uint32_t>, DiagWaitReader> g_diag_wait_readers; // GPU thread only
 thread_local uint8_t t_last_site_uses = 0;
 // GPU copy of shader-only flat DWORDs (MaterializeResources' walk only).
 thread_local bool                                       t_allow_gpu_fills = false;
@@ -1644,6 +1655,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	t_running_walker = plan.srt_code.get();
+	t_walk_plan      = &plan;
 	const auto diag_start = __rdtsc();
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
 	                                                     scratch, runtime.shader_base);
@@ -1814,13 +1826,29 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 			return value;
 		}
 	}
+	t_sync_pending   = false;
 	const auto value = SlowLoadSynchronized(address, rip);
 	if (timing) {
 		const auto ticks = __rdtsc() - served;
 		diag.sync_ticks += ticks;
+		// [diag] Synchronized loads by reading shader, materialize kind and use of the loaded value.
+		auto& entry = g_diag_wait_readers[{t_walk_plan != nullptr ? t_walk_plan->shader_hash : 0u,
+		                                   (std::min(DiagMaterializeKind(), 4u) << 8u) | t_last_site_uses}];
+		entry.loads++;
+		if (t_sync_pending) {
+			entry.pending++;
+			if (t_sync_stale != value) {
+				entry.differ++;
+				entry.stale = t_sync_stale;
+				entry.value = value;
+			}
+		}
 		if (ticks > 80'000u) { // ~20 us
 			diag.waits++;
 			diag.wait_ticks += ticks;
+			entry.count++;
+			entry.ticks += ticks;
+			entry.address = address;
 		}
 	}
 	return value;
@@ -1842,6 +1870,8 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
 	SrtWalkerClearFault();
 	if (read) {
 		g_diag_walker_check.synced++;
+		t_sync_pending = pending;
+		t_sync_stale   = stale;
 		if (pending) {
 			g_diag_walker_check.pending++;
 			if (stale == value) {
@@ -1893,6 +1923,21 @@ void SrtWalkerDiagReport() {
 		             (unsigned long long)d.by_kind[0].exchange(0), (unsigned long long)d.by_kind[1].exchange(0),
 		             (unsigned long long)d.by_kind[2].exchange(0), (unsigned long long)d.by_kind[3].exchange(0),
 		             (unsigned long long)d.by_kind[4].exchange(0));
+		std::vector<std::pair<std::pair<uint64_t, uint32_t>, DiagWaitReader>> readers(g_diag_wait_readers.begin(),
+		                                                                              g_diag_wait_readers.end());
+		g_diag_wait_readers.clear();
+		std::ranges::sort(readers, [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
+		std::string text;
+		const char* kinds[] = {"other", "split pass", "other linked", "draw", "compute"};
+		for (size_t i = 0; i < readers.size() && i < 10u; ++i)
+			text += fmt::format(" [0x{:016x} {} uses {}: {}x {:.1f} ms, last 0x{:x}; {} loads, {} pending, {} differ "
+			                    "(last 0x{:x} -> 0x{:x})]", readers[i].first.first,
+			                    kinds[readers[i].first.second >> 8u], readers[i].first.second & 255u, readers[i].second.count,
+			                    static_cast<double>(readers[i].second.ticks) / per_ms, readers[i].second.address,
+			                    readers[i].second.loads, readers[i].second.pending, readers[i].second.differ,
+			                    readers[i].second.stale, readers[i].second.value);
+		std::fprintf(stderr, "[diag] walker waits by reader 2s (%zu readers; uses: 1 flat,2 desc4,4 desc8,8 cond,16 host,32 ptr,"
+		             "64 derived):%s\n", readers.size(), text.c_str());
 	}
 	std::string classes;
 	for (uint32_t mask = 0; mask < 128u; ++mask)
