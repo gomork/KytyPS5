@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -2096,6 +2097,9 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 }
 
 bool TextureCache::DownloadImageMemory(ImageId id) {
+	// Second host queue, overlap: a copy of an image (tracked per image) into a staging region of its
+	// own; its data reaches guest memory when its tick is done.
+	const CommandBufferPlainScope overlap_scope;
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;

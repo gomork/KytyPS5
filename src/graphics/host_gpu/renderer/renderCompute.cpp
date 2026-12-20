@@ -1220,7 +1220,6 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 			OverlapNoteShared("a split or linked dispatch");
 		}
 		if (overlap_module.info.info.uses_gds) OverlapNoteShared("GDS");
-		if (overlap_module.info.info.uses_image_heap) OverlapNoteShared("the image heap");
 		if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) OverlapNoteShared("a shared memory buffer");
 	}
 	const bool batched = ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
@@ -1588,7 +1587,6 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 			OverlapNoteShared("a split or linked dispatch");
 		}
 		if (overlap_module.info.info.uses_gds) OverlapNoteShared("GDS");
-		if (overlap_module.info.info.uses_image_heap) OverlapNoteShared("the image heap");
 		if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) OverlapNoteShared("a shared memory buffer");
 	}
 	const bool batched = cpu_groups && ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),

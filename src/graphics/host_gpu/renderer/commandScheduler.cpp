@@ -1128,7 +1128,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			const int lane       = to_compute ? 1 : 0;
 			auto      dependency = m_master.LastPendingTick(1 - lane);
 			// A compute-queue buffer need only wait for the newest graphics-queue buffer it conflicts with.
-			if (lane == 1 && g_is_gpu_thread && dependency != 0u) dependency = OverlapDependency(dependency);
+			if (g_is_gpu_thread && dependency != 0u) dependency = OverlapDependency(lane, dependency);
 			if (dependency != 0u && submit.num_wait_semaphores >= SubmitInfo::MaxSemaphores) {
 				// No wait slot left for the other lane: wait for it here.
 				m_master.Wait(dependency);

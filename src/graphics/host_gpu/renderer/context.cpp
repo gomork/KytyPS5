@@ -96,7 +96,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	g_diag_end_by_state = false;
 	// Compute dispatches still without their closing barrier get it before the render pass; and a
 	// command buffer with a render pass is not one of plain compute work.
-	if (g_compute_batch_close_due | g_cb_plain_watch) CommandBufferHook(m_buffer);
+	if (g_compute_batch_close_due) CommandBufferHook(m_buffer);
 
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
 	for (uint32_t i = 0; i < state.num_color_attachments; i++) {
@@ -132,7 +132,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
 	if (gpu_thread) DiagGpuDrawTimerArm(m_context, m_buffer); // [diag] before the pass: queries for its draws
-	Handle().beginRendering(rendering);
+	// Not through Handle(): beginning a pass is no undeclared recorder (its attachments are tracked).
+	m_recorded = true;
+	m_buffer.beginRendering(rendering);
 	m_render_state = state;
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
@@ -146,7 +148,8 @@ void CommandBuffer::EndRendering() const {
 	}
 	if (!g_diag_end_by_state && DiagCurrentGuestQueue() >= 0) g_diag_passes.enders[_ReturnAddress()]++;
 	g_render_pass_ends++;
-	Handle().endRendering();
+	m_recorded = true;
+	m_buffer.endRendering();
 	m_rendering = false;
 }
 

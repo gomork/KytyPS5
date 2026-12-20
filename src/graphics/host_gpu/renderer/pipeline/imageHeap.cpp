@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 
 #include "common/diagSwitch.h"
 #include "common/alignment.h"
@@ -862,8 +863,11 @@ void ImageHeap::WriteDescriptors() {
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
 	KYTY_PROFILER_FUNCTION();
+	const CommandBufferPlainScope overlap_scope; // the heap's own rules (OverlapNoteHeapUse / Update)
+	OverlapNoteHeapUse();
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
+		OverlapNoteHeapUpdate();
 		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
 		                                                   view->dirty_end - view->dirty_begin);
 		auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);

@@ -224,6 +224,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		HeapChanged();
 	}
 	state = {destination_stage, destination_access, destination_layout};
+	if (!barriers.empty()) OverlapNoteImageTransition();
 	return barriers;
 }
 

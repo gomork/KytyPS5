@@ -78,6 +78,12 @@ void OverlapNoteCopy(uint64_t vaddr, uint64_t size, bool write);   // copied by 
 void OverlapNoteAnywhere(bool write);
 void OverlapNoteReadsEverything();
 void OverlapNoteImmediateLabel();
+// The image heap: its users sample images that are not transited per use, through index tables the
+// emulator updates in place. A user follows the other queue's table updates and image transitions; an
+// update follows its users and updates; a transition follows its users.
+void OverlapNoteHeapUse();
+void OverlapNoteHeapUpdate();
+void OverlapNoteImageTransition();
 void OverlapNoteImage(std::array<uint64_t, 2>& last_use);
 void OverlapNoteShared(const char* what);
 void OverlapSizing(uint64_t tick, uint64_t done);
@@ -87,7 +93,7 @@ void OverlapSizing(uint64_t tick, uint64_t done);
 // the tick of the graphics queue the open compute-queue buffer has to wait for. `newest` is the
 // graphics queue's newest unfinished buffer, which is also the answer whenever the buffer holds an
 // undeclared recorder or a shared resource, and for the first seconds after the switch appears.
-[[nodiscard]] uint64_t OverlapDependency(uint64_t newest);
+[[nodiscard]] uint64_t OverlapDependency(int lane, uint64_t newest);
 // While alive, taking the command buffer's handle does not end its "plain work only" state: for
 // buffer uploads.
 class CommandBufferPlainScope {
