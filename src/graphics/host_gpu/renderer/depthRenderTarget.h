@@ -61,6 +61,28 @@ inline vk::ImageAspectFlags DepthReadableAspects(vk::ImageLayout layout) {
 	}
 }
 
+// The layout that leaves writable every aspect the draw does not sample. A draw that only tests
+// depth can use a writable layout as well as a read-only one; choosing the layout by what each
+// draw writes made consecutive draws with different depth/stencil write enables transition the
+// attachment and restart the render pass (Wolverine: ~140 times a frame on the main depth buffer).
+inline vk::ImageLayout depth_attachment_layout_stable(const RenderDepthInfo& depth, vk::ImageAspectFlags sampled) {
+	const auto available     = ImageAspectMask(depth.desc.view_info.format);
+	const bool has_depth     = static_cast<bool>(available & vk::ImageAspectFlagBits::eDepth);
+	const bool has_stencil   = static_cast<bool>(available & vk::ImageAspectFlagBits::eStencil);
+	const bool depth_write   = !static_cast<bool>(sampled & vk::ImageAspectFlagBits::eDepth);
+	const bool stencil_write = !static_cast<bool>(sampled & vk::ImageAspectFlagBits::eStencil);
+	if (!has_stencil) {
+		return depth_write ? vk::ImageLayout::eDepthAttachmentOptimal : vk::ImageLayout::eDepthReadOnlyOptimal;
+	}
+	if (!has_depth) {
+		return stencil_write ? vk::ImageLayout::eStencilAttachmentOptimal : vk::ImageLayout::eStencilReadOnlyOptimal;
+	}
+	if (depth_write && stencil_write) return vk::ImageLayout::eDepthStencilAttachmentOptimal;
+	if (depth_write) return vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal;
+	if (stencil_write) return vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal;
+	return vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+}
+
 inline vk::ImageLayout depth_attachment_layout(const RenderDepthInfo& depth) {
 	const auto available     = ImageAspectMask(depth.desc.view_info.format);
 	const auto writes        = depth.AttachmentWriteAspects();

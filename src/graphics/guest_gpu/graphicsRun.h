@@ -74,6 +74,9 @@ private:
 	[[nodiscard]] bool SubmissionReady(Submission& submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
+	// [diag] One frame per guest queue on the stack, so a sampling profile can be split by queue.
+	static bool       ProcessGraphicsQueue(GuestGpu* gpu, Submission& submission);
+	static bool       ProcessComputeQueue(GuestGpu* gpu, Submission& submission);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 

@@ -12,6 +12,13 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <intrin.h>
+#include <map>
+#include <string>
+#include <vector>
+#include <algorithm>
 #include <bit>
 #include <cstring>
 namespace Libs::Graphics {
@@ -41,11 +48,52 @@ void CommandBuffer::End() const {
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 
+namespace {
+// [diag] Render passes: how many are begun for how many requests (one per draw), and who ended the
+// open one (the caller of EndRendering, or a different render state at the next draw).
+struct DiagRenderPasses {
+	uint64_t                            requests = 0, begins = 0, state_changes = 0, clears = 0;
+	std::map<void*, uint64_t>           enders;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+DiagRenderPasses g_diag_passes;
+bool             g_diag_end_by_state = false;
+} // namespace
+std::string DiagSymbolName(void* address); // [diag] bufferCache.cpp
+int         DiagCurrentGuestQueue();       // [diag] graphicsRun.cpp
+
+uint64_t g_render_pass_ends = 0;
+
 void CommandBuffer::BeginRendering(const RenderState& state) const {
+	const bool gpu_thread = DiagCurrentGuestQueue() >= 0;
+	if (gpu_thread) g_diag_passes.requests++;
 	if (m_rendering && m_render_state == state) {
 		return;
 	}
+	if (gpu_thread) {
+		auto& d = g_diag_passes;
+		d.begins++;
+		if (m_rendering) d.state_changes++;
+		if (state.depth_stencil_attachment.depth_clear || state.depth_stencil_attachment.stencil_clear) d.clears++;
+		if (const auto now = std::chrono::steady_clock::now(); now - d.last > std::chrono::seconds(2)) {
+			std::vector<std::pair<uint64_t, void*>> top;
+			for (const auto& [address, count]: d.enders) top.emplace_back(count, address);
+			std::sort(top.begin(), top.end(), std::greater<>());
+			std::string text;
+			for (size_t i = 0; i < top.size() && i < 12u; ++i)
+				text += " [" + std::to_string(top[i].first) + "x " + DiagSymbolName(top[i].second).substr(0, 70) + "]";
+			std::fprintf(stderr, "[diag] render passes 2s: %llu begun for %llu draw requests (%llu with a clear); ended by a "
+			             "different render state %llu times, otherwise by:%s\n",
+			             static_cast<unsigned long long>(d.begins), static_cast<unsigned long long>(d.requests),
+			             static_cast<unsigned long long>(d.clears), static_cast<unsigned long long>(d.state_changes), text.c_str());
+			d.requests = d.begins = d.state_changes = d.clears = 0;
+			d.enders.clear();
+			d.last = now;
+		}
+	}
+	g_diag_end_by_state = true;
 	EndRendering();
+	g_diag_end_by_state = false;
 	// Compute dispatches still without their closing barrier get it before the render pass; and a
 	// command buffer with a render pass is not one of plain compute work.
 	if (g_compute_batch_close_due | g_cb_plain_watch) CommandBufferHook(m_buffer);
@@ -95,6 +143,8 @@ void CommandBuffer::EndRendering() const {
 	if (!m_rendering) {
 		return;
 	}
+	if (!g_diag_end_by_state && DiagCurrentGuestQueue() >= 0) g_diag_passes.enders[_ReturnAddress()]++;
+	g_render_pass_ends++;
 	Handle().endRendering();
 	m_rendering = false;
 }

@@ -17,6 +17,23 @@
 #include <fmt/format.h>
 #include <xxhash.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <fmt/format.h>
+
+#include "common/diagSwitch.h"
+#include "graphics/host_gpu/renderer/render.h"
+
+#include <filesystem>
+
+namespace Libs::Graphics { int DiagCurrentGuestQueue(); }
+
 namespace Libs::Graphics {
 
 namespace {
@@ -223,8 +240,98 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	}
 	const auto barriers =
 	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	const bool same_pass = m_pass_serial == g_render_pass_ends;
+	m_pass_serial        = g_render_pass_ends;
 	if (barriers.empty()) {
 		return;
+	}
+	// A storage image written by consecutive draws of one render pass (OPT-IN for now: file
+	// C:/Dev/kyty_storagepass_on). Its layout and access do not change; the barrier came from the
+	// rule that a written image gets one before every further use, and it ended the render pass
+	// before each such draw (Wolverine: two full-screen R32G32 images, ~190 pass restarts and ~800
+	// barriers a frame). The console puts nothing between those draws either. It is left out when
+	// a pass is open and no pass has ended since this image's state was last checked: then only
+	// draws of this pass were recorded in between, and every other use of the image (a dispatch,
+	// a copy, an upload, an attachment bind) comes through here or ends the pass.
+	static uint64_t diag_skipped = 0;
+	{
+		static int64_t checked = 0;
+		static bool    on      = false;
+		if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+			checked = now;
+			on      = std::filesystem::exists("C:/Dev/kyty_storagepass_on");
+		}
+		if (on && same_pass && DiagCurrentGuestQueue() >= 0 && m_scheduler.Current().Rendering()) {
+			bool repeat_only = true;
+			for (const auto& barrier: barriers) {
+				if (barrier.oldLayout != barrier.newLayout || barrier.srcAccessMask != barrier.dstAccessMask) {
+					repeat_only = false;
+					break;
+				}
+			}
+			if (repeat_only) {
+				diag_skipped++;
+				return;
+			}
+		}
+	}
+	// [diag] Which transitions there are (each ends the open render pass): image kind, layouts, accesses.
+	// Costly (a formatted key per transition): only with the file C:/Dev/kyty_diag_transitions.
+	static int64_t diag_checked = 0;
+	static bool    diag_kinds   = false;
+	if (const auto now = Common::CoarseNowNs(); now - diag_checked > 2'000'000'000ll) {
+		diag_checked = now;
+		diag_kinds   = std::filesystem::exists("C:/Dev/kyty_diag_transitions");
+	}
+	if (!diag_kinds && DiagCurrentGuestQueue() >= 0) {
+		static uint64_t total = 0, in_pass = 0;
+		static auto     last  = std::chrono::steady_clock::now();
+		total++;
+		if (m_scheduler.Current().Rendering()) in_pass++;
+		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+			std::fprintf(stderr, "[diag] image transitions 2s: %llu, %llu of them ended an open render pass, %llu repeated "
+			             "storage barriers left out inside a pass\n", static_cast<unsigned long long>(total),
+			             static_cast<unsigned long long>(in_pass), static_cast<unsigned long long>(diag_skipped));
+			total = in_pass = diag_skipped = 0;
+			last = now;
+		}
+	}
+	if (diag_kinds && DiagCurrentGuestQueue() >= 0) {
+		struct Kind {
+			uint64_t          count = 0, in_pass = 0;
+			std::set<VkImage> images;
+		};
+		static std::map<std::string, Kind> kinds;
+		static auto                                                          last = std::chrono::steady_clock::now();
+		const auto& b = barriers.front();
+		auto& entry = kinds[fmt::format("{} {}x{} L{} mips{} {}->{} access {:x}->{:x}{}", vk::to_string(info.pixel_format),
+		                                info.extent.width, info.extent.height, info.resources.layers, info.resources.levels,
+		                                vk::to_string(b.oldLayout), vk::to_string(b.newLayout),
+		                                static_cast<uint64_t>(static_cast<VkAccessFlags2>(b.srcAccessMask)),
+		                                static_cast<uint64_t>(static_cast<VkAccessFlags2>(b.dstAccessMask)),
+		                                range ? " part" : "")];
+		entry.count++;
+		if (m_scheduler.Current().Rendering()) entry.in_pass++;
+		entry.images.insert(static_cast<VkImage>(backing.image));
+		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+			std::vector<std::pair<uint64_t, std::string>> top;
+			uint64_t                                      total = 0, total_in_pass = 0;
+			for (const auto& [text, e]: kinds) {
+				top.emplace_back(e.in_pass, fmt::format("of {}: {} ({} images)", e.count, text, e.images.size()));
+				total += e.count;
+				total_in_pass += e.in_pass;
+			}
+			std::sort(top.begin(), top.end(), std::greater<>());
+			std::string text;
+			for (size_t i = 0; i < top.size() && i < 14u; ++i) text += fmt::format(" [{}x {}]", top[i].first, top[i].second);
+			std::fprintf(stderr, "[diag] image transitions 2s: %llu in %zu kinds, %llu of them ended an open render pass, "
+			             "%llu repeated storage barriers left out inside a pass; by passes ended:%s\n",
+			             static_cast<unsigned long long>(total), kinds.size(), static_cast<unsigned long long>(total_in_pass),
+			             static_cast<unsigned long long>(diag_skipped), text.c_str());
+			diag_skipped = 0;
+			kinds.clear();
+			last = now;
+		}
 	}
 	m_scheduler.EndRendering();
 	vk::DependencyInfo dependency {};

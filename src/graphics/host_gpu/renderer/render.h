@@ -105,6 +105,7 @@ bool        ComputeBatchPending();
 // buffer being recorded holds nothing but batched compute dispatches and buffer uploads; any other
 // recorder taking the handle clears it.
 extern bool g_cb_plain_watch;
+extern uint64_t g_render_pass_ends; // render passes ended so far (GPU thread)
 void        CommandBufferHook(vk::CommandBuffer buffer);
 // [diag] What is being processed (a guest packet's opcode, and a note set by some paths), for the
 // count of what first puts other work into a compute command buffer.
@@ -131,6 +132,7 @@ public:
 	// Whether anything took the handle since the buffer was begun: every recorder goes through
 	// Handle(), so a buffer nobody asked for holds no work.
 	[[nodiscard]] bool Recorded() const noexcept { return m_recorded; }
+	[[nodiscard]] bool Rendering() const noexcept { return m_rendering; } // a render pass is open
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }

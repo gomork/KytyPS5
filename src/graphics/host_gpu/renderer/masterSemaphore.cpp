@@ -60,6 +60,8 @@ void DiagAddGpuThreadWait(uint64_t ns); // commandScheduler.cpp
 void DiagDumpSubmits();                 // [diag] commandScheduler.cpp: the last submissions and their queues
 bool DiagGuestQueueOtherReady();                             // [diag] graphicsRun.cpp
 void DiagNoteGuestQueueWait(uint64_t ns, bool other_ready); // [diag] graphicsRun.cpp
+uint64_t DiagHostClock();                                            // [diag] commandScheduler.cpp
+void     DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end); // [diag] commandScheduler.cpp
 
 void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
@@ -80,6 +82,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	g_master_waiting.fetch_add(1, std::memory_order_relaxed);
 	const bool diag_other_ready = DiagGuestQueueOtherReady();
 	const auto diag_start = std::chrono::steady_clock::now();
+	const auto diag_host  = DiagHostClock();
 	auto result = vk::Result::eTimeout;
 	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) {
 		constexpr uint64_t Slice = 20'000; // ns
@@ -106,6 +109,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - diag_start).count());
 	DiagAddGpuThreadWait(diag_ns);
 	DiagNoteGuestQueueWait(diag_ns, diag_other_ready);
+	DiagNoteTickWait(tick, diag_host, DiagHostClock());
 	if (result == vk::Result::eErrorDeviceLost) {
 		DiagReportDeviceFault(m_graphics);
 		EXIT("GPU wait failed: ErrorDeviceLost, tick=%llu\n", static_cast<unsigned long long>(tick));

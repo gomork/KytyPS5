@@ -67,6 +67,21 @@ struct DiagFrame {
 	std::array<double, 3>      owner_busy_ms {};
 	std::array<double, 3>      owner_own_ms {}; // begin to end of each buffer, overlap not removed
 	std::array<uint64_t, 3>    owner_buffers {};
+	// [diag] Anatomy of the GPU thread's waits. Per buffer: its host tick and the host clock at its
+	// submission; when its stamps arrive, its begin and end on the host clock (10 ns units, through
+	// the shader clock offset). Per wait: the tick waited for, and the host clock around the wait.
+	std::array<uint64_t, Slots> tick {}, submit_host {}; // tick: 0 not assigned yet, UINT64_MAX none (another thread's)
+	std::array<const MasterSemaphore*, Slots> master {};
+	struct TickTimes {
+		uint64_t tick = 0, submit = 0, begin = 0, end = 0;
+	};
+	std::array<TickTimes, 8192> tick_times {};
+	struct TickWait {
+		uint64_t tick = 0, begin = 0, end = 0;
+	};
+	std::vector<TickWait> waits;
+	int                   last_slot = -1; // the slot of the buffer DiagFrameEnd just closed
+	uint64_t              diag_ticks_noted = 0, diag_stamps_placed = 0;
 };
 std::mutex            g_frame_mutex;
 DiagFrame*            g_frame         = nullptr;
@@ -89,11 +104,24 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 		const auto result = f.device.getQueryPoolResults(f.pool, slot * 2u, 2u, sizeof(data), data.data(),
 		                                                 2u * sizeof(uint64_t),
 		                                                 vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
-		const bool ready = (result == vk::Result::eSuccess || result == vk::Result::eNotReady) && data[1] != 0u &&
-		                   data[3] != 0u;
-		if (!ready && !all) break;
+		bool ready = (result == vk::Result::eSuccess || result == vk::Result::eNotReady) && data[1] != 0u && data[3] != 0u;
+		// The stamps are this buffer's only once it has run: until its reset command executes, the
+		// slot still reports the stamps of the buffer that used it before (available at once, and
+		// wrong: every per-buffer attribution before 2026-12-20 18:15 paired a buffer's owner with
+		// the times of the buffer 4096 submissions earlier). So a slot is read when its host tick is
+		// done. Buffers of other threads have no tick here and are left out.
+		const auto tick = f.tick[slot];
+		if (tick == 0u && !all) break; // closed, its tick is being assigned
+		const bool done = tick != 0u && tick != UINT64_MAX && f.master[slot] != nullptr &&
+		                  f.master[slot]->KnownGpuTick() >= tick;
+		if (tick != UINT64_MAX && !done && !all) break;
+		if (done && !ready && !all) break; // done, results arrive in a moment
+		ready = ready && done;
 		f.pending.pop_front();
-		if (!ready || data[2] < data[0]) continue;
+		if (!ready || data[2] < data[0]) {
+			f.tick[slot] = 0;
+			continue;
+		}
 		const auto begin = std::max(data[0], f.last_end);
 		if (data[2] > begin) f.busy_ms += static_cast<double>(data[2] - begin) * f.period_ns / 1e6;
 		const auto owner = f.owner[slot] < 3u ? f.owner[slot] : uint8_t {2};
@@ -115,6 +143,16 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 			}
 		}
 		f.owner_buffers[owner]++;
+		{
+			const double ticks  = f.period_ns / 10.0; // 10 ns units per timestamp count
+			const auto   offset = Sync::ShaderClockOffset();
+			f.tick_times[f.tick[slot] % f.tick_times.size()] = {
+			    f.tick[slot], f.submit_host[slot],
+			    static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>(data[0]) * ticks) + offset),
+			    static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>(data[2]) * ticks) + offset)};
+			f.tick[slot] = 0;
+			f.diag_stamps_placed++;
+		}
 		f.max_buffer_ms = std::max(f.max_buffer_ms, static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6);
 		f.last_end      = std::max(f.last_end, data[2]);
 		f.buffers++;
@@ -322,6 +360,8 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 	f.owner[it->second] = queue == 0 ? uint8_t {0} : queue > 0 ? uint8_t {1} : uint8_t {2};
 	f.other_work[it->second] = g_is_gpu_thread ? CommandBufferOtherWork() : UINT32_MAX;
 	f.pending.push_back(it->second);
+	f.last_slot            = g_is_gpu_thread ? static_cast<int>(it->second) : -1;
+	f.tick[it->second]     = g_is_gpu_thread ? uint64_t {0} : UINT64_MAX;
 	f.open.erase(it);
 	f.submits++;
 	DiagFrameCollect(f, false);
@@ -343,6 +383,48 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 	             static_cast<unsigned long long>(f.owner_buffers[1]), f.owner_busy_ms[2] / seconds,
 	             static_cast<unsigned long long>(f.owner_buffers[2]), f.owner_own_ms[0] / seconds, f.owner_own_ms[1] / seconds,
 	             f.owner_own_ms[2] / seconds);
+	// [diag] Where the waits' time went. Each wait is for one tick: until the GPU began that tick's
+	// buffer it was working on what was queued in front; then the buffer itself; then the time from
+	// its end stamp until the wait returned.
+	{
+		double                in_front = 0.0, own = 0.0, after = 0.0, total = 0.0, before_submit = 0.0;
+		uint64_t              matched = 0, missing = 0;
+		std::vector<double>   afters;
+		std::vector<DiagFrame::TickWait> keep;
+		for (const auto& w: f.waits) {
+			const auto& t = f.tick_times[w.tick % f.tick_times.size()];
+			if (t.tick != w.tick) {
+				// its stamps have not arrived yet (keep recent ones for the next report)
+				if (keep.size() < 512u && f.waits.size() - static_cast<size_t>(&w - f.waits.data()) < 512u) keep.push_back(w);
+				else missing++;
+				continue;
+			}
+			matched++;
+			const auto ms = [](uint64_t a, uint64_t b) { return a > b ? static_cast<double>(a - b) / 1e5 : 0.0; };
+			total += ms(w.end, w.begin);
+			in_front += ms(std::min(t.begin, w.end), w.begin);
+			own += ms(std::min(t.end, w.end), std::max(t.begin, w.begin));
+			after += ms(w.end, std::max(t.end, w.begin));
+			afters.push_back(ms(w.end, t.end) * 1000.0 - (t.end > w.end ? static_cast<double>(t.end - w.end) / 100.0 : 0.0));
+			before_submit += ms(w.begin, t.submit);
+		}
+		std::fprintf(stderr, "[diag] wait anatomy counts: %zu waits noted, %llu matched, %llu dropped, %zu kept; ticks noted %llu, "
+		             "stamps placed %llu\n", f.waits.size(), static_cast<unsigned long long>(matched),
+		             static_cast<unsigned long long>(missing), keep.size(), static_cast<unsigned long long>(f.diag_ticks_noted),
+		             static_cast<unsigned long long>(f.diag_stamps_placed));
+		f.diag_ticks_noted = f.diag_stamps_placed = 0;
+		f.waits = std::move(keep);
+		if (matched != 0u) {
+			std::sort(afters.begin(), afters.end());
+			std::fprintf(stderr,
+			             "[diag] wait anatomy 2s: %llu waits, %.0f ms/s: GPU on work queued in front %.0f, on the awaited buffer %.0f, "
+			             "from its end stamp to the wait's return %.0f ms/s (per wait: median %.0f us, 90%% %.0f us, max %.0f us); "
+			             "%llu waits without stamps\n",
+			             static_cast<unsigned long long>(matched), total / seconds, in_front / seconds, own / seconds,
+			             after / seconds, afters[afters.size() / 2], afters[afters.size() * 9 / 10], afters.back(),
+			             static_cast<unsigned long long>(missing));
+		}
+	}
 	if (!f.busy_by_other_work.empty()) {
 		std::vector<std::pair<double, uint32_t>> kinds;
 		for (const auto& [mask, entry]: f.busy_by_other_work) kinds.emplace_back(entry.first, mask);
@@ -897,6 +979,29 @@ void DiagDumpSubmits() {
 	std::fprintf(stderr, "\n");
 }
 
+// [diag] The buffer DiagFrameEnd just closed gets its host tick and submission time.
+static void DiagFrameNoteTick(uint64_t tick, const MasterSemaphore& master) {
+	if (!DiagFrameOn()) return;
+	std::lock_guard lock(g_frame_mutex);
+	if (g_frame == nullptr || g_frame->last_slot < 0) return;
+	const auto slot             = static_cast<uint32_t>(g_frame->last_slot);
+	g_frame->tick[slot]         = tick;
+	g_frame->master[slot]       = &master;
+	g_frame->submit_host[slot]  = Sync::ReadHostReferenceClock();
+	g_frame->diag_ticks_noted++;
+	g_frame->last_slot          = -1;
+}
+// [diag] A wait of the GPU thread for a host tick, on the host clock (MasterSemaphore::Wait).
+uint64_t DiagHostClock() {
+	return Sync::ReadHostReferenceClock();
+}
+void DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end) {
+	if (!g_is_gpu_thread || !DiagFrameOn()) return;
+	std::lock_guard lock(g_frame_mutex);
+	if (g_frame == nullptr || g_frame->waits.size() > 8192u) return;
+	g_frame->waits.push_back({tick, begin, end});
+}
+
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 	// A batch of compute dispatches ends with its command buffer.
@@ -948,6 +1053,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
 		tick = m_master.NextTick();
+		if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
 		submit.AddSignal(m_master.Handle(), tick);
 		if (to_compute != last_on_compute && tick > 1u) {
 			// After the previous buffer, which ran on the other queue.

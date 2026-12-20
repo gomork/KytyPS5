@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/diagSwitch.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -31,6 +32,7 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
+#include <filesystem>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -520,6 +522,19 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			}
 		}
 		auto layout = depth_attachment_layout(depth);
+		// Stable layout (OPT-IN for now: file C:/Dev/kyty_depthlayout_on): writable unless sampled.
+		// A draw that writes an aspect it samples keeps the feedback path below.
+		{
+			static int64_t checked = 0;
+			static bool    on      = false;
+			if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+				checked = now;
+				on      = std::filesystem::exists("C:/Dev/kyty_depthlayout_on");
+			}
+			if (on && !(sampled_aspects & ~DepthReadableAspects(layout))) {
+				layout = depth_attachment_layout_stable(depth, sampled_aspects);
+			}
+		}
 		if (sampled_aspects & ~DepthReadableAspects(layout)) {
 			layout = m_context.GetGraphics().attachment_feedback_loop_enabled
 			             ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT

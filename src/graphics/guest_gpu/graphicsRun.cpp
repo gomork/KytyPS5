@@ -827,7 +827,8 @@ void GuestGpu::ThreadRun(void* data) {
 			g_trace_wait_ns        = 0;
 			g_trace_block_kind     = 0;
 			g_trace_block_addr     = 0;
-			const bool done        = gpu->Process(submission);
+			const bool done        = submission.queue_id == 0 ? ProcessGraphicsQueue(gpu, submission)
+			                                                  : ProcessComputeQueue(gpu, submission);
 			if (TraceOn())
 				TraceLine(fmt::format("S {} {} {} {} {} {} {} {} {} {:x}", submission.diag_id, submission.queue_id,
 				                      static_cast<int>(submission.type), submission.diag_enqueue_ns, trace_start, TraceNs(),
@@ -992,6 +993,16 @@ struct DiagQueueCpuScope {
 	uint64_t                              m_cycles;
 };
 } // namespace
+
+// [diag] Not inlined and not tail calls: each stays on the stack as its queue's frame.
+__declspec(noinline) bool GuestGpu::ProcessGraphicsQueue(GuestGpu* gpu, Submission& submission) {
+	volatile bool done = gpu->Process(submission);
+	return done;
+}
+__declspec(noinline) bool GuestGpu::ProcessComputeQueue(GuestGpu* gpu, Submission& submission) {
+	volatile bool done = gpu->Process(submission);
+	return done;
+}
 
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);

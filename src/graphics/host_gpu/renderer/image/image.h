@@ -174,6 +174,9 @@ private:
 
 	GraphicContext&   m_graphics;
 	CommandScheduler& m_scheduler;
+	// The count of ended render passes when this image's state was last checked (Transit): equal to
+	// the current count while a pass is open means only draws of that pass were recorded since.
+	uint64_t m_pass_serial = UINT64_MAX;
 	uint64_t          m_maybe_cpu_hash  = 0;
 	bool              m_cpu_dirty       = false;
 	bool              m_maybe_cpu_dirty = false;
