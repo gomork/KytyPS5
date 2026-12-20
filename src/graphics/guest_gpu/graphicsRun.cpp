@@ -300,8 +300,12 @@ void CommandProcessor::BufferInit() {
 	GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx);
 }
 
+void DiagEmptyFlushes(); // commandScheduler.cpp
+
 void CommandProcessor::BufferFlush() {
-	GetScheduler().Flush();
+	// The end of a guest submission. A command buffer that recorded nothing is not submitted.
+	GetScheduler().FlushIfRecorded();
+	DiagEmptyFlushes();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
 	m_renderer.GetOcclusionQueries().Publish();
 }
@@ -864,9 +868,66 @@ void DiagNoteGuestQueueWait(uint64_t ns, bool other_ready) {
 	}
 }
 
+uint64_t DiagThreadCycles(); // [diag] bufferCache.cpp: cycles the calling thread has run
+uint64_t DiagCycleCounter(); // [diag] bufferCache.cpp: the cycle counter now
+
+namespace {
+// [diag] The GPU thread's time by guest queue: wall time inside Process() and the CPU time the thread
+// actually ran in it (thread cycle counter, so waits and preemption do not count). The rest of the
+// interval is the thread outside Process(): commands sent to it, deferred operations, idle.
+struct DiagQueueCpu {
+	struct Entry {
+		uint64_t wall_ns = 0, cycles = 0, calls = 0;
+	};
+	std::array<Entry, 3>                  queues {}; // graphics, compute, other
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	uint64_t                              last_tsc = 0, last_thread_cycles = 0;
+};
+DiagQueueCpu g_diag_queue_cpu;
+
+struct DiagQueueCpuScope {
+	explicit DiagQueueCpuScope(uint32_t queue)
+	    : m_queue(queue == 0u ? 0u : 1u), m_begin(std::chrono::steady_clock::now()), m_cycles(DiagThreadCycles()) {}
+	~DiagQueueCpuScope() {
+		auto&      d   = g_diag_queue_cpu;
+		const auto now = std::chrono::steady_clock::now();
+		auto&      e   = d.queues[m_queue];
+		e.wall_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_begin).count());
+		const auto thread_cycles = DiagThreadCycles();
+		e.cycles += thread_cycles - m_cycles;
+		e.calls++;
+		if (now - d.last < std::chrono::seconds(2)) return;
+		const auto tsc     = DiagCycleCounter();
+		const auto wall_ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - d.last).count());
+		if (d.last_tsc != 0u && tsc > d.last_tsc) {
+			const double cycles_per_ms = static_cast<double>(tsc - d.last_tsc) / (wall_ns / 1e6);
+			const double seconds       = wall_ns / 1e9;
+			const double thread_ms     = static_cast<double>(thread_cycles - d.last_thread_cycles) / cycles_per_ms;
+			const double in_process_ms = static_cast<double>(d.queues[0].cycles + d.queues[1].cycles) / cycles_per_ms;
+			std::fprintf(stderr,
+			             "[diag] gpu thread by guest queue 2s (ms/s): graphics %.0f on the CPU of %.0f in its submissions (%llu); "
+			             "compute %.0f on the CPU of %.0f (%llu); outside submissions %.0f on the CPU; thread total %.0f on the CPU\n",
+			             static_cast<double>(d.queues[0].cycles) / cycles_per_ms / seconds,
+			             static_cast<double>(d.queues[0].wall_ns) / 1e6 / seconds, static_cast<unsigned long long>(d.queues[0].calls),
+			             static_cast<double>(d.queues[1].cycles) / cycles_per_ms / seconds,
+			             static_cast<double>(d.queues[1].wall_ns) / 1e6 / seconds, static_cast<unsigned long long>(d.queues[1].calls),
+			             (thread_ms - in_process_ms) / seconds, thread_ms / seconds);
+		}
+		d.queues             = {};
+		d.last               = now;
+		d.last_tsc           = tsc;
+		d.last_thread_cycles = thread_cycles;
+	}
+	uint32_t                              m_queue;
+	std::chrono::steady_clock::time_point m_begin;
+	uint64_t                              m_cycles;
+};
+} // namespace
+
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
 	g_diag_current_queue.store(static_cast<int>(submission.queue_id), std::memory_order_relaxed);
+	const DiagQueueCpuScope diag_queue_cpu(submission.queue_id);
 	{
 		static std::array<uint64_t, 8> counts {};
 		static auto                    last = std::chrono::steady_clock::now();
@@ -1177,6 +1238,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		g_diag_cb_opcode = opcode;
 		g_diag_cb_op     = "";
+		CommandBufferNotePacket(opcode);
 		if (Common::DiagTimingOn()) {
 			// [diag] What the guest issues between two compute dispatches: the packets (and event types)
 			// since the last dispatch, by how often each combination occurs, per 2 s.
@@ -1628,7 +1690,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			const auto     lazy   = buffers.RecordLazyScan();        // 0 unless lazy protection is on
 			const auto     serial = ++g_queued_label_serial;
 			g_queued_labels[vaddr] = {value, size, serial};
-			GetScheduler().DeferPriorityOperation(
+			GetScheduler().DeferLabelOperation(
 			    [&renderer = m_renderer, batch, collect, lazy, vaddr, size, value, data_sel, serial, interrupt,
 			     event_id = m_interrupt_event_id, interrupt_context_id] {
 				    auto& gpu = renderer.GetGpu();
@@ -1691,7 +1753,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (interrupt) {
 		if (const auto lazy = data_sel == 0 ? m_renderer.GetBufferCache().RecordLazyScan() : 0; lazy != 0) {
 			// Lazy protection: the pages the work wrote are protected before the interrupt.
-			GetScheduler().DeferPriorityOperation(
+			GetScheduler().DeferLabelOperation(
 			    [&renderer = m_renderer, lazy, event_id = m_interrupt_event_id, interrupt_context_id] {
 				    auto& gpu = renderer.GetGpu();
 				    if (gpu.IsStopping()) return;
@@ -1702,7 +1764,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			    });
 			return;
 		}
-		GetScheduler().DeferPriorityOperation(
+		GetScheduler().DeferLabelOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
 		    });

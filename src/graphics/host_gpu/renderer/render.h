@@ -110,6 +110,7 @@ void        CommandBufferHook(vk::CommandBuffer buffer);
 // count of what first puts other work into a compute command buffer.
 extern uint32_t    g_diag_cb_opcode;
 extern const char* g_diag_cb_op;
+void               CommandBufferNotePacket(uint32_t opcode); // [diag] a guest packet is processed
 
 class CommandBuffer {
 public:
@@ -123,9 +124,13 @@ public:
 	void EndRendering() const;
 
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept {
+		m_recorded = true;
 		if (g_compute_batch_close_due | g_cb_plain_watch) [[unlikely]] CommandBufferHook(m_buffer);
 		return m_buffer;
 	}
+	// Whether anything took the handle since the buffer was begun: every recorder goes through
+	// Handle(), so a buffer nobody asked for holds no work.
+	[[nodiscard]] bool Recorded() const noexcept { return m_recorded; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -146,6 +151,7 @@ private:
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
+	mutable bool        m_recorded = false;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
 	HW::Context*        m_registers   = nullptr;

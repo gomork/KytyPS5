@@ -315,6 +315,30 @@ struct DiagDownloads {
 } g_diag_downloads;
 } // namespace
 
+// [diag] For diagnostics elsewhere (this file has the Windows headers): the cycles the calling
+// thread has run, and the cycle counter now.
+uint64_t DiagThreadCycles() {
+#ifdef _WIN32
+	ULONG64 cycles = 0;
+	QueryThreadCycleTime(GetCurrentThread(), &cycles);
+	return cycles;
+#else
+	return 0;
+#endif
+}
+uint64_t DiagCycleCounter() {
+#ifdef _WIN32
+	return static_cast<uint64_t>(__rdtsc());
+#else
+	return 0;
+#endif
+}
+
+// [diag] For diagnostics elsewhere: the function an address lies in.
+std::string DiagSymbolName(void* address) {
+	return DiagSymbol(address);
+}
+
 namespace {
 // Marks of written ranges over 1 MB: a per-page entry would cost a map insert per 4 KB page
 // for every dispatch (a 2.8 GB binding is 700k pages).

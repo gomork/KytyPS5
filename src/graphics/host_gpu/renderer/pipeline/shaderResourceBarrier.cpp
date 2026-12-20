@@ -8,8 +8,12 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <bit>
 #include <deque>
+#include <intrin.h>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -128,7 +132,10 @@ bool g_cb_plain_watch          = false;
 uint32_t    g_diag_cb_opcode   = 0;
 const char* g_diag_cb_op       = "";
 
-int DiagCurrentGuestQueue(); // graphicsRun.cpp
+int         DiagCurrentGuestQueue();        // graphicsRun.cpp
+std::string DiagSymbolName(void* address); // [diag] bufferCache.cpp
+static std::map<std::pair<uint32_t, void*>, uint64_t> g_diag_recorders;
+static std::unordered_map<std::string, uint64_t>      g_diag_empty_kinds;
 
 namespace {
 // What the command buffer being recorded holds (second host queue, stage 2 bookkeeping).
@@ -137,6 +144,8 @@ struct CommandBufferContent {
 	uint32_t                   first_opcode   = 0;    // [diag] what first recorded other work
 	const char*                first_op       = "";
 	uint32_t                   reasons        = 0;    // [diag] every kind of other work (see ReasonBit)
+	std::array<uint64_t, 4>    packets {};            // [diag] guest packet opcodes processed while it was open
+	uint32_t                   plain_scopes   = 0;    // [diag] uploads and closing barriers recorded
 	bool                       reads_anything = false;
 	uint32_t                   dispatches     = 0;
 	std::vector<ComputeAccess> accesses;
@@ -192,14 +201,43 @@ void CommandBufferHook(vk::CommandBuffer buffer) {
 			g_cb.first_op     = g_diag_cb_op;
 		}
 		g_cb.plain = false;
-		g_cb.reasons |= ReasonBit();
+		const auto bit = ReasonBit();
+		// [diag] Who records it: the caller of the handle, per kind, the first time in a buffer.
+		if ((g_cb.reasons & bit) == 0u && ReasonsWanted()) g_diag_recorders[{bit, _ReturnAddress()}]++;
+		g_cb.reasons |= bit;
 		g_cb_plain_watch = ReasonsWanted();
 	}
+}
+
+void CommandBufferNotePacket(uint32_t opcode) {
+	g_cb.packets[(opcode >> 6u) & 3u] |= uint64_t {1} << (opcode & 63u);
+}
+
+uint32_t CommandBufferOtherWork() {
+	if (!ReasonsWanted()) return UINT32_MAX;
+	// [diag] Buffers with no dispatch and no other recorder: what was processed while they were open.
+	if (g_cb.reasons == 0u && g_cb.dispatches == 0u && DiagCurrentGuestQueue() > 0) {
+		std::string packets;
+		for (uint32_t opcode = 0; opcode < 256u; ++opcode)
+			if ((g_cb.packets[opcode >> 6u] >> (opcode & 63u)) & 1u) packets += fmt::format("{:02x} ", opcode);
+		g_diag_empty_kinds[fmt::format("{}/ {} uploads or barriers", packets, std::min(g_cb.plain_scopes, 3u))]++;
+	}
+	// Bit 30: it holds batched dispatches at all.
+	return g_cb.reasons | (g_cb.dispatches != 0u ? 1u << 30u : 0u);
+}
+
+std::string CommandBufferOtherWorkNames(uint32_t kinds) {
+	std::string names = (kinds >> 30u) & 1u ? "batched dispatches" : "no batched dispatch";
+	for (uint32_t bit = 0; bit < 9u; ++bit)
+		if ((kinds >> bit) & 1u) names += std::string(" + ") + ReasonNames[bit];
+	return names;
 }
 
 void CommandBufferBegin() {
 	g_cb.plain          = true;
 	g_cb.reasons        = 0;
+	g_cb.packets        = {};
+	g_cb.plain_scopes   = 0;
 	g_cb.reads_anything = false;
 	g_cb.dispatches     = 0;
 	g_cb.accesses.clear();
@@ -208,6 +246,7 @@ void CommandBufferBegin() {
 
 CommandBufferPlainScope::CommandBufferPlainScope(): m_plain_watch(g_cb_plain_watch) {
 	g_cb_plain_watch = false;
+	g_cb.plain_scopes++;
 }
 CommandBufferPlainScope::~CommandBufferPlainScope() {
 	g_cb_plain_watch = m_plain_watch && (g_cb.plain || ReasonsWanted());
@@ -303,6 +342,23 @@ void DiagQueue2Sizing(uint64_t tick, uint64_t done) {
 			}
 			std::fprintf(stderr, "[diag] queue2 sizing: all other work per compute buffer:%s\n", all.c_str());
 			g_diag_reason_sets.clear();
+			std::vector<std::pair<uint64_t, std::pair<uint32_t, void*>>> who;
+			for (const auto& [key, count]: g_diag_recorders) who.emplace_back(count, key);
+			std::ranges::sort(who, std::greater<>());
+			std::string callers;
+			for (size_t i = 0; i < who.size() && i < 14u; ++i)
+				callers += fmt::format(" [{}x {}: {}]", who[i].first, ReasonNames[std::countr_zero(who[i].second.first)],
+				                       DiagSymbolName(who[i].second.second));
+			std::fprintf(stderr, "[diag] queue2 sizing: who records the other work:%s\n", callers.c_str());
+			g_diag_recorders.clear();
+			std::vector<std::pair<uint64_t, std::string>> empties;
+			for (const auto& [kind, count]: g_diag_empty_kinds) empties.emplace_back(count, kind);
+			std::ranges::sort(empties, std::greater<>());
+			std::string listed;
+			for (size_t i = 0; i < empties.size() && i < 10u; ++i) listed += fmt::format(" [{}x {}]", empties[i].first, empties[i].second);
+			std::fprintf(stderr, "[diag] queue2 sizing: compute buffers with no dispatch and no other recorder (packets seen):%s\n",
+			             listed.c_str());
+			g_diag_empty_kinds.clear();
 		}
 		main = compute = mixed = empty = anything = nothing_pending = independent = overlapping = skippable_ticks = mods_seen = 0;
 		last = now;

@@ -56,6 +56,12 @@ public:
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
+	// For an operation that depends only on the work recorded BEFORE it (a guest label or
+	// interrupt): while the open command buffer holds nothing, it follows the previous buffer.
+	void                      DeferLabelOperation(Common::UniqueFunction<void>&& operation);
+	// The flush at the end of a guest submission: a command buffer that holds nothing and that
+	// nothing waits for is not submitted. Returns whether it submitted.
+	bool                      FlushIfRecorded();
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
@@ -100,7 +106,8 @@ private:
 
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
-	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
+	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority, bool label = false);
+	[[nodiscard]] bool NothingRecorded() const;
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 
 	MasterSemaphore              m_master;
@@ -111,6 +118,7 @@ private:
 	DynamicState                 m_dynamic_state;
 	bool m_host_read_barrier = false;
 	bool m_last_on_compute   = false; // second host queue: where this scheduler's last command buffer went
+	bool m_ops_at_tick       = false; // an operation waits for the open command buffer's tick (under m_operation_mutex)
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;

@@ -13,6 +13,8 @@
 #include <vector>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <string>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -54,6 +56,14 @@ struct DiagFrame {
 	// [diag] The guest queue each command buffer was recorded for (0 graphics, 1 compute, 2 neither),
 	// and the busy time and buffer count by it (what a host queue per guest queue would separate).
 	std::array<uint8_t, Slots> owner {};
+	// [diag] Compute-queue buffers' busy time by the kinds of other work they hold (measure only).
+	std::array<uint32_t, Slots>                               other_work {};
+	std::unordered_map<uint32_t, std::pair<double, uint64_t>> busy_by_other_work;
+	// [diag] Buffers that record nothing (kind 0): what a submission by itself costs. Own time is
+	// begin to end stamp; "late" ones begin after the previous buffer's end (the GPU had nothing
+	// queued), with the idle gap before them.
+	double   empty_own_ms = 0.0, empty_gap_ms = 0.0, empty_early_ms = 0.0;
+	uint64_t empty_late = 0, empty_count = 0;
 	std::array<double, 3>      owner_busy_ms {};
 	std::array<double, 3>      owner_own_ms {}; // begin to end of each buffer, overlap not removed
 	std::array<uint64_t, 3>    owner_buffers {};
@@ -89,6 +99,21 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 		const auto owner = f.owner[slot] < 3u ? f.owner[slot] : uint8_t {2};
 		if (data[2] > begin) f.owner_busy_ms[owner] += static_cast<double>(data[2] - begin) * f.period_ns / 1e6;
 		f.owner_own_ms[owner] += static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6;
+		if (owner == 1u && f.other_work[slot] != UINT32_MAX) {
+			auto& entry = f.busy_by_other_work[f.other_work[slot]];
+			if (data[2] > begin) entry.first += static_cast<double>(data[2] - begin) * f.period_ns / 1e6;
+			entry.second++;
+			if (f.other_work[slot] == 0u) {
+				f.empty_count++;
+				f.empty_own_ms += static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6;
+				if (data[0] >= f.last_end) {
+					f.empty_late++;
+					f.empty_gap_ms += static_cast<double>(data[0] - f.last_end) * f.period_ns / 1e6;
+				} else {
+					f.empty_early_ms += static_cast<double>(f.last_end - data[0]) * f.period_ns / 1e6;
+				}
+			}
+		}
 		f.owner_buffers[owner]++;
 		f.max_buffer_ms = std::max(f.max_buffer_ms, static_cast<double>(data[2] - data[0]) * f.period_ns / 1e6);
 		f.last_end      = std::max(f.last_end, data[2]);
@@ -283,9 +308,19 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 	auto& f  = *g_frame;
 	auto  it = f.open.find(static_cast<VkCommandBuffer>(buffer));
 	if (it == f.open.end()) return;
-	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, f.pool, it->second * 2u + 1u);
+	// [diag] C:/Dev/kyty_endstamp_top: the end stamp without waiting for the end of the pipeline, to
+	// tell a buffer's work from the latency of the end-of-pipe stamp itself.
+	static int64_t stamp_checked = 0;
+	static bool    stamp_top     = false;
+	if (const auto now_ns = Common::CoarseNowNs(); now_ns - stamp_checked > 2'000'000'000ll) {
+		stamp_checked = now_ns;
+		stamp_top     = std::filesystem::exists("C:/Dev/kyty_endstamp_top");
+	}
+	buffer.writeTimestamp2(stamp_top ? vk::PipelineStageFlagBits2::eNone : vk::PipelineStageFlagBits2::eAllCommands, f.pool,
+	                       it->second * 2u + 1u);
 	const auto queue    = DiagCurrentGuestQueue();
 	f.owner[it->second] = queue == 0 ? uint8_t {0} : queue > 0 ? uint8_t {1} : uint8_t {2};
+	f.other_work[it->second] = g_is_gpu_thread ? CommandBufferOtherWork() : UINT32_MAX;
 	f.pending.push_back(it->second);
 	f.open.erase(it);
 	f.submits++;
@@ -308,6 +343,31 @@ void DiagFrameEnd(vk::CommandBuffer buffer) {
 	             static_cast<unsigned long long>(f.owner_buffers[1]), f.owner_busy_ms[2] / seconds,
 	             static_cast<unsigned long long>(f.owner_buffers[2]), f.owner_own_ms[0] / seconds, f.owner_own_ms[1] / seconds,
 	             f.owner_own_ms[2] / seconds);
+	if (!f.busy_by_other_work.empty()) {
+		std::vector<std::pair<double, uint32_t>> kinds;
+		for (const auto& [mask, entry]: f.busy_by_other_work) kinds.emplace_back(entry.first, mask);
+		std::sort(kinds.begin(), kinds.end(), std::greater<>());
+		std::fprintf(stderr, "[diag] queue2 sizing: GPU busy time of compute buffers by what they hold (ms/s, buffers per 2 s):");
+		for (size_t i = 0; i < kinds.size() && i < 12u; ++i)
+			std::fprintf(stderr, " [%.0f ms/s in %llu: %s]", kinds[i].first / seconds,
+			             static_cast<unsigned long long>(f.busy_by_other_work[kinds[i].second].second),
+			             CommandBufferOtherWorkNames(kinds[i].second).c_str());
+		std::fprintf(stderr, "\n");
+		f.busy_by_other_work.clear();
+		if (f.empty_count != 0u) {
+			const auto count = static_cast<double>(f.empty_count);
+			std::fprintf(stderr, "[diag] queue2 sizing: %llu compute buffers recording nothing: begin to end %.0f us each; "
+			             "%llu began after the buffer before them had ended (GPU idle for %.0f us each before), the others "
+			             "began %.0f us before it ended\n",
+			             static_cast<unsigned long long>(f.empty_count), f.empty_own_ms * 1000.0 / count,
+			             static_cast<unsigned long long>(f.empty_late),
+			             f.empty_late != 0u ? f.empty_gap_ms * 1000.0 / static_cast<double>(f.empty_late) : 0.0,
+			             f.empty_count != f.empty_late
+			                 ? f.empty_early_ms * 1000.0 / static_cast<double>(f.empty_count - f.empty_late) : 0.0);
+			f.empty_own_ms = f.empty_gap_ms = f.empty_early_ms = 0.0;
+			f.empty_late = f.empty_count = 0;
+		}
+	}
 	f.owner_busy_ms = {};
 	f.owner_own_ms  = {};
 	f.owner_buffers = {};
@@ -519,13 +579,76 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 	QueueOperation(std::move(operation), true);
 }
 
-void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {
+// Empty submissions (off: file C:/Dev/kyty_skipempty_off). Over a third of the guest's submissions
+// record nothing on the host: a lone label write on the compute queue, state packets, a wait. Their
+// command buffers were submitted all the same, ~80 of ~215 per frame in Wolverine's gameplay. Such
+// a buffer is now left open instead; its label follows the previous buffer's tick, which is the
+// work in front of it. Same-session A/B 2026-12-20: gameplay 11.25 / 11.24 fps off, 12.66 / 11.67
+// on; title 17.3 / 17.4 off, 17.6 / 17.9 on; 0 errors, picture unchanged.
+static bool SkipEmptyOn() {
+	static int64_t checked = 0;
+	static bool    on      = true;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = !std::filesystem::exists("C:/Dev/kyty_skipempty_off");
+	}
+	return on;
+}
+
+static uint64_t g_diag_flush_skipped = 0, g_diag_flush_done = 0, g_diag_label_early = 0, g_diag_label_at_tick = 0;
+
+// Nothing in the open command buffer: no recorder took its handle, no barrier is owed to it.
+bool CommandScheduler::NothingRecorded() const {
+	return !m_command.IsInvalid() && !m_command.Recorded() && !m_host_read_barrier && !ComputeBatchPending();
+}
+
+void CommandScheduler::DeferLabelOperation(Common::UniqueFunction<void>&& operation) {
+	QueueOperation(std::move(operation), true, true);
+}
+
+bool CommandScheduler::FlushIfRecorded() {
+	if (g_is_gpu_thread && SkipEmptyOn() && NothingRecorded()) {
+		bool waited_for = false;
+		{
+			std::lock_guard lock(m_operation_mutex);
+			waited_for = m_ops_at_tick;
+		}
+		if (!waited_for) {
+			g_diag_flush_skipped++;
+			return false;
+		}
+	}
+	g_diag_flush_done++;
+	Flush();
+	return true;
+}
+
+void DiagEmptyFlushes() {
+	static auto last = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(2)) return;
+	last = now;
+	std::fprintf(stderr, "[diag] end-of-submission flushes 2s: %llu submitted, %llu skipped (nothing recorded); labels: %llu "
+	             "follow the previous buffer, %llu the open one\n",
+	             static_cast<unsigned long long>(g_diag_flush_done), static_cast<unsigned long long>(g_diag_flush_skipped),
+	             static_cast<unsigned long long>(g_diag_label_early), static_cast<unsigned long long>(g_diag_label_at_tick));
+	g_diag_flush_done = g_diag_flush_skipped = g_diag_label_early = g_diag_label_at_tick = 0;
+}
+
+void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority, bool label) {
 	CheckActive();
 	EXIT_IF(!operation);
+	// A label waits for the work recorded before it. While the open buffer holds nothing and no
+	// earlier operation waits for its tick (the queues stay in tick order), that is the previous
+	// buffer's tick, already submitted.
+	const bool nothing_recorded = label && g_is_gpu_thread && SkipEmptyOn() && CurrentTick() > 1u && NothingRecorded();
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
-		auto& queue = priority ? m_priority_operations : m_pending_operations;
-		queue.push({std::move(operation), CurrentTick()});
+		auto&      queue = priority ? m_priority_operations : m_pending_operations;
+		const bool early = nothing_recorded && !m_ops_at_tick;
+		if (label) (early ? g_diag_label_early : g_diag_label_at_tick)++;
+		if (!early) m_ops_at_tick = true;
+		queue.push({std::move(operation), early ? CurrentTick() - 1u : CurrentTick()});
 		lock.unlock();
 		if (priority) {
 			m_operation_available.notify_one();
@@ -619,6 +742,11 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
+	m_command.m_recorded = false; // Begin() itself took the handle
+	{
+		std::lock_guard lock(m_operation_mutex);
+		m_ops_at_tick = false;
+	}
 	DiagFrameBegin(m_graphics, m_command.m_buffer);
 	if (g_is_gpu_thread) CommandBufferBegin();
 	m_dynamic_state.Invalidate();

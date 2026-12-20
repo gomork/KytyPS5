@@ -33,7 +33,8 @@ void CommandBuffer::Begin() {
 
 void CommandBuffer::End() const {
 	EndRendering();
-	auto buffer = Handle();
+	// Not through Handle(): ending the buffer records nothing (and must not count as work in it).
+	auto buffer = m_buffer;
 
 	auto result = buffer.end();
 

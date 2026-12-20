@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <span>
+#include <string>
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 namespace Libs::Graphics {
@@ -80,6 +81,10 @@ void NoteCacheModification(uint64_t vaddr, uint64_t size, uint64_t tick);
 // At a command buffer's submission: counts what it could have skipped (tick: its own; done: the
 // newest tick known finished).
 void DiagQueue2Sizing(uint64_t tick, uint64_t done);
+// [diag] The kinds of other work in the command buffer being recorded (0: plain; UINT32_MAX: kinds
+// are not being collected, see C:/Dev/kyty_queue2_reasons), and a kind set's names.
+[[nodiscard]] uint32_t    CommandBufferOtherWork();
+[[nodiscard]] std::string CommandBufferOtherWorkNames(uint32_t kinds);
 
 } // namespace Libs::Graphics
 
