@@ -385,21 +385,58 @@ std::optional<ShaderBufferResource> BufferedTableVsharp(uint64_t table_base, uin
 		std::vector<uint32_t> words;
 		bool                  valid = false;
 		std::vector<Lookup>   lookups;
-		// Per row layout: each target function's distinct nonzero pointers, sorted.
+		// Per row layout: the distinct (target function, nonzero pointer) pairs, sorted, so each
+		// function's pointers are one sorted run.
 		struct Index {
 			uint32_t row_stride = 0, target_offset = 0, pointer_offset = 0;
-			std::unordered_map<uint64_t, std::vector<uint64_t>> pointers;
+			std::vector<std::pair<uint64_t, uint64_t>> pairs;
 		};
 		std::vector<Index> indexes;
 	};
+	// [diag] Reads of the call table and index builds, per 2 s.
+	struct DiagIndex {
+		uint64_t reads = 0, builds = 0, pairs = 0, rows = 0, lookups = 0;
+		double   read_ms = 0.0, build_ms = 0.0, lookup_ms = 0.0;
+		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	};
+	thread_local DiagIndex diag;
+	const bool             diag_on = Common::DiagTimingOn();
+	const auto diag_ms = [](std::chrono::steady_clock::time_point since) {
+		return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+	};
+	if (diag_on) {
+		if (const auto now = std::chrono::steady_clock::now(); now - diag.last > std::chrono::seconds(2)) {
+			if (diag.reads != 0u)
+				std::fprintf(stderr, "[diag] call table V# index 2s: %llu table reads %.1f ms, %llu index builds %.1f ms "
+				             "(%llu rows with a pointer, %llu distinct pairs), %llu V# searches %.1f ms\n",
+				             (unsigned long long)diag.reads, diag.read_ms, (unsigned long long)diag.builds, diag.build_ms,
+				             (unsigned long long)diag.rows, (unsigned long long)diag.pairs,
+				             (unsigned long long)diag.lookups, diag.lookup_ms);
+			diag      = {};
+			diag.last = now;
+		}
+	}
 	thread_local TableCache cache;
 	const bool shared = runtime.call_table_generation != 0u;
 	const auto scope  = shared ? runtime.call_table_generation : g_materialize_pass;
 	if (cache.shared != shared || cache.scope != scope || cache.base != table_base || cache.size != table_size) {
-		cache = {.shared = shared, .scope = scope, .base = table_base, .size = table_size,
-		         .recorded_pass = g_materialize_pass};
+		// The words keep their storage: a split dispatch reads Wolverine's 5.76 MB table here, and a
+		// fresh vector each time is a VirtualAlloc, 1400 page faults and a VirtualFree. The read
+		// overwrites every word (a failed read leaves the cache invalid).
+		const auto diag_read = std::chrono::steady_clock::now();
+		cache.shared        = shared;
+		cache.scope         = scope;
+		cache.base          = table_base;
+		cache.size          = table_size;
+		cache.recorded_pass = g_materialize_pass;
+		cache.lookups.clear();
+		cache.indexes.clear();
 		cache.words.resize(table_size / sizeof(uint32_t));
 		cache.valid = ReadScalarTable(table_base, table_size, 0u, runtime, cache.words);
+		if (diag_on) {
+			diag.reads++;
+			diag.read_ms += diag_ms(diag_read);
+		}
 	} else if (cache.recorded_pass != g_materialize_pass) {
 		cache.recorded_pass = g_materialize_pass;
 		if (cache.valid && t_capture_ranges != nullptr && !cache.words.empty())
@@ -426,30 +463,70 @@ std::optional<ShaderBufferResource> BufferedTableVsharp(uint64_t table_base, uin
 		       candidate.pointer_offset == pointer_offset;
 	});
 	if (index == cache.indexes.end()) {
+		const auto diag_build = std::chrono::steady_clock::now();
 		auto& built = cache.indexes.emplace_back();
 		built.row_stride     = row_stride;
 		built.target_offset  = p.target_offset;
 		built.pointer_offset = pointer_offset;
+		// Tens of thousands of rows repeat a few pairs, so the rows go through an open-addressed set
+		// (a pointer of 0 marks a free slot) and only the distinct pairs are kept and sorted. A list
+		// per function of every row's pointer, sorted afterwards, cost half a ms per dispatch.
+		thread_local std::vector<std::pair<uint64_t, uint64_t>> set;
+		if (set.empty()) set.resize(size_t {1} << 13u);
+		else std::ranges::fill(set, std::pair<uint64_t, uint64_t> {});
+		const auto insert = [&](uint64_t target, uint64_t d) {
+			const auto mask = set.size() - 1u;
+			auto       hash = (target * 0x9E3779B97F4A7C15ull) ^ (d * 0xC2B2AE3D27D4EB4Full);
+			for (size_t slot = (hash ^ (hash >> 29u)) & mask;; slot = (slot + 1u) & mask) {
+				auto& entry = set[slot];
+				if (entry.second == 0u) {
+					entry = {target, d};
+					return true;
+				}
+				if (entry.first == target && entry.second == d) return false;
+			}
+		};
 		const auto row_words = row_stride / sizeof(uint32_t);
 		const auto last      = std::max(p.target_offset, pointer_offset) / 4u + 1u;
+		uint64_t   last_target = 0, last_d = 0, diag_rows = 0;
 		for (size_t row = 0; (row + 1u) * row_words <= cache.words.size(); ++row) {
 			if (row * row_words + last >= cache.words.size()) break;
 			const auto* words = cache.words.data() + row * row_words;
+			const auto d = (uint64_t {words[pointer_offset / 4u + 1u]} << 32u) | words[pointer_offset / 4u];
+			if (d == 0u) continue;
 			const auto target = ((uint64_t {words[p.target_offset / 4u + 1u]} << 32u) | words[p.target_offset / 4u]) &
 			                    ~uint64_t {3};
-			const auto d = (uint64_t {words[pointer_offset / 4u + 1u]} << 32u) | words[pointer_offset / 4u];
-			if (d != 0u) built.pointers[target].push_back(d);
+			++diag_rows;
+			if (d == last_d && target == last_target) continue;
+			last_d      = d;
+			last_target = target;
+			if (!insert(target, d)) continue;
+			built.pairs.emplace_back(target, d);
+			if (built.pairs.size() * 2u > set.size()) {
+				set.assign(set.size() * 2u, {});
+				for (const auto& [known_target, known_d]: built.pairs) insert(known_target, known_d);
+			}
 		}
-		for (auto& [target, pointers]: built.pointers) {
-			std::ranges::sort(pointers);
-			pointers.erase(std::unique(pointers.begin(), pointers.end()), pointers.end());
-		}
+		std::ranges::sort(built.pairs);
 		index = std::prev(cache.indexes.end());
+		if (diag_on) {
+			diag.builds++;
+			diag.build_ms += diag_ms(diag_build);
+			diag.rows += diag_rows;
+			diag.pairs += built.pairs.size();
+		}
 	}
-	const auto found = index->pointers.find(p.function_address);
-	lookup.result = FindBufferedTableVsharp(
-	    found != index->pointers.end() ? std::span<const uint64_t>(found->second) : std::span<const uint64_t> {}, p,
-	    runtime, lookup.ranges);
+	// The function's pointers: its run of the sorted pairs.
+	const auto diag_search = std::chrono::steady_clock::now();
+	const auto run = std::ranges::equal_range(index->pairs, p.function_address, {}, &std::pair<uint64_t, uint64_t>::first);
+	thread_local std::vector<uint64_t> pointers;
+	pointers.clear();
+	for (const auto& [target, d]: run) pointers.push_back(d);
+	lookup.result = FindBufferedTableVsharp(pointers, p, runtime, lookup.ranges);
+	if (diag_on) {
+		diag.lookups++;
+		diag.lookup_ms += diag_ms(diag_search);
+	}
 	return lookup.result;
 }
 
@@ -787,6 +864,14 @@ thread_local bool     g_diag_indirect_dense = false; // the call took the buffer
 thread_local double   g_diag_dense_ms = 0.0, g_diag_dense_caller_ms = 0.0;
 thread_local uint64_t g_diag_dense_calls = 0, g_diag_dense_caller_calls = 0;
 thread_local uint64_t g_diag_indirect_caller_calls = 0;
+// [diag] Which branch each call took (by materialize kind), and the first slow calls of linked programs.
+thread_local uint32_t g_diag_materialize_linked = 0; // 1 split pass, 2 other linked program
+thread_local uint32_t t_diag_path = 0;
+struct DiagPathStat {
+	uint64_t calls = 0;
+	double   ms    = 0.0;
+};
+thread_local std::array<std::array<DiagPathStat, 12>, 5> t_diag_paths {};
 
 // Dense descriptor tables (a V#'s buffer of samplers or image T#s indexed at run time) are enumerated
 // for every pass of a split material dispatch, which all bind the caller's same tables: about 80
@@ -963,9 +1048,27 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	struct DiagIndirect {
 		bool on = Common::DiagTimingOn();
 		std::chrono::steady_clock::time_point start = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		const uint64_t* base = nullptr;
+		const uint64_t* size = nullptr;
+		uint32_t        resource = 0, dwords = 0;
 		~DiagIndirect() {
-			if (!on) return;
+			if (!on) {
+				t_diag_path = 0;
+				return;
+			}
 			const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			auto& stat = t_diag_paths[std::min(g_diag_materialize_linked, 4u)][std::min(t_diag_path, 11u)];
+			stat.calls++;
+			stat.ms += ms;
+			if (g_diag_materialize_linked == 2u && ms > 0.15) {
+				static std::atomic<uint32_t> printed {0};
+				if (printed.fetch_add(1) < 60u)
+					std::fprintf(stderr, "[diag] slow indirect (other linked): %s %u path %u, %.2f ms, table 0x%llx size %llu, pc %u\n",
+					             dwords == 8u ? "image" : dwords == 4u ? "buffer or sampler" : "other", resource, t_diag_path, ms,
+					             static_cast<unsigned long long>(base != nullptr ? *base : 0u),
+					             static_cast<unsigned long long>(size != nullptr ? *size : 0u), g_diag_resource_pc);
+			}
+			t_diag_path = 0;
 			g_diag_indirect_ms += ms;
 			g_diag_indirect_calls++;
 			const bool caller = g_diag_resource_pc < g_diag_caller_end;
@@ -1026,6 +1129,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	};
 	uint64_t table_base = 0;
 	uint64_t table_size = UINT64_MAX; // Scalar addresses have no buffer descriptor bounds.
+	diag_indirect.base     = &table_base;
+	diag_indirect.size     = &table_size;
+	diag_indirect.resource = resource_index;
+	diag_indirect.dwords   = dword_count;
 	DescriptorValue table_value;
 	ShaderBufferResource table;
 	const auto failed = [&](std::string_view reason, std::string_view details = {}) {
@@ -1108,6 +1215,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				}
 			} diag {.resource = resource_index, .dword_count = dword_count};
 			descriptors[resource_index] = {.dword_count = dword_count};
+			t_diag_path = 1;
 			const auto vsharp = BufferedTableVsharp(table_base, table_size, indirect.table_stride,
 			                                        indirect.table_immediate, p, runtime);
 			if (!vsharp) return true;
@@ -1131,6 +1239,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			diag.entries = count;
 			diag.mode    = "dense";
 			g_diag_indirect_dense = true;
+			t_diag_path = 4;
 			if (count == 0u) return true;
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto&   image = program.info.images[resource_index];
@@ -1143,6 +1252,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				diag.heap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - heap_start).count();
 				if (acquired) {
 					diag.mode  = "heap";
+					t_diag_path = 2;
 					diag.kinds = view.kinds.size();
 					snapshot.specialization_reads.emplace_back(base, size);
 					if (view.kinds.empty()) return true;
@@ -1264,6 +1374,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						specializations.push_back(child);
 					}
 					replayed = true;
+					t_diag_path = 3;
 					t_dense_memo_hits++;
 				}
 			}
@@ -1369,6 +1480,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		if (byte_keys && (!use_selector || buffer_selector)) {
 			if (!indirect.table_scalar && table.Format() == Prospero::BufferFormat::kInvalid) {
 				descriptors[resource_index] = {.dword_count = dword_count};
+				t_diag_path = 8;
 				return true;
 			}
 			if (indirect.table_record_bytes != 0u &&
@@ -1410,6 +1522,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		if (byte_keys && !use_selector) {
 			descriptors[resource_index] = {.dword_count = dword_count};
+			t_diag_path = 7;
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
 				// A resident heap maps slot words instead of materializing its entries.
@@ -1443,6 +1556,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					return value != nullptr && value[0] == '1';
 				}();
 				if (!heap_acquired && !specialize_writes && image.written && count > 1024u) {
+					t_diag_path = 6;
 					static std::atomic<uint32_t> logged {0};
 					if (logged.fetch_add(1) < 8u)
 						std::fprintf(stderr, "[diag] written table resource %u (%llu rows): stores dropped (null image)\n",
@@ -1450,6 +1564,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					return true;
 				}
 				if (heap_acquired) {
+					t_diag_path = 5;
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
 					if (view.kinds.empty()) return true;
 					auto root = root_resource;
@@ -1715,6 +1830,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 	}
 
+	t_diag_path = 9;
 	const auto mapping_offset = snapshot.flattened_srt.size();
 	const auto selected_keys = absolute_offsets ? std::span<const uint32_t>(byte_offsets)
 	                                           : std::span<const uint32_t>(keys);
@@ -2680,7 +2796,6 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 }
 
 // [diag] Section times of MaterializeResources for linked programs (set by the pipeline cache).
-thread_local uint32_t g_diag_materialize_linked = 0; // 1 split pass, 2 other linked program
 void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end) {
 	g_diag_materialize_linked = kind;
 	g_diag_caller_end         = caller_end;
@@ -2749,6 +2864,16 @@ struct DiagMatScope {
 			             g_diag_dense_ms, (unsigned long long)g_diag_dense_calls, g_diag_dense_caller_ms,
 			             (unsigned long long)g_diag_dense_caller_calls, (unsigned long long)t_dense_memo_hits,
 			             (unsigned long long)t_dense_memo_misses);
+			{
+				const auto  kind = static_cast<size_t>(&d - g_diag_mats.data());
+				std::string text;
+				for (uint32_t i = 0; i < 12u; ++i)
+					if (auto& stat = t_diag_paths[kind][i]; stat.calls != 0u)
+						text += fmt::format(" [{}: {} in {:.1f} ms]", i, stat.calls, stat.ms);
+				std::fprintf(stderr, "[diag]   %s indirect paths 2s (0 other, 1 single, 2 dense heap, 3 dense replay, 4 dense list, "
+				             "5 table heap, 6 written dropped, 7 table list, 8 no format, 9 keys):%s\n", name, text.c_str());
+				t_diag_paths[kind] = {};
+			}
 			t_dense_memo_hits = t_dense_memo_misses = 0;
 			g_diag_dense_ms = g_diag_dense_caller_ms = 0.0;
 			g_diag_dense_calls = g_diag_dense_caller_calls = 0;
