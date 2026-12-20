@@ -313,6 +313,36 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	const bool materialized =
 	    ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization, prewalk);
 	ShaderRecompiler::IR::DiagMaterializeLinked(0u);
+	if (materialized && ShaderRecompiler::IR::DiagReaderWanted(resource_plan.shader_hash)) {
+		// [diag] What this shader's resources resolved to (first uses).
+static int64_t  window = 0;
+		static uint32_t in_window = 0;
+		if (const auto now = Common::CoarseNowNs(); now - window > 2'000'000'000ll) {
+			window    = now;
+			in_window = 0;
+		}
+		if (in_window++ < 6) {
+			std::string text = fmt::format("[diag] reader 0x{:016x} resources: user data", resource_plan.shader_hash);
+			for (size_t i = 0; i < runtime.user_data.size() && i < 24u; ++i) text += fmt::format(" {:08x}", runtime.user_data[i]);
+			text += fmt::format("; flat {} words; gpu fills {}", resources.flattened_srt.size(), resources.gpu_fills.size());
+			for (size_t i = 0; i < resources.buffers.size(); ++i) {
+				const auto& value = resources.buffers[i];
+				const auto  root  = i < resource_plan.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
+				const auto& info  = resource_plan.info.buffers[root < resource_plan.info.buffers.size() ? root : 0u];
+				ShaderBufferResource descriptor;
+				std::copy_n(value.dwords.begin(), 4u, descriptor.fields);
+				text += fmt::format("\n[diag]   buffer {}{}: source {} pc {} {}{}{}{}{} extent {} -> base 0x{:x} size {} stride {} words "
+				                    "{:08x} {:08x} {:08x} {:08x}",
+				                    i, i < resource_plan.info.buffers.size() ? "" : " (child)", info.source, info.first_use_pc,
+				                    info.read ? "R" : "", info.written ? "W" : "", info.scalar ? " scalar" : "",
+				                    info.formatted ? " formatted" : "", info.atomic ? " atomic" : "", info.max_byte_extent,
+				                    descriptor.Base48(), descriptor.GetSize(), descriptor.Stride(), value.dwords[0], value.dwords[1],
+				                    value.dwords[2], value.dwords[3]);
+			}
+			text += fmt::format("\n[diag]   images {}, samplers {}\n", resources.images.size(), resources.samplers.size());
+			std::fputs(text.c_str(), stderr);
+		}
+	}
 	if (!materialized) {
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1) < 20u)

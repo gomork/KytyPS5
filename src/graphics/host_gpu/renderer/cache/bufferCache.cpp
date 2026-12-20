@@ -48,6 +48,8 @@
 
 namespace Libs::Graphics {
 
+extern BufferCache* g_known_dword_cache; // defined with KnownGpuDword below
+
 // [diag] Buffer synchronizations by bound size (< 64 KB, 1 MB, 16 MB, 256 MB, 1 GB, larger) and whether
 // the binding is written: calls and CPU ms ("[diag] buffer sync 2s").
 struct DiagSync {
@@ -893,6 +895,7 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 	}
 	m_memory_tracker.ForEachDownloadRange<false>(start, end - start, [&](uint64_t address, uint64_t bytes) noexcept {
 		m_gpu_modified_ranges.Subtract(address, bytes);
+		ForgetKnownDwords(address, bytes);
 		m_tracked_ranges.Subtract(address, bytes);
 		ForgetColorMetadataChecks(address, bytes);
 	});
@@ -1197,6 +1200,7 @@ void BufferCache::PublishReadback(uint64_t id) {
 		for (const auto& [b, e]: dirty) {
 			if (!Libs::LibKernel::Memory::TryWriteBacking(b, staging + copy.offset + (b - copy.vaddr), e - b)) continue;
 			m_gpu_modified_ranges.Subtract(b, e - b);
+			ForgetKnownDwords(b, e - b);
 			m_tracked_ranges.Subtract(b, e - b);
 			g_diag_readback.published_bytes += e - b;
 			for (uint64_t page = b >> CACHING_PAGEBITS; page <= (e - 1u) >> CACHING_PAGEBITS; ++page)
@@ -1290,6 +1294,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 		m_memory_tracker.ForEachDownloadRange<false>(vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
 			m_gpu_modified_ranges.Subtract(address, bytes);
+			ForgetKnownDwords(address, bytes);
 			m_tracked_ranges.Subtract(address, bytes);
 			ForgetColorMetadataChecks(address, bytes);
 		});
@@ -1394,6 +1399,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    bits_changed = true;
 		    }
 		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    ForgetKnownDwords(address, bytes);
 		    m_tracked_ranges.Subtract(address, bytes);
 		    if (!m_force_download.empty())
 			    for (uint64_t page = address >> 12u; page <= (address + bytes - 1u) >> 12u; ++page)
@@ -1825,6 +1831,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       }()),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
+	g_known_dword_cache = this;
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	if (ShaderRecompiler::WriteTrackingEnabled()) {
 		m_write_track = std::make_unique<Buffer>(
@@ -2255,6 +2262,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        BufferId id, bool tracked) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	ServeFastRequests(); // guest read faults that only need unprotecting
+	if (is_written) ForgetKnownDwords(vaddr, size);
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
@@ -2421,6 +2429,61 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	});
 }
 
+// The buffer cache whose known fill values the walker asks for (KnownGpuDword below).
+BufferCache* g_known_dword_cache = nullptr;
+// [diag] Known fill values kept and dropped, per 2 s (reported with the GPU-timeline copies).
+struct DiagKnownDwords {
+	uint64_t added = 0, dropped = 0;
+} g_diag_known_dwords;
+
+// [diag] The last GPU-timeline copies and fills that ran on the GPU (DMA_DATA): destination, and whether
+// the CPU could have known the result (source without GPU-written bytes, destination without pending
+// ones). Kinds: 1 copy the CPU could mirror, 2 other copy, 3 fill with nothing pending, 4 other fill.
+namespace {
+struct DiagGpuCopy {
+	uint64_t dst = 0, size = 0;
+	int      kind = 0;
+};
+std::array<DiagGpuCopy, 8192> g_diag_gpu_copies {};
+size_t                        g_diag_gpu_copy_next = 0;
+struct DiagGpuCopyCounts {
+	uint64_t cpu_copies = 0, cpu_fills = 0;
+	std::array<uint64_t, 5> gpu {}, bytes {};
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+} g_diag_gpu_copy_counts;
+void DiagNoteGpuCopy(uint64_t dst, uint64_t size, int kind) {
+	g_diag_gpu_copies[g_diag_gpu_copy_next++ % g_diag_gpu_copies.size()] = {dst, size, kind};
+	auto& d = g_diag_gpu_copy_counts;
+	d.gpu[kind]++;
+	d.bytes[kind] += size;
+}
+void DiagGpuCopyReport() {
+	auto& d = g_diag_gpu_copy_counts;
+	if (const auto now = std::chrono::steady_clock::now(); now - d.last > std::chrono::seconds(2)) {
+		std::fprintf(stderr, "[diag] gpu-timeline copies 2s: on the CPU %llu copies, %llu fills; on the GPU: %llu copies the CPU "
+		             "could mirror (%llu B), %llu other copies (%llu B), %llu fills with nothing pending (%llu B), %llu other "
+		             "fills (%llu B)\n",
+		             (unsigned long long)d.cpu_copies, (unsigned long long)d.cpu_fills, (unsigned long long)d.gpu[1],
+		             (unsigned long long)d.bytes[1], (unsigned long long)d.gpu[2], (unsigned long long)d.bytes[2],
+		             (unsigned long long)d.gpu[3], (unsigned long long)d.bytes[3], (unsigned long long)d.gpu[4],
+		             (unsigned long long)d.bytes[4]);
+		std::fprintf(stderr, "[diag] known fill values 2s: %llu DWORDs noted, %llu dropped (overwritten or downloaded)\n",
+		             (unsigned long long)g_diag_known_dwords.added, (unsigned long long)g_diag_known_dwords.dropped);
+		g_diag_known_dwords = {};
+		d      = {};
+		d.last = now;
+	}
+}
+} // namespace
+int DiagGpuCopyCovers(uint64_t address) {
+	const auto count = std::min(g_diag_gpu_copy_next, g_diag_gpu_copies.size());
+	for (size_t i = 0; i < count; ++i) { // newest first
+		const auto& copy = g_diag_gpu_copies[(g_diag_gpu_copy_next - 1u - i) % g_diag_gpu_copies.size()];
+		if (address >= copy.dst && address < copy.dst + copy.size) return copy.kind;
+	}
+	return 0;
+}
+
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
@@ -2440,13 +2503,45 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		g_diag_gpu_copy_counts.cpu_fills++;
+		DiagGpuCopyReport();
 		return;
 	}
+	DiagNoteGpuCopy(vaddr, size, m_gpu_modified_ranges.Intersects(vaddr, size) ? 4 : 3);
+	DiagGpuCopyReport();
 
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	dst->Fill(dst_offset, size, value);
 	StampWrites();
+	// The fill is now the newest write of these bytes, and its value is known here.
+	constexpr uint64_t KnownFillMaxBytes = 64;
+	if (size <= KnownFillMaxBytes && m_gpu_modified_ranges.Contains(vaddr, size)) {
+		for (uint64_t at = vaddr; at < vaddr + size; at += sizeof(uint32_t)) m_known_dwords[at] = value;
+		g_diag_known_dwords.added += size / sizeof(uint32_t);
+	}
+}
+
+void BufferCache::ForgetKnownDwords(uint64_t vaddr, uint64_t size) {
+	if (m_known_dwords.empty()) return;
+	const auto begin = m_known_dwords.lower_bound(vaddr & ~uint64_t {3});
+	auto       end   = begin;
+	while (end != m_known_dwords.end() && end->first < vaddr + size) ++end;
+	if (begin == end) return;
+	g_diag_known_dwords.dropped += static_cast<uint64_t>(std::distance(begin, end));
+	m_known_dwords.erase(begin, end);
+}
+
+bool BufferCache::KnownGpuDword(uint64_t vaddr, uint32_t& value) {
+	if ((vaddr & 3u) != 0u || m_known_dwords.empty()) return false;
+	const auto found = m_known_dwords.find(vaddr);
+	if (found == m_known_dwords.end() || !m_gpu_modified_ranges.Contains(vaddr, sizeof(uint32_t))) return false;
+	value = found->second;
+	return true;
+}
+
+bool KnownGpuDword(uint64_t vaddr, uint32_t& value) {
+	return g_known_dword_cache != nullptr && GuestGpu::IsGpuThread() && g_known_dword_cache->KnownGpuDword(vaddr, value);
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
@@ -2472,7 +2567,16 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
+		g_diag_gpu_copy_counts.cpu_copies++;
+		DiagGpuCopyReport();
 		return;
+	}
+	if (dst_memory) {
+		const bool mirror = src_memory && !m_gpu_modified_ranges.Intersects(src_vaddr, size) && !IsHot(src_vaddr, size) &&
+		                    !m_gpu_modified_ranges.Intersects(dst_vaddr, size) &&
+		                    !m_texture_cache.FindImageFromRange(src_vaddr, size);
+		DiagNoteGpuCopy(dst_vaddr, size, mirror ? 1 : 2);
+		DiagGpuCopyReport();
 	}
 
 	auto& command = m_scheduler.Current();

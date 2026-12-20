@@ -96,6 +96,9 @@ bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk&
 void DiagMaterializeLinked(uint32_t kind, uint32_t caller_end = UINT32_MAX);
 // [diag] The kind set by DiagMaterializeLinked on this thread (0 outside materialization).
 uint32_t DiagMaterializeKind();
+// [diag] KYTY_DIAG_READER=<hex hash>[,<hex hash>...]: shaders whose resource materialization and
+// synchronized walker loads are logged in detail (first uses only).
+bool DiagReaderWanted(uint64_t hash);
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                           const SrtPrewalk* prewalk = nullptr);

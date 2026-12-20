@@ -139,6 +139,8 @@ public:
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	// The value a small immediate fill left at vaddr, while that fill is still the bytes' newest write.
+	[[nodiscard]] bool KnownGpuDword(uint64_t vaddr, uint32_t& value);
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
@@ -227,6 +229,11 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	// DWORDs whose newest GPU-timeline write is a small fill with an immediate (DMA_DATA with a value
+	// in the packet): their value is known without waiting for the GPU. An entry lives only while its
+	// bytes stay GPU-written by that fill: any written binding over them and any download drops it.
+	std::map<uint64_t, uint32_t>                      m_known_dwords;
+	void ForgetKnownDwords(uint64_t vaddr, uint64_t size);
 	// GPU-modified bytes whose every writer since their last download recorded its pages in
 	// m_write_track: a page without its bit holds no GPU data newer than guest memory.
 	RangeSet                                          m_tracked_ranges;

@@ -2796,6 +2796,23 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 }
 
 // [diag] Section times of MaterializeResources for linked programs (set by the pipeline cache).
+bool DiagReaderWanted(uint64_t hash) {
+	static const auto wanted = [] {
+		std::array<uint64_t, 8> list {};
+		const char*             value = std::getenv("KYTY_DIAG_READER");
+		for (size_t i = 0; value != nullptr && *value != 0 && i < list.size(); ++i) {
+			char* end = nullptr;
+			list[i]   = std::strtoull(value, &end, 16);
+			if (end == nullptr || *end != ',') break;
+			value = end + 1;
+		}
+		return list;
+	}();
+	if (hash == 0u) return false;
+	for (const auto entry: wanted)
+		if (entry == hash) return true;
+	return false;
+}
 uint32_t DiagMaterializeKind() {
 	return g_diag_materialize_linked;
 }

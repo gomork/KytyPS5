@@ -27,6 +27,13 @@
 #include <unordered_set>
 #include <utility>
 
+namespace Libs::Graphics {
+int DiagGpuCopyCovers(uint64_t address); // [diag] bufferCache.cpp
+// bufferCache.cpp: the value a small immediate fill (DMA_DATA) left at the address, while that fill is
+// still the newest GPU-timeline write of the bytes.
+bool KnownGpuDword(uint64_t vaddr, uint32_t& value);
+} // namespace Libs::Graphics
+
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 SrtRuntime SrtReadCapture::ObservedRuntime() {
@@ -215,6 +222,9 @@ struct DiagWalkerCheck {
 	// materialize kind, and the synchronized loads that took over 20 us (a wait).
 	std::atomic<uint64_t> clean {0}, serve_ticks {0}, clean_ticks {0}, sync_ticks {0}, waits {0}, wait_ticks {0};
 	std::atomic<uint64_t> by_kind[5] {};
+	// Loads answered from a known fill value; with the path off, how many such values were compared with
+	// the synchronized one and how many differed.
+	std::atomic<uint64_t> known {0}, known_checked {0}, known_differ {0};
 } g_diag_walker_check;
 struct DiagWaitReader {
 	uint64_t count = 0, ticks = 0, address = 0;
@@ -222,6 +232,8 @@ struct DiagWaitReader {
 	// value different from the unsynchronized one (and the last such pair).
 	uint64_t loads = 0, pending = 0, differ = 0;
 	uint32_t stale = 0, value = 0;
+	// Pending loads whose bytes a GPU-timeline copy or fill wrote, by kind (see DiagGpuCopyCovers).
+	std::array<uint64_t, 5> copied {};
 };
 thread_local bool     t_sync_pending = false;
 thread_local uint32_t t_sync_stale   = 0;
@@ -1802,10 +1814,12 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 	}
 	static int64_t checked    = 0;
 	static bool    clean_path = true;
+	static bool    known_path = true;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked           = now;
 		g_walker_check_on = std::filesystem::exists("C:/Dev/kyty_walkercheck_off") ? 0u : 1u; // [diag] A/B
 		clean_path        = !std::filesystem::exists("C:/Dev/kyty_slowloadclean_off");         // [diag] A/B
+		known_path        = !std::filesystem::exists("C:/Dev/kyty_knownfills_off");            // [diag] A/B
 	}
 	auto&      diag    = g_diag_walker_check;
 	const bool timing  = Common::DiagTimingOn();
@@ -1826,17 +1840,51 @@ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
 			return value;
 		}
 	}
+	// Bytes whose newest GPU-timeline write is a small fill with an immediate: the game patches
+	// descriptor fields that way (DMA_DATA), and the value is the one in the packet. Waiting for the
+	// GPU to run that fill cost Wolverine a 3-4 ms flush once per frame.
+	uint32_t   known_value = 0;
+	const bool known       = Libs::Graphics::KnownGpuDword(address, known_value);
+	if (known && known_path) {
+		diag.known++;
+		if (timing) diag.clean_ticks += __rdtsc() - served;
+		return known_value;
+	}
 	t_sync_pending   = false;
 	const auto value = SlowLoadSynchronized(address, rip);
+	if (known) {
+		diag.known_checked++;
+		if (value != known_value) {
+			diag.known_differ++;
+			static std::atomic<uint32_t> printed {0};
+			if (printed.fetch_add(1) < 20u)
+				std::fprintf(stderr, "[diag] known fill value DIFFERS at 0x%llx: known 0x%08x, synchronized 0x%08x\n",
+				             static_cast<unsigned long long>(address), known_value, value);
+		}
+	}
 	if (timing) {
 		const auto ticks = __rdtsc() - served;
 		diag.sync_ticks += ticks;
+		if (t_walk_plan != nullptr && DiagReaderWanted(t_walk_plan->shader_hash)) {
+static int64_t  window = 0;
+			static uint32_t in_window = 0;
+			if (const auto now = Common::CoarseNowNs(); now - window > 2'000'000'000ll) {
+				window    = now;
+				in_window = 0;
+			}
+			if (in_window++ < 12)
+				std::fprintf(stderr, "[diag] reader 0x%016llx load: address 0x%llx uses %u value 0x%08x%s unsynchronized 0x%08x, "
+				             "%.0f us\n", static_cast<unsigned long long>(t_walk_plan->shader_hash),
+				             static_cast<unsigned long long>(address), t_last_site_uses, value,
+				             t_sync_pending ? " (pending)" : "", t_sync_stale, static_cast<double>(ticks) / 4000.0);
+		}
 		// [diag] Synchronized loads by reading shader, materialize kind and use of the loaded value.
 		auto& entry = g_diag_wait_readers[{t_walk_plan != nullptr ? t_walk_plan->shader_hash : 0u,
 		                                   (std::min(DiagMaterializeKind(), 4u) << 8u) | t_last_site_uses}];
 		entry.loads++;
 		if (t_sync_pending) {
 			entry.pending++;
+			entry.copied[static_cast<size_t>(Libs::Graphics::DiagGpuCopyCovers(address)) % 5u]++;
 			if (t_sync_stale != value) {
 				entry.differ++;
 				entry.stale = t_sync_stale;
@@ -1916,6 +1964,10 @@ void SrtWalkerDiagReport() {
 		const auto fast   = ms(d.clean_ticks);
 		const auto sync   = ms(d.sync_ticks);
 		const auto waited = ms(d.wait_ticks);
+		std::fprintf(stderr, "[diag] walker known fills 2s: %llu loads answered from a fill's value; path off: %llu compared "
+		             "with the synchronized value, %llu different\n",
+		             (unsigned long long)d.known.exchange(0), (unsigned long long)d.known_checked.exchange(0),
+		             (unsigned long long)d.known_differ.exchange(0));
 		std::fprintf(stderr, "[diag] walker slow loads 2s: serving game faults %.1f ms; %llu clean reads %.1f ms; the rest "
 		             "%.1f ms (%llu over 20 us: %.1f ms); by kind: other %llu, split pass %llu, other linked %llu, draw %llu, "
 		             "compute %llu\n",
@@ -1931,11 +1983,14 @@ void SrtWalkerDiagReport() {
 		const char* kinds[] = {"other", "split pass", "other linked", "draw", "compute"};
 		for (size_t i = 0; i < readers.size() && i < 10u; ++i)
 			text += fmt::format(" [0x{:016x} {} uses {}: {}x {:.1f} ms, last 0x{:x}; {} loads, {} pending, {} differ "
-			                    "(last 0x{:x} -> 0x{:x})]", readers[i].first.first,
+			                    "(last 0x{:x} -> 0x{:x}); written by: shader {}, mirrorable copy {}, other copy {}, clean fill {}, "
+			                    "other fill {}]", readers[i].first.first,
 			                    kinds[readers[i].first.second >> 8u], readers[i].first.second & 255u, readers[i].second.count,
 			                    static_cast<double>(readers[i].second.ticks) / per_ms, readers[i].second.address,
 			                    readers[i].second.loads, readers[i].second.pending, readers[i].second.differ,
-			                    readers[i].second.stale, readers[i].second.value);
+			                    readers[i].second.stale, readers[i].second.value, readers[i].second.copied[0],
+			                    readers[i].second.copied[1], readers[i].second.copied[2], readers[i].second.copied[3],
+			                    readers[i].second.copied[4]);
 		std::fprintf(stderr, "[diag] walker waits by reader 2s (%zu readers; uses: 1 flat,2 desc4,4 desc8,8 cond,16 host,32 ptr,"
 		             "64 derived):%s\n", readers.size(), text.c_str());
 	}
