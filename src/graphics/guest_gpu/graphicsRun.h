@@ -65,6 +65,8 @@ private:
 		bool                      blocked         = false;
 		uint64_t                  wake_tick       = 0; // queue yield: runnable once this host tick is done
 		uint64_t                  flip_request_id = 0;
+		uint64_t                  diag_id         = 0; // [diag] trace: number and time of the Enqueue
+		uint64_t                  diag_enqueue_ns = 0;
 	};
 
 	void              Enqueue(Submission submission);

@@ -321,6 +321,8 @@ void CommandProcessor::WaitForRewind(bool valid) {
 	}
 }
 
+int DiagCurrentGuestQueue(); // [diag] the guest queue being processed (defined below)
+
 namespace {
 // [diag] Slots of waits that stalled, and GPU packets writing them.
 std::mutex                                  g_diag_slot_mutex;
@@ -331,6 +333,47 @@ double DiagMs() {
 	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_diag_t0).count();
 }
 
+// [diag] Trace of the GPU thread's work by guest queue, for an offline replay as one thread per
+// queue. While the file C:/Dev/kyty_trace_on exists, events go to C:/Dev/kyty_trace_queues.txt
+// (times in ns since start):
+//   S id queue type enqueue start end gpu_wait result block_kind block_addr   one Process() call
+//       (type 0 commands, 1 flip, 2 suspend point; result C complete, B blocked on a guest wait)
+//   K start end gpu_wait                 a command sent to the GPU thread (label writes, faults)
+//   L queue addr size time op            a label or data write issued by a packet
+//   D addr time                          the label's deferred operation ran (its host tick is done)
+//   W addr time                          the label reached guest memory
+//   R queue addr time passed             a guest wait (wait_reg_mem) was evaluated
+bool TraceOn() {
+	static std::atomic<int64_t> checked {0};
+	static std::atomic<bool>    on {false};
+	if (const auto now = Common::CoarseNowNs(); now - checked.load(std::memory_order_relaxed) > 1'000'000'000ll) {
+		checked.store(now, std::memory_order_relaxed);
+		on.store(std::filesystem::exists("C:/Dev/kyty_trace_on"), std::memory_order_relaxed);
+	}
+	return on.load(std::memory_order_relaxed);
+}
+uint64_t TraceNs() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_diag_t0).count());
+}
+void TraceLine(const std::string& line) {
+	static std::mutex  mutex;
+	static std::string text;
+	std::scoped_lock   lock {mutex};
+	text += line;
+	text += '\n';
+	if (text.size() < (1u << 18u)) return;
+	if (std::FILE* file = std::fopen("C:/Dev/kyty_trace_queues.txt", "ab"); file != nullptr) {
+		std::fwrite(text.data(), 1, text.size(), file);
+		std::fclose(file);
+	}
+	text.clear();
+}
+// GPU thread: the wait for the GPU inside the current call, and what a suspended submission waits for.
+uint64_t g_trace_wait_ns    = 0;
+uint64_t g_trace_block_addr = 0;
+uint32_t g_trace_block_kind = 0; // 1 wait_reg_mem, 2 mem semaphore, 3 occlusion results, 5 other
+
 void DiagNoteSlot(uint64_t address) {
 	std::scoped_lock lock {g_diag_slot_mutex};
 	if (std::ranges::find(g_diag_slots, address) == g_diag_slots.end() && g_diag_slots.size() < 64)
@@ -339,6 +382,8 @@ void DiagNoteSlot(uint64_t address) {
 } // namespace
 
 void DiagCheckSlotWrite(const char* op, uint64_t dst, uint64_t size, uint64_t value, int queue) {
+	if (TraceOn() && size <= 8u)
+		TraceLine(fmt::format("L {} {:x} {} {} {}", DiagCurrentGuestQueue(), dst, size, TraceNs(), op));
 	std::scoped_lock lock {g_diag_slot_mutex};
 	for (const auto slot: g_diag_slots) {
 		if (slot >= dst && slot < dst + size) {
@@ -413,6 +458,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		std::chrono::steady_clock::time_point reported;
 	};
 	thread_local std::unordered_map<const void*, DiagWait> diag_waits;
+	// [diag] trace: every guest wait, also the ones that pass at once (R queue addr time passed).
+	if (TraceOn())
+		TraceLine(fmt::format("R {} {:x} {} {}", DiagCurrentGuestQueue(), reinterpret_cast<uint64_t>(addr), TraceNs(),
+		                      TestWaitRegMemValue(ReadLabel(addr), ref, mask, func) ? 1 : 0));
 	if (TestWaitRegMemValue(ReadLabel(addr), ref, mask, func)) {
 		if (const auto found = diag_waits.find(addr); found != diag_waits.end()) {
 			const auto waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - found->second.since).count();
@@ -454,6 +503,8 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			             }().c_str());
 			std::fflush(stderr);
 		}
+		g_trace_block_kind = 1;
+		g_trace_block_addr = reinterpret_cast<uint64_t>(addr);
 		SuspendPm4();
 	}
 }
@@ -467,6 +518,8 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
+		g_trace_block_kind = 2;
+		g_trace_block_addr = reinterpret_cast<uint64_t>(counter);
 		SuspendPm4();
 	} else {
 		(*counter)--;
@@ -609,6 +662,9 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	static uint64_t diag_ids   = 0;
+	submission.diag_id         = ++diag_ids;
+	submission.diag_enqueue_ns = TraceNs();
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
@@ -747,7 +803,10 @@ void GuestGpu::ThreadRun(void* data) {
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
 				const auto diag_start = std::chrono::steady_clock::now();
+				const auto trace_start = TraceNs();
+				g_trace_wait_ns        = 0;
 				command();
+				if (TraceOn()) TraceLine(fmt::format("K {} {} {}", trace_start, TraceNs(), g_trace_wait_ns));
 				DiagAddGpuThreadWork(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 				    std::chrono::steady_clock::now() - diag_start).count()));
 			}
@@ -764,7 +823,16 @@ void GuestGpu::ThreadRun(void* data) {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
 			const auto diag_start = std::chrono::steady_clock::now();
-			const bool done       = gpu->Process(submission);
+			const auto trace_start = TraceNs();
+			g_trace_wait_ns        = 0;
+			g_trace_block_kind     = 0;
+			g_trace_block_addr     = 0;
+			const bool done        = gpu->Process(submission);
+			if (TraceOn())
+				TraceLine(fmt::format("S {} {} {} {} {} {} {} {} {} {:x}", submission.diag_id, submission.queue_id,
+				                      static_cast<int>(submission.type), submission.diag_enqueue_ns, trace_start, TraceNs(),
+				                      g_trace_wait_ns, done ? 'C' : 'B', done ? 0u : std::max(g_trace_block_kind, 1u) + (g_trace_block_kind == 0u ? 4u : 0u),
+				                      g_trace_block_addr));
 			DiagAddGpuThreadWork(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 			    std::chrono::steady_clock::now() - diag_start).count()));
 			return done;
@@ -850,6 +918,7 @@ void DiagNoteGuestQueueWait(uint64_t ns, bool other_ready) {
 	auto&      stat  = stats[queue == 0 ? 0u : queue > 0 ? 1u : 2u];
 	stat.waits++;
 	stat.ns += ns;
+	g_trace_wait_ns += ns;
 	if (other_ready) {
 		stat.ready_waits++;
 		stat.ready_ns += ns;
@@ -1350,6 +1419,8 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 				const auto end   = results[db * 2u + 1u];
 				if ((begin & end & ready_bit) == 0) {
 					if (wait_op == 0) {
+						g_trace_block_kind = 3;
+						g_trace_block_addr = reinterpret_cast<uint64_t>(address);
 						SuspendPm4();
 					} else {
 						m_predicate_skip = false;
@@ -1695,6 +1766,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			     event_id = m_interrupt_event_id, interrupt_context_id] {
 				    auto& gpu = renderer.GetGpu();
 				    if (gpu.IsStopping()) return;
+				    if (TraceOn()) TraceLine(fmt::format("D {:x} {}", vaddr, TraceNs()));
 				    gpu.SendCommand([&renderer, batch, collect, lazy, vaddr, size, value, data_sel, serial, interrupt,
 				                     event_id, interrupt_context_id] {
 					    renderer.GetBufferCache().PublishReadback(batch);
@@ -1702,6 +1774,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 					    renderer.GetBufferCache().PublishLazyScan(lazy);
 					    const uint64_t written = data_sel == 3 ? Sync::ReadReferenceClock() : value;
 					    std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
+					    if (TraceOn()) TraceLine(fmt::format("W {:x} {}", vaddr, TraceNs()));
 					    if (const auto found = g_queued_labels.find(vaddr);
 					        found != g_queued_labels.end() && found->second.serial == serial) {
 						    g_queued_labels.erase(found);
