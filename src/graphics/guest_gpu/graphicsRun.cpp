@@ -872,6 +872,7 @@ void GuestGpu::ComputeThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_GpuCompute");
 	g_gpu_state       = gpu;
 	g_gpu_thread_role = 1;
+	g_gpu_recorder    = gpu->m_renderer.GetCommandScheduler().Streams() ? 1u : 0u;
 	DiagMarkGpuThread();
 	ThreadLoop(gpu, 1);
 }

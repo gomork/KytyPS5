@@ -98,13 +98,19 @@ struct SubmitInfo {
 // once, before the next command that is not such a dispatch: every recorder gets the command
 // buffer through CommandBuffer::Handle(), which closes an open batch unless a dispatch of the
 // batch is being recorded (ComputeBatchScope).
-extern bool g_compute_batch_close_due;
+// Thread split, a recorder per thread: what is kept about "the open command buffer" is kept per
+// recorder. g_gpu_recorder is the caller's: 1 on the compute-queue thread once it records into a command
+// buffer of its own, 0 otherwise (commandScheduler.cpp).
+extern thread_local uint32_t g_gpu_recorder;
+extern bool                  g_compute_batch_close_due_by[2];
+inline bool&                 RecorderBatchCloseDue() noexcept { return g_compute_batch_close_due_by[g_gpu_recorder]; }
 void        ComputeBatchClose(vk::CommandBuffer buffer);
 bool        ComputeBatchPending();
 // Second host queue, stage 2 bookkeeping (pipeline/shaderResourceBarrier.h): while set, the command
 // buffer being recorded holds nothing but batched compute dispatches and buffer uploads; any other
 // recorder taking the handle clears it.
-extern bool g_cb_plain_watch;
+extern bool  g_cb_plain_watch_by[2];
+inline bool& RecorderPlainWatch() noexcept { return g_cb_plain_watch_by[g_gpu_recorder]; }
 extern uint64_t g_render_pass_ends; // render passes ended so far (GPU thread)
 extern bool     g_open_buffer_async; // the GPU thread's open command buffer is one of the compute-only family
 void        CommandBufferHook(vk::CommandBuffer buffer);
@@ -132,7 +138,7 @@ public:
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept {
 		if (!m_recorded) [[unlikely]] FirstUse();
 		m_recorded = true;
-		if (g_compute_batch_close_due | g_cb_plain_watch) [[unlikely]] CommandBufferHook(m_buffer);
+		if (RecorderBatchCloseDue() | RecorderPlainWatch()) [[unlikely]] CommandBufferHook(m_buffer);
 		return m_buffer;
 	}
 	// Whether anything took the handle since the buffer was begun: every recorder goes through

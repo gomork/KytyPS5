@@ -33,6 +33,8 @@ namespace Libs::Graphics {
 
 // The caller's place in the thread split by guest queue (render.h).
 thread_local uint32_t g_gpu_thread_role = 0;
+// The caller's recorder (render.h): follows the role once the compute-queue thread has its own buffer.
+thread_local uint32_t g_gpu_recorder = 0;
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 
@@ -1657,8 +1659,8 @@ void CommandScheduler::OlderOtherFirst(uint64_t mine) {
 void CommandScheduler::SubmitOtherRecorder() {
 	// As the other thread: its command buffer, its registers, its owed barrier, its tick.
 	struct AsOther {
-		AsOther() { g_gpu_thread_role ^= 1u; }
-		~AsOther() { g_gpu_thread_role ^= 1u; }
+		AsOther() { g_gpu_thread_role ^= 1u, g_gpu_recorder ^= 1u; }
+		~AsOther() { g_gpu_thread_role ^= 1u, g_gpu_recorder ^= 1u; }
 	} as_other;
 	const auto recorder = Recorder();
 	if (m_reserved[recorder] == 0u) {
@@ -1749,8 +1751,8 @@ void CommandScheduler::FlushOtherStream() {
 	}
 	// As the other thread: its command buffer, its registers, its owed barrier.
 	struct AsOther {
-		AsOther() { g_gpu_thread_role ^= 1u; }
-		~AsOther() { g_gpu_thread_role ^= 1u; }
+		AsOther() { g_gpu_thread_role ^= 1u, g_gpu_recorder ^= 1u; }
+		~AsOther() { g_gpu_thread_role ^= 1u, g_gpu_recorder ^= 1u; }
 	} as_other;
 	if (Cmd().IsInvalid() || !Cmd().Bound()) return;
 	// A pending batch of compute dispatches is in the buffer that holds work, which is not the caller's.

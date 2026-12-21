@@ -127,8 +127,8 @@ void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
-bool g_compute_batch_close_due = false;
-bool g_cb_plain_watch          = false;
+bool g_compute_batch_close_due_by[2] = {};
+bool g_cb_plain_watch_by[2]          = {};
 uint32_t    g_diag_cb_opcode   = 0;
 const char* g_diag_cb_op       = "";
 
@@ -151,7 +151,8 @@ struct CommandBufferContent {
 	bool                       reads_anything = false;
 	uint32_t                   dispatches     = 0;
 	std::vector<ComputeAccess> accesses;
-} g_cb;
+} g_cb_by[2]; // per recorder
+CommandBufferContent& CbNow() { return g_cb_by[g_gpu_recorder]; }
 // GPU-side modifications of the buffer cache by command buffers, oldest first.
 struct CacheModification {
 	uint64_t begin = 0, end = 0, tick = 0;
@@ -196,39 +197,39 @@ uint32_t ReasonBit() {
 } // namespace
 
 void CommandBufferHook(vk::CommandBuffer buffer) {
-	if (g_compute_batch_close_due) ComputeBatchClose(buffer);
-	if (g_cb_plain_watch) {
-		if (g_cb.plain) {
-			g_cb.first_opcode = g_diag_cb_opcode;
-			g_cb.first_op     = g_diag_cb_op;
-			g_cb.first_caller = _ReturnAddress();
+	if (RecorderBatchCloseDue()) ComputeBatchClose(buffer);
+	if (RecorderPlainWatch()) {
+		if (CbNow().plain) {
+			CbNow().first_opcode = g_diag_cb_opcode;
+			CbNow().first_op     = g_diag_cb_op;
+			CbNow().first_caller = _ReturnAddress();
 		}
-		g_cb.plain = false;
+		CbNow().plain = false;
 		const auto bit = ReasonBit();
 		// [diag] Who records it: the caller of the handle, per kind, the first time in a buffer.
-		if ((g_cb.reasons & bit) == 0u && ReasonsWanted()) g_diag_recorders[{bit, _ReturnAddress()}]++;
-		g_cb.reasons |= bit;
-		g_cb_plain_watch = ReasonsWanted();
+		if ((CbNow().reasons & bit) == 0u && ReasonsWanted()) g_diag_recorders[{bit, _ReturnAddress()}]++;
+		CbNow().reasons |= bit;
+		RecorderPlainWatch() = ReasonsWanted();
 		// [diag] Every undeclared recorder in graphics-queue buffers, by the function that took the handle.
-		if (g_cb_plain_watch && DiagCurrentGuestQueue() == 0) g_diag_graphics_recorders[_ReturnAddress()]++;
+		if (RecorderPlainWatch() && DiagCurrentGuestQueue() == 0) g_diag_graphics_recorders[_ReturnAddress()]++;
 	}
 }
 
 void CommandBufferNotePacket(uint32_t opcode) {
-	g_cb.packets[(opcode >> 6u) & 3u] |= uint64_t {1} << (opcode & 63u);
+	CbNow().packets[(opcode >> 6u) & 3u] |= uint64_t {1} << (opcode & 63u);
 }
 
 uint32_t CommandBufferOtherWork() {
 	if (!ReasonsWanted()) return UINT32_MAX;
 	// [diag] Buffers with no dispatch and no other recorder: what was processed while they were open.
-	if (g_cb.reasons == 0u && g_cb.dispatches == 0u && DiagCurrentGuestQueue() > 0) {
+	if (CbNow().reasons == 0u && CbNow().dispatches == 0u && DiagCurrentGuestQueue() > 0) {
 		std::string packets;
 		for (uint32_t opcode = 0; opcode < 256u; ++opcode)
-			if ((g_cb.packets[opcode >> 6u] >> (opcode & 63u)) & 1u) packets += fmt::format("{:02x} ", opcode);
-		g_diag_empty_kinds[fmt::format("{}/ {} uploads or barriers", packets, std::min(g_cb.plain_scopes, 3u))]++;
+			if ((CbNow().packets[opcode >> 6u] >> (opcode & 63u)) & 1u) packets += fmt::format("{:02x} ", opcode);
+		g_diag_empty_kinds[fmt::format("{}/ {} uploads or barriers", packets, std::min(CbNow().plain_scopes, 3u))]++;
 	}
 	// Bit 30: it holds batched dispatches at all.
-	return g_cb.reasons | (g_cb.dispatches != 0u ? 1u << 30u : 0u);
+	return CbNow().reasons | (CbNow().dispatches != 0u ? 1u << 30u : 0u);
 }
 
 std::string CommandBufferOtherWorkNames(uint32_t kinds) {
@@ -292,11 +293,12 @@ struct OverlapOpen {
 	const char* why    = "";
 	const char* shared = nullptr;
 	uint32_t    notes  = 0;
-} g_ov;
+} g_ov_by[2]; // per recorder
+OverlapOpen& OvNow() { return g_ov_by[g_gpu_recorder]; }
 void OverlapDepend(uint64_t tick, const char* why) {
-	if (tick > g_ov.dep) {
-		g_ov.dep = tick;
-		g_ov.why = why;
+	if (tick > OvNow().dep) {
+		OvNow().dep = tick;
+		OvNow().why = why;
 	}
 }
 // With the compute lane on the compute-only queue, a buffer's lane is where its scheduler put it,
@@ -330,7 +332,7 @@ void OverlapNote(uint64_t vaddr, uint64_t size, OverlapAccess access) {
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	own.Allocate();
 	other.Allocate();
-	const auto tick = g_ov.tick;
+	const auto tick = OvNow().tick;
 	{
 		// The same access again in this command buffer (draw after draw): already checked and marked.
 		struct Recent {
@@ -342,7 +344,7 @@ void OverlapNote(uint64_t vaddr, uint64_t size, OverlapAccess access) {
 		if (slot.vaddr == vaddr && slot.size == size && slot.tick == tick && slot.access == access) return;
 		slot = {vaddr, size, tick, access};
 	}
-	g_ov.notes++;
+	OvNow().notes++;
 	own.newest = tick;
 	const bool copy  = access == OverlapAccess::CopyRead || access == OverlapAccess::CopyWrite;
 	const bool write = access == OverlapAccess::ShaderWrite || access == OverlapAccess::CopyWrite;
@@ -434,11 +436,11 @@ void OverlapNoteAnywhere(bool write) {
 	if (lane < 0) return;
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
-	g_ov.notes++;
-	own.newest = g_ov.tick;
+	OvNow().notes++;
+	own.newest = OvNow().tick;
 	if (write) {
 		OverlapDepend(other.any_copy_read, "writes by address after a copy");
-		own.writes_anywhere = own.any_shader_write = g_ov.tick;
+		own.writes_anywhere = own.any_shader_write = OvNow().tick;
 	} else {
 		OverlapDepend(other.any_copy_write, "reads by address after an upload");
 	}
@@ -453,7 +455,7 @@ void OverlapNoteReadsEverything() {
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(other.any_shader_write, "the write-tracking scan after shader writes");
-	own.scan = own.newest = g_ov.tick;
+	own.scan = own.newest = OvNow().tick;
 }
 
 // The immediate label path wrote an end-of-pipe label while this buffer (and the ones before it on
@@ -464,7 +466,7 @@ void OverlapNoteImmediateLabel() {
 	const int lane = OverlapLaneNow();
 	if (lane < 0) return;
 	g_ov_immediate_labels[static_cast<size_t>(lane)]++;
-	g_ov_label_floor[static_cast<size_t>(lane)] = std::max(g_ov_label_floor[static_cast<size_t>(lane)], g_ov.tick);
+	g_ov_label_floor[static_cast<size_t>(lane)] = std::max(g_ov_label_floor[static_cast<size_t>(lane)], OvNow().tick);
 }
 
 void OverlapNoteHeapUse() {
@@ -475,7 +477,7 @@ void OverlapNoteHeapUse() {
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(other.heap_update, "the image heap: a table update of the other queue");
 	OverlapDepend(other.image_transition, "the image heap: an image transition of the other queue");
-	own.heap_use = own.newest = g_ov.tick;
+	own.heap_use = own.newest = OvNow().tick;
 }
 
 void OverlapNoteHeapUpdate() {
@@ -485,7 +487,7 @@ void OverlapNoteHeapUpdate() {
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(std::max(other.heap_use, other.heap_update), "an image heap table update after the other queue's use");
-	own.heap_update = own.newest = g_ov.tick;
+	own.heap_update = own.newest = OvNow().tick;
 }
 
 void OverlapNoteImageTransition() {
@@ -495,21 +497,21 @@ void OverlapNoteImageTransition() {
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(other.heap_use, "an image transition after the other queue's image heap use");
-	own.image_transition = own.newest = g_ov.tick;
+	own.image_transition = own.newest = OvNow().tick;
 }
 
 void OverlapNoteImage(std::array<uint64_t, 2>& last_use) {
 	if (!OverlapMeasureOn()) return;
 	const int lane = OverlapLaneNow();
 	if (lane < 0) return;
-	g_ov.notes++;
+	OvNow().notes++;
 	OverlapDepend(last_use[static_cast<size_t>(1 - lane)], "an image the other queue used");
-	last_use[static_cast<size_t>(lane)] = g_ov.tick;
-	g_ov_lanes[lane].newest             = g_ov.tick;
+	last_use[static_cast<size_t>(lane)] = OvNow().tick;
+	g_ov_lanes[lane].newest             = OvNow().tick;
 }
 
 void OverlapNoteShared(const char* what) {
-	if (g_ov.shared == nullptr) g_ov.shared = what;
+	if (OvNow().shared == nullptr) OvNow().shared = what;
 }
 
 uint64_t OverlapDependency(int lane, uint64_t newest) {
@@ -521,8 +523,8 @@ uint64_t OverlapDependency(int lane, uint64_t newest) {
 	// seconds after the switch appeared.
 	if (OverlapMeasureOn() && g_overlap_enabled && Common::CoarseNowNs() - g_overlap_enabled_at > 4'000'000'000ll) {
 		buffers[l]++;
-		if (g_cb.plain && g_ov.shared == nullptr) {
-			dependency = std::min(newest, std::max(g_ov.dep, g_ov_label_floor[1u - l]));
+		if (CbNow().plain && OvNow().shared == nullptr) {
+			dependency = std::min(newest, std::max(OvNow().dep, g_ov_label_floor[1u - l]));
 			if (dependency < newest) less[l]++;
 			if (dependency == 0u) none[l]++;
 		}
@@ -565,39 +567,39 @@ void OverlapSizing(uint64_t tick, uint64_t done) {
 	const auto newest_other  = g_ov_lanes[other].last_tick;
 	const auto& other_pending = pending[other];
 	st.buffers++;
-	const bool undeclared = !g_cb.plain;
+	const bool undeclared = !CbNow().plain;
 	if (undeclared) {
 		st.undeclared++;
-		st.why_default[fmt::format("recorder: {:02x} {}", g_cb.first_opcode, g_cb.first_op)]++;
+		st.why_default[fmt::format("recorder: {:02x} {}", CbNow().first_opcode, CbNow().first_op)]++;
 		{
 			// [diag] The first undeclared recorder's function, as a category (interned).
 			static std::map<void*, std::string> names;
-			auto [entry, inserted] = names.try_emplace(g_cb.first_caller);
-			if (inserted) entry->second = "undeclared: " + DiagSymbolName(g_cb.first_caller).substr(0, 70);
+			auto [entry, inserted] = names.try_emplace(CbNow().first_caller);
+			if (inserted) entry->second = "undeclared: " + DiagSymbolName(CbNow().first_caller).substr(0, 70);
 			g_ov_last_category = entry->second.c_str();
 		}
-	} else if (g_ov.shared != nullptr) {
+	} else if (OvNow().shared != nullptr) {
 		st.shared++;
-		st.why_default[std::string("shared: ") + g_ov.shared]++;
-		g_ov_last_category = g_ov.shared;
+		st.why_default[std::string("shared: ") + OvNow().shared]++;
+		g_ov_last_category = OvNow().shared;
 	} else if (other_pending.empty()) {
 		st.nothing_pending++;
 		g_ov_last_category = "nothing pending at submit";
 	} else {
 		OverlapDepend(std::min(g_ov_label_floor[other], newest_other), "a label of the other queue written at once");
-		g_ov_last_category = g_ov.dep <= done ? "independent" : g_ov.why;
+		g_ov_last_category = OvNow().dep <= done ? "independent" : OvNow().why;
 		st.pending_sum += other_pending.size();
-		if (g_ov.dep <= done) {
+		if (OvNow().dep <= done) {
 			st.independent++;
 			st.skipped += other_pending.size();
-		} else if (g_ov.dep < newest_other) {
+		} else if (OvNow().dep < newest_other) {
 			st.partly++;
 			for (const auto t: other_pending)
-				if (t > g_ov.dep) st.skipped++;
-			st.why_dep[g_ov.why]++;
+				if (t > OvNow().dep) st.skipped++;
+			st.why_dep[OvNow().why]++;
 		} else {
 			st.newest++;
-			st.why_dep[g_ov.why]++;
+			st.why_dep[OvNow().why]++;
 		}
 	}
 	pending[static_cast<size_t>(lane)].push_back(tick);
@@ -647,24 +649,24 @@ void OverlapSizing(uint64_t tick, uint64_t done) {
 }
 
 void CommandBufferBegin(uint64_t tick) {
-	g_ov                = {};
-	g_ov.tick           = tick;
-	g_cb.plain          = true;
-	g_cb.reasons        = 0;
-	g_cb.packets        = {};
-	g_cb.plain_scopes   = 0;
-	g_cb.reads_anything = false;
-	g_cb.dispatches     = 0;
-	g_cb.accesses.clear();
-	g_cb_plain_watch = true;
+	OvNow()                = {};
+	OvNow().tick           = tick;
+	CbNow().plain          = true;
+	CbNow().reasons        = 0;
+	CbNow().packets        = {};
+	CbNow().plain_scopes   = 0;
+	CbNow().reads_anything = false;
+	CbNow().dispatches     = 0;
+	CbNow().accesses.clear();
+	RecorderPlainWatch() = true;
 }
 
-CommandBufferPlainScope::CommandBufferPlainScope(): m_plain_watch(g_cb_plain_watch) {
-	g_cb_plain_watch = false;
-	g_cb.plain_scopes++;
+CommandBufferPlainScope::CommandBufferPlainScope(): m_plain_watch(RecorderPlainWatch()) {
+	RecorderPlainWatch() = false;
+	CbNow().plain_scopes++;
 }
 CommandBufferPlainScope::~CommandBufferPlainScope() {
-	g_cb_plain_watch = m_plain_watch && (g_cb.plain || ReasonsWanted());
+	RecorderPlainWatch() = m_plain_watch && (CbNow().plain || ReasonsWanted());
 }
 
 void NoteCacheModification(uint64_t vaddr, uint64_t size, uint64_t tick) {
@@ -694,13 +696,13 @@ void DiagQueue2Sizing(uint64_t tick, uint64_t done) {
 		main++;
 	} else {
 		compute++;
-		if (!g_cb.plain) {
+		if (!CbNow().plain) {
 			mixed++;
-			g_diag_first_other[fmt::format("{:02x} {}", g_cb.first_opcode, g_cb.first_op)]++;
-			if (ReasonsWanted()) g_diag_reason_sets[g_cb.reasons]++;
-		} else if (g_cb.dispatches == 0u) {
+			g_diag_first_other[fmt::format("{:02x} {}", CbNow().first_opcode, CbNow().first_op)]++;
+			if (ReasonsWanted()) g_diag_reason_sets[CbNow().reasons]++;
+		} else if (CbNow().dispatches == 0u) {
 			empty++;
-		} else if (g_cb.reads_anything) {
+		} else if (CbNow().reads_anything) {
 			anything++;
 		} else if (last_main_tick <= done) {
 			nothing_pending++; // no unfinished graphics-queue buffer before it
@@ -710,7 +712,7 @@ void DiagQueue2Sizing(uint64_t tick, uint64_t done) {
 			for (const auto& mod: g_cache_mods) {
 				if (mod.compute || mod.tick <= depends) continue;
 				mods_seen++;
-				for (const auto& access: g_cb.accesses) {
+				for (const auto& access: CbNow().accesses) {
 					if (access.address < mod.end && mod.begin < access.address + access.size) {
 						depends = mod.tick;
 						break;
@@ -791,7 +793,8 @@ struct ComputeBatch {
 	// [diag] per 2 s
 	uint64_t dispatches = 0, started = 0, conflicts = 0, overflows = 0, guest_syncs = 0, closes = 0;
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
-} g_batch;
+} g_batch_by[2]; // per recorder
+ComputeBatch& BatchNow() { return g_batch_by[g_gpu_recorder]; }
 
 bool Overlaps(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, uint64_t begin, uint64_t end) {
 	for (const auto& [lo, hi]: ranges)
@@ -810,10 +813,10 @@ void ComputeSyncBarrier(vk::CommandBuffer vk_buffer) {
 }
 
 void ClearRanges() {
-	g_batch.written.clear();
-	g_batch.read.clear();
-	g_batch.reads_anything = false;
-	g_batch.has_writes     = false;
+	BatchNow().written.clear();
+	BatchNow().read.clear();
+	BatchNow().reads_anything = false;
+	BatchNow().has_writes     = false;
 }
 } // namespace
 
@@ -828,28 +831,28 @@ bool ComputeBatchEnabled() {
 }
 
 bool ComputeBatchPending() {
-	return g_batch.pending;
+	return BatchNow().pending;
 }
 
 void ComputeBatchClose(vk::CommandBuffer vk_buffer) {
-	g_compute_batch_close_due = false;
-	if (!g_batch.pending) return;
-	g_batch.pending = false;
+	RecorderBatchCloseDue() = false;
+	if (!BatchNow().pending) return;
+	BatchNow().pending = false;
 	ClearRanges();
-	g_batch.closes++;
+	BatchNow().closes++;
 	// The barrier every dispatch used to end with.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eDrawIndirect);
 }
 
 void ComputeBatchSync(vk::CommandBuffer vk_buffer) {
-	if (!g_batch.pending || (g_batch.written.empty() && !g_batch.has_writes)) return;
+	if (!BatchNow().pending || (BatchNow().written.empty() && !BatchNow().has_writes)) return;
 	ComputeSyncBarrier(vk_buffer);
 	ClearRanges();
-	g_batch.guest_syncs++;
+	BatchNow().guest_syncs++;
 }
 
 void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything) {
-	auto& b          = g_batch;
+	auto& b          = BatchNow();
 	bool  has_writes = false;
 	for (const auto& access: accesses) has_writes |= access.written;
 	if (!b.pending) {
@@ -877,12 +880,12 @@ void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAc
 	b.reads_anything |= reads_anything;
 	b.dispatches++;
 	// Second host queue bookkeeping: what this command buffer's dispatches touch.
-	g_cb.dispatches++;
-	g_cb.reads_anything |= reads_anything;
-	if (g_cb.accesses.size() + accesses.size() <= 8192u) {
-		g_cb.accesses.insert(g_cb.accesses.end(), accesses.begin(), accesses.end());
+	CbNow().dispatches++;
+	CbNow().reads_anything |= reads_anything;
+	if (CbNow().accesses.size() + accesses.size() <= 8192u) {
+		CbNow().accesses.insert(CbNow().accesses.end(), accesses.begin(), accesses.end());
 	} else {
-		g_cb.plain = false;
+		CbNow().plain = false;
 	}
 	if (const auto now = std::chrono::steady_clock::now(); now - b.last > std::chrono::seconds(2)) {
 		std::fprintf(stderr, "[diag] compute batches 2s: %llu dispatches in %llu batches; barriers inside: %llu for a range "
@@ -895,15 +898,15 @@ void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAc
 	}
 }
 
-ComputeBatchScope::ComputeBatchScope(): m_plain_watch(g_cb_plain_watch) {
-	g_batch.in_scope          = true;
-	g_compute_batch_close_due = false;
-	g_cb_plain_watch          = false;
+ComputeBatchScope::ComputeBatchScope(): m_plain_watch(RecorderPlainWatch()) {
+	BatchNow().in_scope          = true;
+	RecorderBatchCloseDue() = false;
+	RecorderPlainWatch()          = false;
 }
 ComputeBatchScope::~ComputeBatchScope() {
-	g_batch.in_scope          = false;
-	g_compute_batch_close_due = g_batch.pending;
-	g_cb_plain_watch          = m_plain_watch && (g_cb.plain || ReasonsWanted());
+	BatchNow().in_scope          = false;
+	RecorderBatchCloseDue() = BatchNow().pending;
+	RecorderPlainWatch()          = m_plain_watch && (CbNow().plain || ReasonsWanted());
 }
 
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
