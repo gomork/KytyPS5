@@ -36,6 +36,16 @@ thread_local uint32_t g_gpu_thread_role = 0;
 // The caller's recorder (render.h): follows the role once the compute-queue thread has its own buffer.
 thread_local uint32_t g_gpu_recorder = 0;
 
+namespace {
+// Thread split, recorders ordered by conflict: inside a submission there are no access notes and no
+// conflicts (its closing barriers are not new work).
+thread_local int t_recorder_submitting = 0;
+struct RecorderSubmitting {
+	RecorderSubmitting() { ++t_recorder_submitting; }
+	~RecorderSubmitting() { --t_recorder_submitting; }
+};
+} // namespace
+
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 
 uint64_t PresentedFramesTotal(); // swapchain.cpp
@@ -875,7 +885,7 @@ void CommandScheduler::OnFirstUse() {
 		// Reserved ticks, first policy: what the other recorder recorded goes to the GPU before what
 		// this buffer is about to hold. (If the caller's own tick is the older one, Submit signals it
 		// first and the caller reserves a newer one below.)
-		SubmitOtherRecorder();
+		if (!OverlapPolicy()) SubmitOtherRecorder();
 		(void)CurrentTick();
 	}
 }
@@ -985,12 +995,12 @@ void CommandScheduler::Wait(uint64_t tick) {
 		if (tick >= m_master.CurrentTick()) (void)CurrentTick();
 		EXIT_IF(tick >= m_master.CurrentTick());
 		const auto me   = Recorder();
-		const bool mine = m_reserved[me] != 0u && m_reserved[me] <= tick;
+		const bool mine = m_first[me] != 0u && m_first[me] <= tick;
 		if (mine) {
 			CheckActive();
 			Submit();
 		}
-		if (const auto theirs = m_reserved[1u - me]; theirs != 0u && theirs <= tick) SubmitOtherRecorder();
+		if (const auto theirs = m_first[1u - me]; theirs != 0u && theirs <= tick) SubmitOtherRecorder();
 		m_master.Wait(tick);
 		if (mine) BeginNext();
 		return;
@@ -1128,8 +1138,8 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 			uint64_t tick = 0;
 			if (early) {
 				tick = m_master.CurrentTick() - 1u;
-				for (const auto reserved: m_reserved) {
-					if (reserved != 0u) tick = std::min(tick, reserved - 1u);
+				for (const auto first: m_first) {
+					if (first != 0u) tick = std::min(tick, first - 1u);
 				}
 			} else {
 				tick = CurrentTick(); // reserves the caller's tick
@@ -1195,6 +1205,17 @@ void CommandScheduler::DrainPriorityOperations() {
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
+	if (m_reserve && g_is_gpu_thread && tick < m_master.CurrentTick()) {
+		// Reserved ticks: an operation up to `tick` runs once every buffer up to it is done, so an open
+		// buffer with a tick that old is submitted first (as in Wait), or the runner would wait for it.
+		const auto me = Recorder();
+		if (m_first[me] != 0u && m_first[me] <= tick) {
+			CheckActive();
+			Submit();
+			BeginNext();
+		}
+		if (const auto theirs = m_first[1u - me]; theirs != 0u && theirs <= tick) SubmitOtherRecorder();
+	}
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(lock, [this, tick] {
 		const bool active_before_or_at =
@@ -1422,7 +1443,12 @@ void DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end) {
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(Cmd().IsInvalid());
-	if (m_reserve && g_is_gpu_thread) OlderOtherFirst(CurrentTick());
+	if (m_reserve && g_is_gpu_thread) {
+		// By the NEWEST tick of the caller's buffer: whatever waits for it must not find an older tick
+		// of the other recorder still unsubmitted.
+		OlderOtherFirst(CurrentTick());
+	}
+	const RecorderSubmitting submitting;
 	// A batch of compute dispatches ends with its command buffer.
 	if (ComputeBatchPending()) {
 		Cmd().EndRendering();
@@ -1494,6 +1520,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			// is tick order, so no buffer waits for the other lane's semaphore.
 			const auto recorder = Recorder();
 			tick                = g_is_gpu_thread ? std::exchange(m_reserved[recorder], 0u) : 0u;
+			if (g_is_gpu_thread) m_first[recorder] = 0u;
 			if (tick == 0u) {
 				// Not a guest queue thread (start, shutdown): a fresh tick on the first lane, which must be
 				// newer than anything that lane has open.
@@ -1601,8 +1628,69 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 uint64_t CommandScheduler::CurrentTick() {
 	if (!m_reserve || !g_is_gpu_thread) return m_master.CurrentTick();
 	auto& tick = m_reserved[Recorder()];
-	if (tick == 0u) tick = m_master.BeginSubmit(static_cast<int>(Recorder()));
+	if (tick == 0u) {
+		tick                = m_master.BeginSubmit(static_cast<int>(Recorder()));
+		m_first[Recorder()] = tick;
+	}
 	return tick;
+}
+
+namespace {
+CommandScheduler* g_recorder_scheduler = nullptr; // the scheduler with reserved ticks
+uint64_t          g_diag_bumps = 0, g_diag_conflicts = 0, g_diag_side_by_side = 0, g_diag_scopes_alone = 0;
+std::map<const char*, uint64_t> g_diag_conflict_why;
+} // namespace
+
+bool CommandScheduler::OverlapPolicy() {
+	static int64_t checked = 0; // under the turn lock
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_overlap");
+	}
+	return on;
+}
+
+// For the access notes (pipeline/shaderResourceBarrier.cpp).
+bool RecorderOverlapOn() {
+	return g_recorder_scheduler != nullptr && g_is_gpu_thread && t_recorder_submitting == 0 &&
+	       g_recorder_scheduler->OverlapPolicy();
+}
+uint64_t RecorderTick() {
+	return g_recorder_scheduler->CurrentTick();
+}
+uint64_t OtherRecorderOpenFirst() {
+	return g_recorder_scheduler->OtherOpenFirst();
+}
+void RecorderConflict(const char* why) {
+	g_recorder_scheduler->Conflict(why);
+}
+void RecorderSideBySide(bool other_open) {
+	(other_open ? g_diag_side_by_side : g_diag_scopes_alone)++;
+}
+
+// The caller's open buffer takes a newer tick as well. The older ones stay unfinished on its lane until
+// the buffer is submitted with the newest.
+void CommandScheduler::Bump() {
+	const auto me = Recorder();
+	EXIT_IF(m_reserved[me] == 0u);
+	m_reserved[me] = m_master.BeginSubmit(static_cast<int>(me));
+	g_diag_bumps++;
+}
+
+void CommandScheduler::Conflict(const char* why) {
+	if (!m_reserve || !g_is_gpu_thread) return;
+	const auto me = Recorder(), other = 1u - me;
+	if (m_first[other] == 0u) return;
+	g_diag_conflicts++;
+	g_diag_conflict_why[why]++;
+	const auto theirs = m_reserved[other];
+	// Their buffer goes to the GPU now, in front of what the caller records from here on (and of what
+	// its buffer holds already, which did not depend on theirs or theirs on it).
+	m_no_older_first = true;
+	SubmitOtherRecorder();
+	m_no_older_first = false;
+	if (m_reserved[me] != 0u && m_reserved[me] < theirs) Bump();
 }
 
 namespace {
@@ -1613,7 +1701,8 @@ uint64_t g_diag_take_signalled = 0;
 void CommandScheduler::EnableReservedTicks() {
 	EXIT_IF(!m_streams || m_reserve);
 	m_master.EnableSecondLane();
-	m_reserve = true;
+	m_reserve            = true;
+	g_recorder_scheduler = this;
 }
 
 // The caller's recorder holds a reserved tick and recorded nothing: the tick is signalled on its lane by
@@ -1623,7 +1712,9 @@ void CommandScheduler::SignalReserved(uint32_t recorder) {
 	const auto tick = m_reserved[recorder];
 	EXIT_IF(tick == 0u);
 	if (g_is_gpu_thread) OlderOtherFirst(tick);
+	const RecorderSubmitting submitting;
 	m_reserved[recorder] = 0u;
+	m_first[recorder]    = 0u;
 	const auto                      semaphore = m_master.Handle(static_cast<int>(recorder));
 	vk::TimelineSemaphoreSubmitInfo timeline_info {};
 	timeline_info.signalSemaphoreValueCount = 1;
@@ -1650,10 +1741,14 @@ void CommandScheduler::SignalReserved(uint32_t recorder) {
 // Ticks are submitted in the order they were reserved: before the caller's `mine`, the other recorder's
 // older one.
 void CommandScheduler::OlderOtherFirst(uint64_t mine) {
-	const auto theirs = m_reserved[1u - Recorder()];
-	if (theirs == 0u || theirs > mine) return;
+	const auto theirs = m_first[1u - Recorder()];
+	if (m_no_older_first || theirs == 0u || theirs > mine) return;
 	g_diag_older_first++;
+	// The buffer that is sent ahead does not send the caller's ahead in turn: after a tick bump the two
+	// buffers' ticks interleave, and each would count as the older one for the other.
+	m_no_older_first = true;
 	SubmitOtherRecorder();
+	m_no_older_first = false;
 }
 
 void CommandScheduler::SubmitOtherRecorder() {
@@ -1694,11 +1789,32 @@ void CommandScheduler::TakeRendererReserved() {
 		             static_cast<unsigned long long>(g_diag_older_first), static_cast<unsigned long long>(g_diag_other_submitted),
 		             static_cast<unsigned long long>(g_diag_other_signalled));
 		g_diag_reserved_signalled = g_diag_take_signalled = g_diag_older_first = g_diag_other_submitted = g_diag_other_signalled = 0;
+		if (OverlapPolicy()) {
+			std::vector<std::pair<uint64_t, const char*>> why;
+			for (const auto& [text, count]: g_diag_conflict_why) why.emplace_back(count, text);
+			std::sort(why.begin(), why.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+			std::string reasons;
+			for (size_t i = 0; i < why.size() && i < 8u; ++i) reasons += " [" + std::to_string(why[i].first) + "x " + why[i].second + "]";
+			std::fprintf(stderr,
+			             "[diag] recorder overlap 2s: %llu draws/dispatches/copies began while the other buffer held work, %llu "
+			             "while it held none; %llu conflicts submitted the other buffer; %llu tick bumps; conflicts by reason:%s\n",
+			             static_cast<unsigned long long>(g_diag_side_by_side), static_cast<unsigned long long>(g_diag_scopes_alone),
+			             static_cast<unsigned long long>(g_diag_conflicts), static_cast<unsigned long long>(g_diag_bumps),
+			             reasons.c_str());
+			g_diag_side_by_side = g_diag_scopes_alone = g_diag_conflicts = g_diag_bumps = 0;
+			g_diag_conflict_why.clear();
+		}
 		last = now;
 	}
 	const auto me     = Recorder();
 	const auto mine   = m_reserved[me];
 	const auto theirs = m_reserved[1u - me];
+	if (OverlapPolicy()) {
+		// Ordered by conflict: the caller's buffer keeps its work. Its tick only has to be the newest
+		// again, so that a tick of the other buffer which the cache meets reads as "before mine".
+		if (mine != 0u && mine < m_master.CurrentTick() - 1u) Bump();
+		return;
+	}
 	if (mine == 0u || theirs == 0u || mine > theirs) return;
 	if (!Cmd().IsInvalid() && Cmd().Recorded()) {
 		// The caller's older buffer holds work (then the other's holds none: first policy).

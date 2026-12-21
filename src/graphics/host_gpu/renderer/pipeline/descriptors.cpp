@@ -1307,6 +1307,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
 		if (descriptors.gds.buffer != nullptr) {
+			OverlapNoteShared("GDS");
 			buffer.EndRendering();
 			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
 			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));

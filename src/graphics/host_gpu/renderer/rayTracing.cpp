@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/rayTracing.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 
 #include "common/alignment.h"
 #include "gpu_blit_shaders/gpu_bvh_mirror_spv.h"
@@ -392,6 +393,7 @@ void RayTracing::Apply(Area& area) {
 }
 
 vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
+	OverlapNoteShared("the ray tracing state");
 	Collect();
 	// A TLAS with no readback in flight waits for an area, so calls over other TLASes cannot take
 	// every area from it.

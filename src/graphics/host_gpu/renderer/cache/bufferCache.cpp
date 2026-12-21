@@ -204,6 +204,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
 		m_lru_cache.Free(buffer.lru_id);
+		OverlapNoteShared("the address table of the buffers (an entry cleared)");
 		m_bda_pagetable_buffer.Fill(table_offset,
 		                            size_pages * sizeof(vk::DeviceAddress), 0);
 		buffer.is_deleted = true;

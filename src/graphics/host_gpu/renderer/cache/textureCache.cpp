@@ -764,6 +764,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		if (source.backing.samples != 1 || destination.backing.samples != 1) {
 			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
 		}
+		OverlapNoteShared("the device-local utility buffer (an image copy through it)");
 		auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
 		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
 	}

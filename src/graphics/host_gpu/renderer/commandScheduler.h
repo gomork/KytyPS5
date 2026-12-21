@@ -110,6 +110,16 @@ public:
 	void               EnableReservedTicks();
 	[[nodiscard]] bool ReservedTicks() const noexcept { return m_reserve; }
 	void               SettleRecorder(); // a thread leaves the renderer at the end of a piece of work
+	// Stage 2b-ii-b (run-time switch: file C:/Dev/kyty_threadsplit_overlap, with reserved ticks): the two
+	// recorders are ordered by CONFLICT, not by first use, so both buffers hold work at once. An access
+	// that depends on work in the other recorder's open buffer (the access notes of
+	// shaderResourceBarrier.cpp say so) submits that buffer; the caller's own buffer is not submitted
+	// for it: if its tick is the older one it takes a newer tick as well (Bump) and keeps the old one
+	// unfinished until it is submitted, so its tick is again newer than everything it can meet.
+	[[nodiscard]] bool     OverlapPolicy();
+	[[nodiscard]] uint64_t OtherOpenFirst() const noexcept { return m_first[1u - Recorder()]; }
+	void                   Conflict(const char* why);
+	void                   NoteSideBySide();
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
 	// The tick the caller's open command buffer will be submitted with. With reserved ticks (below) the
@@ -176,6 +186,11 @@ private:
 	std::array<bool, 2>          m_host_read {}; // per recorder: a closing barrier to HOST_READ is owed
 	bool                         m_reserve = false;
 	std::array<uint64_t, 2>      m_reserved {}; // per recorder: its open buffer's reserved tick, 0 = none
+	// Per recorder: the oldest tick its open buffer holds (m_reserved is the newest; they differ after a
+	// Bump). The buffer is submitted with the newest, which finishes them all.
+	std::array<uint64_t, 2>      m_first {};
+	bool                         m_no_older_first = false; // a conflict submits the other's buffer whatever its tick
+	void                         Bump();
 	[[nodiscard]] uint32_t       Recorder() const noexcept { return OnStream1() ? 1u : 0u; }
 	void                         TakeRendererReserved();
 	void                         SubmitOtherRecorder();          // the other recorder's reserved tick: submit or signal

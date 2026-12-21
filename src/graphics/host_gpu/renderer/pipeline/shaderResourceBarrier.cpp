@@ -196,6 +196,15 @@ uint32_t ReasonBit() {
 }
 } // namespace
 
+// Thread split, the two recorders ordered by conflict (commandScheduler.cpp). While on, the access notes
+// below run and are asked at the time of the access: does it depend on work in the OTHER recorder's
+// open command buffer? If so that buffer is submitted first (RecorderConflict).
+bool     RecorderOverlapOn();
+uint64_t RecorderTick();           // the caller's recorder's tick (reserves it)
+uint64_t OtherRecorderOpenFirst(); // the oldest tick the other recorder's open buffer holds, 0 = none
+void     RecorderConflict(const char* why);
+void     RecorderSideBySide(bool other_open); // [diag]
+
 void CommandBufferHook(vk::CommandBuffer buffer) {
 	if (RecorderBatchCloseDue()) ComputeBatchClose(buffer);
 	if (RecorderPlainWatch()) {
@@ -203,6 +212,8 @@ void CommandBufferHook(vk::CommandBuffer buffer) {
 			CbNow().first_opcode = g_diag_cb_opcode;
 			CbNow().first_op     = g_diag_cb_op;
 			CbNow().first_caller = _ReturnAddress();
+			// A recorder that tells the tracking nothing: after everything the other buffer holds.
+			if (RecorderOverlapOn()) RecorderConflict("an undeclared recorder");
 		}
 		CbNow().plain = false;
 		const auto bit = ReasonBit();
@@ -253,7 +264,7 @@ bool OverlapMeasureOn() {
 		g_overlap_enabled = enabled;
 		on                = enabled || std::filesystem::exists("C:/Dev/kyty_overlap_measure");
 	}
-	return on;
+	return on || RecorderOverlapOn();
 }
 // Per block (or superblock): the newest tick of each kind of access by one lane.
 struct OverlapBlock {
@@ -300,11 +311,20 @@ void OverlapDepend(uint64_t tick, const char* why) {
 		OvNow().dep = tick;
 		OvNow().why = why;
 	}
+	// Recorders ordered by conflict: the other lane's access is in its open buffer.
+	if (tick != 0u && RecorderOverlapOn()) {
+		if (const auto first = OtherRecorderOpenFirst(); first != 0u && tick >= first) RecorderConflict(why);
+	}
+}
+// The tick an access is noted with.
+uint64_t NoteTick() {
+	return RecorderOverlapOn() ? RecorderTick() : OvNow().tick;
 }
 // With the compute lane on the compute-only queue, a buffer's lane is where its scheduler put it,
 // not its guest queue (a compute-queue dispatch with images stays on the main queue).
 int g_overlap_host_lane = -1;
 int OverlapLaneNow() {
+	if (RecorderOverlapOn()) return static_cast<int>(g_gpu_recorder); // a lane per recorder
 	if (g_overlap_host_lane >= 0) return g_overlap_host_lane;
 	const auto queue = DiagCurrentGuestQueue();
 	return queue < 0 ? -1 : queue > 0 ? 1 : 0;
@@ -332,7 +352,7 @@ void OverlapNote(uint64_t vaddr, uint64_t size, OverlapAccess access) {
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	own.Allocate();
 	other.Allocate();
-	const auto tick = OvNow().tick;
+	const auto tick = NoteTick();
 	{
 		// The same access again in this command buffer (draw after draw): already checked and marked.
 		struct Recent {
@@ -437,10 +457,10 @@ void OverlapNoteAnywhere(bool write) {
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OvNow().notes++;
-	own.newest = OvNow().tick;
+	own.newest = NoteTick();
 	if (write) {
 		OverlapDepend(other.any_copy_read, "writes by address after a copy");
-		own.writes_anywhere = own.any_shader_write = OvNow().tick;
+		own.writes_anywhere = own.any_shader_write = NoteTick();
 	} else {
 		OverlapDepend(other.any_copy_write, "reads by address after an upload");
 	}
@@ -455,7 +475,7 @@ void OverlapNoteReadsEverything() {
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(other.any_shader_write, "the write-tracking scan after shader writes");
-	own.scan = own.newest = OvNow().tick;
+	own.scan = own.newest = NoteTick();
 }
 
 // The immediate label path wrote an end-of-pipe label while this buffer (and the ones before it on
@@ -466,7 +486,7 @@ void OverlapNoteImmediateLabel() {
 	const int lane = OverlapLaneNow();
 	if (lane < 0) return;
 	g_ov_immediate_labels[static_cast<size_t>(lane)]++;
-	g_ov_label_floor[static_cast<size_t>(lane)] = std::max(g_ov_label_floor[static_cast<size_t>(lane)], OvNow().tick);
+	g_ov_label_floor[static_cast<size_t>(lane)] = std::max(g_ov_label_floor[static_cast<size_t>(lane)], NoteTick());
 }
 
 void OverlapNoteHeapUse() {
@@ -477,7 +497,7 @@ void OverlapNoteHeapUse() {
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(other.heap_update, "the image heap: a table update of the other queue");
 	OverlapDepend(other.image_transition, "the image heap: an image transition of the other queue");
-	own.heap_use = own.newest = OvNow().tick;
+	own.heap_use = own.newest = NoteTick();
 }
 
 void OverlapNoteHeapUpdate() {
@@ -487,7 +507,7 @@ void OverlapNoteHeapUpdate() {
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(std::max(other.heap_use, other.heap_update), "an image heap table update after the other queue's use");
-	own.heap_update = own.newest = OvNow().tick;
+	own.heap_update = own.newest = NoteTick();
 }
 
 void OverlapNoteImageTransition() {
@@ -497,7 +517,7 @@ void OverlapNoteImageTransition() {
 	auto& own   = g_ov_lanes[static_cast<size_t>(lane)];
 	auto& other = g_ov_lanes[static_cast<size_t>(1 - lane)];
 	OverlapDepend(other.heap_use, "an image transition after the other queue's image heap use");
-	own.image_transition = own.newest = OvNow().tick;
+	own.image_transition = own.newest = NoteTick();
 }
 
 void OverlapNoteImage(std::array<uint64_t, 2>& last_use) {
@@ -506,12 +526,35 @@ void OverlapNoteImage(std::array<uint64_t, 2>& last_use) {
 	if (lane < 0) return;
 	OvNow().notes++;
 	OverlapDepend(last_use[static_cast<size_t>(1 - lane)], "an image the other queue used");
-	last_use[static_cast<size_t>(lane)] = OvNow().tick;
-	g_ov_lanes[lane].newest             = OvNow().tick;
+	last_use[static_cast<size_t>(lane)] = NoteTick();
+	g_ov_lanes[lane].newest             = NoteTick();
 }
 
 void OverlapNoteShared(const char* what) {
 	if (OvNow().shared == nullptr) OvNow().shared = what;
+	// Recorders ordered by conflict: something both use that the notes do not describe.
+	if (RecorderOverlapOn()) RecorderConflict(what);
+}
+
+// Recorders ordered by conflict: a declared recorder begins (a draw, a dispatch, a copy). If the other
+// recorder's open buffer holds work that the notes do not describe, the caller's comes after it.
+static void RecorderScopeBegin() {
+	if (!RecorderOverlapOn()) return;
+	const auto first = OtherRecorderOpenFirst();
+	if (first == 0u) {
+		RecorderSideBySide(false);
+		return;
+	}
+	const auto other = 1u - g_gpu_recorder;
+	if (!g_cb_by[other].plain) {
+		RecorderConflict("the other buffer holds an undeclared recorder's work");
+	} else if (g_ov_by[other].shared != nullptr) {
+		RecorderConflict(g_ov_by[other].shared);
+	} else if (g_ov_label_floor[other] >= first) {
+		RecorderConflict("the other queue wrote a label at once");
+	} else {
+		RecorderSideBySide(true);
+	}
 }
 
 uint64_t OverlapDependency(int lane, uint64_t newest) {
@@ -662,6 +705,7 @@ void CommandBufferBegin(uint64_t tick) {
 }
 
 CommandBufferPlainScope::CommandBufferPlainScope(): m_plain_watch(RecorderPlainWatch()) {
+	RecorderScopeBegin();
 	RecorderPlainWatch() = false;
 	CbNow().plain_scopes++;
 }
@@ -899,6 +943,7 @@ void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAc
 }
 
 ComputeBatchScope::ComputeBatchScope(): m_plain_watch(RecorderPlainWatch()) {
+	RecorderScopeBegin();
 	BatchNow().in_scope          = true;
 	RecorderBatchCloseDue() = false;
 	RecorderPlainWatch()          = false;
