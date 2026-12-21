@@ -623,6 +623,7 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 	}
 
 	m_hint = (*found + 1) % m_ticks.size();
+	m_last = *found;
 	return m_buffers[*found];
 }
 
@@ -793,7 +794,7 @@ void QueueConcurrencyProbe(GraphicContext& g) {
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
-      m_command_pool(graphics, m_master, graphics.queue_family), m_command(*this),
+      m_command_pool(graphics, m_master, graphics.queue_family), m_command(*this), m_command1(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
 	ClockSyncCalibrate(graphics);
 	QueueConcurrencyProbe(graphics);
@@ -815,14 +816,15 @@ uint64_t g_diag_lane_switches = 0, g_diag_lane_flushes = 0, g_diag_lane_required
 
 void SetOverlapHostLane(int lane); // shaderResourceBarrier.cpp
 
-// Begins m_command.m_buffer (already set) for the open lane.
+// Begins the caller's command buffer (m_buffer already set) for the open lane.
 void CommandScheduler::BeginOpenBuffer() {
 	vk::CommandBufferBeginInfo begin {};
 	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-	EXIT_NOT_IMPLEMENTED(m_command.m_buffer.begin(&begin) != vk::Result::eSuccess);
-	m_command.m_recorded = false;
-	DiagFrameBegin(m_graphics, m_command.m_buffer);
-	m_dynamic_state.Invalidate();
+	EXIT_NOT_IMPLEMENTED(Cmd().m_buffer.begin(&begin) != vk::Result::eSuccess);
+	Cmd().m_recorded = false;
+	DiagFrameBegin(m_graphics, Cmd().m_buffer);
+	// The dynamic state describes the graphics recorder's buffer.
+	if (!OnStream1()) m_dynamic_state.Invalidate();
 	if (g_is_gpu_thread && m_async_pool) {
 		SetOverlapHostLane(m_open_async ? 1 : 0);
 		g_open_buffer_async = m_open_async;
@@ -833,16 +835,16 @@ void CommandScheduler::BeginOpenBuffer() {
 // where that is safe: nothing of the next piece of work is bound or recorded yet); an unrecorded
 // buffer is ended and left to its pool.
 void CommandScheduler::SelectLane(bool async) {
-	if (!m_async_pool || async == m_open_async || m_command.IsInvalid()) return;
-	if (m_command.Recorded() || m_host_read_barrier || ComputeBatchPending()) {
+	if (!m_async_pool || async == m_open_async || Cmd().IsInvalid()) return;
+	if (Cmd().Recorded() || HostRead() || ComputeBatchPending()) {
 		g_diag_lane_flushes++;
 		Flush();
 	}
-	m_command.EndRendering();
-	(void)m_command.m_buffer.end();
+	Cmd().EndRendering();
+	(void)Cmd().m_buffer.end();
 	m_open_async       = async;
 	m_async_armed      = false;
-	m_command.m_buffer = (async ? *m_async_pool : m_command_pool).Commit();
+	Cmd().m_buffer = (async ? *m_async_pool : m_command_pool).Commit();
 	BeginOpenBuffer();
 	g_diag_lane_switches++;
 }
@@ -901,7 +903,7 @@ void CommandScheduler::Shutdown() {
 		}
 		m_operation_state = OperationState::Draining;
 	}
-	if (!m_command.IsInvalid()) {
+	if (!Cmd().IsInvalid()) {
 		Submit();
 	}
 	m_master.Wait(CurrentTick() - 1);
@@ -927,9 +929,9 @@ void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config
 		std::lock_guard lock(m_operation_mutex);
 		EXIT_IF(m_operation_state != OperationState::Open);
 	}
-	m_command.Bind(registers, user_config, shaders);
+	Cmd().Bind(registers, user_config, shaders);
 
-	if (m_command.IsInvalid()) {
+	if (Cmd().IsInvalid()) {
 		BeginNext();
 	}
 }
@@ -946,7 +948,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 
 void CommandScheduler::Finish() {
 	CheckActive();
-	if (!m_command.IsInvalid()) {
+	if (!Cmd().IsInvalid()) {
 		Submit();
 	}
 	m_master.Wait(CurrentTick() - 1);
@@ -1014,7 +1016,7 @@ static uint64_t g_diag_flush_skipped = 0, g_diag_flush_done = 0, g_diag_label_ea
 
 // Nothing in the open command buffer: no recorder took its handle, no barrier is owed to it.
 bool CommandScheduler::NothingRecorded() const {
-	return !m_command.IsInvalid() && !m_command.Recorded() && !m_host_read_barrier && !ComputeBatchPending();
+	return !Cmd().IsInvalid() && !Cmd().Recorded() && !HostRead() && !ComputeBatchPending();
 }
 
 void CommandScheduler::DeferLabelOperation(Common::UniqueFunction<void>&& operation) {
@@ -1149,22 +1151,22 @@ void CommandScheduler::CheckActive() const {
 }
 
 CommandBuffer& CommandScheduler::Current() {
-	EXIT_IF(m_command.IsInvalid());
-	return m_command;
+	EXIT_IF(Cmd().IsInvalid());
+	return Cmd();
 }
 
 CommandBuffer& CommandScheduler::BeginCommand() {
-	EXIT_IF(!m_command.IsInvalid());
+	EXIT_IF(!Cmd().IsInvalid());
 	// The next buffer starts on the lane of the last one; a dispatch or the first recorder changes it.
 	m_async_armed      = false;
-	m_command.m_buffer = (m_open_async && m_async_pool ? *m_async_pool : m_command_pool).Commit();
+	Cmd().m_buffer = (OnStream1() ? *m_stream_pool : m_open_async && m_async_pool ? *m_async_pool : m_command_pool).Commit();
 	{
 		std::lock_guard lock(m_operation_mutex);
 		m_ops_at_tick = false;
 	}
 	BeginOpenBuffer();
 	if (g_is_gpu_thread) CommandBufferBegin(m_master.CurrentTick());
-	return m_command;
+	return Cmd();
 }
 
 namespace {
@@ -1345,26 +1347,26 @@ void DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end) {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
-	EXIT_IF(m_command.IsInvalid());
+	EXIT_IF(Cmd().IsInvalid());
 	// A batch of compute dispatches ends with its command buffer.
 	if (ComputeBatchPending()) {
-		m_command.EndRendering();
-		ComputeBatchClose(m_command.m_buffer);
+		Cmd().EndRendering();
+		ComputeBatchClose(Cmd().m_buffer);
 	}
 
-	if (m_host_read_barrier) {
-		m_host_read_barrier = false;
-		m_command.EndRendering();
+	if (HostRead()) {
+		HostRead() = false;
+		Cmd().EndRendering();
 		const CommandBufferPlainScope plain_scope; // a closing barrier is not other work
 		vk::MemoryBarrier barrier {};
 		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite;
 		barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
-		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost,
+		Cmd().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost,
 		                                   {}, 1, &barrier, 0, nullptr, 0, nullptr);
 	}
-	DiagFrameEnd(m_command.m_buffer);
-	m_command.End();
-	const auto buffer   = m_command.m_buffer;
+	DiagFrameEnd(Cmd().m_buffer);
+	Cmd().End();
+	const auto buffer   = Cmd().m_buffer;
 	auto&      graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 
@@ -1503,8 +1505,44 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}();
 	if (sync_submit) m_master.Wait(tick);
 
-	m_command.m_buffer = nullptr;
+	if (m_streams) (OnStream1() ? *m_stream_pool : m_command_pool).Stamp(tick);
+	Cmd().m_buffer = nullptr;
 	return tick;
+}
+
+void CommandScheduler::EnableStreams() {
+	EXIT_IF(m_streams || m_async_pool != nullptr); // not together with the compute lane
+	m_stream_pool = std::make_unique<CommandPool>(m_graphics, m_master, m_graphics.queue_family);
+	m_streams     = true;
+}
+
+namespace {
+uint64_t g_diag_stream_flushes = 0, g_diag_stream_clean = 0;
+} // namespace
+
+void CommandScheduler::FlushOtherStream() {
+	if (!m_streams || !g_is_gpu_thread) return;
+	static auto last = std::chrono::steady_clock::now(); // under the turn lock
+	if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+		std::fprintf(stderr, "[diag] recorders 2s: taking the renderer, the other thread's command buffer was submitted %llu "
+		             "times and held nothing %llu times\n",
+		             static_cast<unsigned long long>(g_diag_stream_flushes), static_cast<unsigned long long>(g_diag_stream_clean));
+		g_diag_stream_flushes = g_diag_stream_clean = 0;
+		last = now;
+	}
+	// As the other thread: its command buffer, its registers, its owed barrier.
+	struct AsOther {
+		AsOther() { g_gpu_thread_role ^= 1u; }
+		~AsOther() { g_gpu_thread_role ^= 1u; }
+	} as_other;
+	if (Cmd().IsInvalid() || !Cmd().Bound()) return;
+	// A pending batch of compute dispatches is in the buffer that holds work, which is not the caller's.
+	if (!Cmd().Recorded() && !HostRead() && !ComputeBatchPending()) {
+		g_diag_stream_clean++;
+		return;
+	}
+	g_diag_stream_flushes++;
+	Flush();
 }
 
 void CommandScheduler::BeginNext() {

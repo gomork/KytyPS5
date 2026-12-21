@@ -75,6 +75,10 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 		std::fprintf(stderr, "[split] thread split by guest queue ON, stage 1: a thread for the compute queues, "
 		                     "strict turns at the renderer\n");
 	}
+	if (m_split && std::filesystem::exists("C:/Dev/kyty_threadsplit_streams")) {
+		std::fprintf(stderr, "[split] a recorder per thread ON: the compute-queue thread has its own command buffer\n");
+		renderer.GetCommandScheduler().EnableStreams();
+	}
 	m_thread = std::jthread(ThreadRun, this);
 	if (m_split) m_compute_thread = std::jthread(ComputeThreadRun, this);
 }
@@ -130,6 +134,7 @@ void GuestGpu::YieldTurn() {
 	const auto handed = std::chrono::steady_clock::now();
 	m_turn.Unlock();
 	m_turn.Lock();
+	m_renderer.GetCommandScheduler().FlushOtherStream();
 	t_turn_begin_tsc = __rdtsc();
 	t_turn_yielded_ns += static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - handed).count());
@@ -142,6 +147,7 @@ struct GuestGpu::TurnScope {
 		if (!m_gpu->m_split) return;
 		const auto asked = std::chrono::steady_clock::now();
 		m_gpu->m_turn.Lock();
+		m_gpu->m_renderer.GetCommandScheduler().FlushOtherStream();
 		m_begin           = std::chrono::steady_clock::now();
 		t_turn_begin_tsc  = __rdtsc();
 		t_turn_yielded_ns = 0;

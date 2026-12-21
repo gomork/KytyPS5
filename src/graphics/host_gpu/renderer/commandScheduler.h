@@ -55,11 +55,11 @@ public:
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 
 	void           Begin(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
-	void           EndRendering() { m_command.EndRendering(); }
+	void           EndRendering() { Cmd().EndRendering(); }
 	void           Flush();
 	// Shader writes in the current command buffer must reach host-visible memory once it
 	// completes (write tracking reads its bitmap on the CPU): a barrier to HOST_READ ends it.
-	void           RequestHostReadBarrier() noexcept { m_host_read_barrier = true; }
+	void           RequestHostReadBarrier() noexcept { HostRead() = true; }
 	void           Flush(SubmitInfo& submit);
 	void           Finish();
 	CommandBuffer& BeginCommand();
@@ -90,7 +90,15 @@ public:
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
-	[[nodiscard]] bool Active() const noexcept { return m_command.Bound(); }
+	[[nodiscard]] bool Active() const noexcept { return Cmd().Bound(); }
+	// Thread split by guest queue, a recorder per thread (start-up switch: file
+	// C:/Dev/kyty_threadsplit_streams, with the split): the compute-queue thread records into a command
+	// buffer of its own. First version: whoever takes the renderer submits what the other thread
+	// recorded (FlushOtherStream), so at most one of the two buffers holds work and the GPU still gets
+	// everything in recording order.
+	void               EnableStreams();
+	[[nodiscard]] bool Streams() const noexcept { return m_streams; }
+	void               FlushOtherStream();
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
@@ -108,6 +116,9 @@ private:
 		KYTY_CLASS_NO_COPY(CommandPool);
 
 		vk::CommandBuffer Commit();
+		// The tick the buffer of the last Commit was submitted with (two recorders: it is not the tick
+		// that was current at the Commit).
+		void              Stamp(uint64_t tick) noexcept { m_ticks[m_last] = tick; }
 
 	private:
 		static constexpr size_t GrowStep = 4;
@@ -120,6 +131,7 @@ private:
 		std::vector<vk::CommandBuffer> m_buffers;
 		std::vector<uint64_t>          m_ticks;
 		size_t                         m_hint = 0;
+		size_t                         m_last = 0;
 	};
 
 	enum class OperationState { Open, Draining, Closed };
@@ -140,8 +152,17 @@ private:
 	GraphicContext&              m_graphics;
 	CommandPool                  m_command_pool;
 	CommandBuffer                m_command;
+	// A recorder per thread: the compute-queue thread's command buffer and its pool.
+	CommandBuffer                m_command1;
+	std::unique_ptr<CommandPool> m_stream_pool;
+	bool                         m_streams = false;
+	[[nodiscard]] bool           OnStream1() const noexcept { return m_streams && g_gpu_thread_role == 1u; }
+	[[nodiscard]] CommandBuffer&       Cmd() noexcept { return OnStream1() ? m_command1 : m_command; }
+	[[nodiscard]] const CommandBuffer& Cmd() const noexcept { return OnStream1() ? m_command1 : m_command; }
 	DynamicState                 m_dynamic_state;
-	bool m_host_read_barrier = false;
+	std::array<bool, 2>          m_host_read {}; // per recorder: a closing barrier to HOST_READ is owed
+	[[nodiscard]] bool&          HostRead() noexcept { return m_host_read[OnStream1() ? 1u : 0u]; }
+	[[nodiscard]] bool           HostRead() const noexcept { return m_host_read[OnStream1() ? 1u : 0u]; }
 	bool m_last_on_compute   = false; // second host queue: where this scheduler's last command buffer went
 	bool m_ops_at_tick       = false; // an operation waits for the open command buffer's tick (under m_operation_mutex)
 	// Compute lane on the compute-only queue: the pool of that family, and whether the open command
