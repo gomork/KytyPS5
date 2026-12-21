@@ -31,6 +31,9 @@
 
 namespace Libs::Graphics {
 
+// The caller's place in the thread split by guest queue (render.h).
+thread_local uint32_t g_gpu_thread_role = 0;
+
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 
 uint64_t PresentedFramesTotal(); // swapchain.cpp

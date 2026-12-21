@@ -101,7 +101,40 @@ namespace {
 // [diag] Per thread of the split: time holding the renderer, and time waiting for the other thread to
 // hand it over.
 std::array<std::atomic<uint64_t>, 2> g_diag_turn_hold_ns {}, g_diag_turn_wait_ns {}, g_diag_turns {};
+std::array<std::atomic<uint64_t>, 2> g_diag_turn_yields {};
+thread_local uint64_t                t_turn_begin_tsc   = 0; // when this thread last got the renderer
+thread_local uint64_t                t_turn_yielded_ns  = 0; // of the current TurnScope: time handed over
+// Stage 2a switch, and the time slice in TSC ticks (KYTY_SPLIT_SLICE_US, default 200 us).
+bool PacketTurnsOn() {
+	static int64_t checked = 0; // read and written under the turn lock
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_packets");
+	}
+	return on;
+}
+uint64_t TurnSliceTicks() {
+	static const uint64_t ticks = [] {
+		const char*    value = std::getenv("KYTY_SPLIT_SLICE_US");
+		const uint64_t us    = value != nullptr ? std::strtoull(value, nullptr, 10) : 200u;
+		return us * 4000u; // about 4 GHz: an approximate slice is all that is needed
+	}();
+	return ticks;
+}
 } // namespace
+
+void GuestGpu::YieldTurn() {
+	if (!m_split || !m_turn.HasWaiter()) return;
+	if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) return;
+	const auto handed = std::chrono::steady_clock::now();
+	m_turn.Unlock();
+	m_turn.Lock();
+	t_turn_begin_tsc = __rdtsc();
+	t_turn_yielded_ns += static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - handed).count());
+	g_diag_turn_yields[g_gpu_thread_role].fetch_add(1, std::memory_order_relaxed);
+}
 
 // The renderer for one piece of work of a split thread. Without the split: nothing.
 struct GuestGpu::TurnScope {
@@ -109,7 +142,9 @@ struct GuestGpu::TurnScope {
 		if (!m_gpu->m_split) return;
 		const auto asked = std::chrono::steady_clock::now();
 		m_gpu->m_turn.Lock();
-		m_begin = std::chrono::steady_clock::now();
+		m_begin           = std::chrono::steady_clock::now();
+		t_turn_begin_tsc  = __rdtsc();
+		t_turn_yielded_ns = 0;
 		g_diag_turn_wait_ns[m_role].fetch_add(
 		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(m_begin - asked).count()),
 		    std::memory_order_relaxed);
@@ -117,9 +152,12 @@ struct GuestGpu::TurnScope {
 	~TurnScope() {
 		if (!m_gpu->m_split) return;
 		const auto now = std::chrono::steady_clock::now();
+		// Time handed over between packets counts as waiting, not as holding.
 		g_diag_turn_hold_ns[m_role].fetch_add(
-		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_begin).count()),
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_begin).count()) -
+		        t_turn_yielded_ns,
 		    std::memory_order_relaxed);
+		g_diag_turn_wait_ns[m_role].fetch_add(t_turn_yielded_ns, std::memory_order_relaxed);
 		g_diag_turns[m_role].fetch_add(1, std::memory_order_relaxed);
 		static auto last = std::chrono::steady_clock::now(); // under the turn lock
 		if (now - last > std::chrono::seconds(2)) {
@@ -132,9 +170,12 @@ struct GuestGpu::TurnScope {
 			const double hold1 = ms(g_diag_turn_hold_ns[1]), wait1 = ms(g_diag_turn_wait_ns[1]);
 			std::fprintf(stderr,
 			             "[diag] thread split 2s (ms/s): graphics thread holds the renderer %.0f, waits for it %.0f (%llu turns); "
-			             "compute thread holds it %.0f, waits for it %.0f (%llu turns)\n",
+			             "compute thread holds it %.0f, waits for it %.0f (%llu turns); handed over between packets: "
+			             "%llu times by the graphics thread, %llu by the compute thread\n",
 			             hold0, wait0, static_cast<unsigned long long>(g_diag_turns[0].exchange(0)), hold1, wait1,
-			             static_cast<unsigned long long>(g_diag_turns[1].exchange(0)));
+			             static_cast<unsigned long long>(g_diag_turns[1].exchange(0)),
+			             static_cast<unsigned long long>(g_diag_turn_yields[0].exchange(0)),
+			             static_cast<unsigned long long>(g_diag_turn_yields[1].exchange(0)));
 		}
 		m_gpu->m_turn.Unlock();
 	}
@@ -818,7 +859,8 @@ void GuestGpu::ComputeThreadRun(void* data) {
 	auto* gpu = static_cast<GuestGpu*>(data);
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_GpuCompute");
-	g_gpu_state = gpu;
+	g_gpu_state       = gpu;
+	g_gpu_thread_role = 1;
 	DiagMarkGpuThread();
 	ThreadLoop(gpu, 1);
 }
@@ -1010,9 +1052,10 @@ void GuestGpu::ThreadLoop(GuestGpu* gpu, uint32_t role) {
 }
 
 // [diag] The guest queue whose submission the GPU thread is processing, and submissions per queue.
-static std::atomic<int> g_diag_current_queue {-1};
+// Per thread: with the thread split each thread works on its own queues.
+static thread_local int g_diag_current_queue = -1;
 int DiagCurrentGuestQueue() {
-	return g_diag_current_queue.load(std::memory_order_relaxed);
+	return g_diag_current_queue;
 }
 
 // [diag] The GPU thread's waits for the GPU by the guest queue being processed, and how much of that
@@ -1022,7 +1065,7 @@ bool DiagGuestQueueOtherReady() {
 	using QueueCountType = decltype(GuestGpu::QueueCount);
 	const QueueCountType QueueCount = GuestGpu::QueueCount;
 	if (g_gpu_state == nullptr || !GuestGpu::IsGpuThread()) return false;
-	const auto current = g_diag_current_queue.load(std::memory_order_relaxed);
+	const auto current = g_diag_current_queue;
 	Common::LockGuard lock(g_gpu_state->m_queue_mutex);
 	for (uint32_t id = 0; id < QueueCount; id++) {
 		if (static_cast<int>(id) != current && !g_gpu_state->m_queues[id].empty() &&
@@ -1064,7 +1107,7 @@ void DiagNoteGuestQueueWait(uint64_t ns, bool other_ready) {
 	};
 	static std::array<Stat, 3> stats {}; // graphics, compute, outside a submission
 	static auto                last = std::chrono::steady_clock::now();
-	const auto queue = g_diag_current_queue.load(std::memory_order_relaxed);
+	const auto queue = g_diag_current_queue;
 	auto&      stat  = stats[queue == 0 ? 0u : queue > 0 ? 1u : 2u];
 	stat.waits++;
 	stat.ns += ns;
@@ -1155,7 +1198,7 @@ __declspec(noinline) bool GuestGpu::ProcessComputeQueue(GuestGpu* gpu, Submissio
 
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
-	g_diag_current_queue.store(static_cast<int>(submission.queue_id), std::memory_order_relaxed);
+	g_diag_current_queue = static_cast<int>(submission.queue_id);
 	const DiagQueueCpuScope diag_queue_cpu(submission.queue_id);
 	{
 		static std::array<uint64_t, 8> counts {};
@@ -1400,6 +1443,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
+			// Thread split: between two packets nothing of this queue is half recorded.
+			g_gpu_state->YieldTurn();
 			ServeFastRequests();
 			g_gpu_state->ProcessCommands();
 		}

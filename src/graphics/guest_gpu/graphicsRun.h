@@ -89,10 +89,17 @@ private:
 		void Lock();
 		void Unlock();
 
+		[[nodiscard]] bool HasWaiter() const noexcept {
+			return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1u;
+		}
+
 	private:
 		std::atomic<uint64_t> m_next {0}, m_serving {0};
 	};
 	struct TurnScope;
+	// Stage 2a (run-time switch: file C:/Dev/kyty_threadsplit_packets): a thread that has held the
+	// renderer for a time slice hands it over between two of its packets if the other thread waits.
+	void YieldTurn();
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
 	RenderContext&                                 m_renderer;

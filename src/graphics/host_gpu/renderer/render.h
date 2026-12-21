@@ -114,6 +114,10 @@ extern uint32_t    g_diag_cb_opcode;
 extern const char* g_diag_cb_op;
 void               CommandBufferNotePacket(uint32_t opcode); // [diag] a guest packet is processed
 
+// The caller's place in the thread split by guest queue: 1 on the thread of the compute queues, 0 on
+// every other thread (commandScheduler.cpp).
+extern thread_local uint32_t g_gpu_thread_role;
+
 class CommandBuffer {
 public:
 	~CommandBuffer() = default;
@@ -140,17 +144,16 @@ public:
 	void FirstUse() const noexcept; // the buffer's first recorder: its scheduler may still change its lane
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
-	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
-	[[nodiscard]] HW::UserConfig&   GetUserConfig() const noexcept { return *m_user_config; }
-	[[nodiscard]] HW::Shader&       GetShaders() const noexcept { return *m_shaders; }
+	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_bound[g_gpu_thread_role].registers; }
+	[[nodiscard]] HW::UserConfig&   GetUserConfig() const noexcept { return *m_bound[g_gpu_thread_role].user_config; }
+	[[nodiscard]] HW::Shader&       GetShaders() const noexcept { return *m_bound[g_gpu_thread_role].shaders; }
 
 private:
 	explicit CommandBuffer(CommandScheduler& scheduler);
 	void Bind(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept {
-		m_registers   = &registers;
-		m_user_config = &user_config;
-		m_shaders     = &shaders;
+		m_bound[g_gpu_thread_role] = {&registers, &user_config, &shaders};
 	}
+	[[nodiscard]] bool Bound() const noexcept { return m_bound[g_gpu_thread_role].registers != nullptr; }
 
 	void Begin();
 	void End() const;
@@ -162,9 +165,15 @@ private:
 	mutable bool        m_recorded = false;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
-	HW::Context*        m_registers   = nullptr;
-	HW::UserConfig*     m_user_config = nullptr;
-	HW::Shader*         m_shaders     = nullptr;
+	// The guest registers the recorders read. Thread split by guest queue: the two threads record
+	// into the one open buffer in turns that change between packets, each with its own queue's
+	// registers, so there is a binding per thread.
+	struct Binding {
+		HW::Context*    registers   = nullptr;
+		HW::UserConfig* user_config = nullptr;
+		HW::Shader*     shaders     = nullptr;
+	};
+	std::array<Binding, 2> m_bound {};
 
 	friend class CommandScheduler;
 };
