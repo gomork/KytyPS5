@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -99,9 +100,21 @@ public:
 	void               EnableStreams();
 	[[nodiscard]] bool Streams() const noexcept { return m_streams; }
 	void               FlushOtherStream();
+	// Stage 2b-ii-a (start-up switch: file C:/Dev/kyty_threadsplit_reserve, with the recorders): each
+	// recorder RESERVES the tick of its open buffer at first use and submits with it, so both buffers
+	// can be open with a tick of their own. Ticks stay in submission order (the cache compares them as
+	// points in time): before a recorder submits, the other's OLDER tick is submitted first, and a
+	// wait for a tick first submits every open buffer up to it. A reserved tick whose buffer recorded
+	// nothing is signalled without a command buffer. First policy for the order between the two: a
+	// recorder's first use submits what the other recorded (as 2b-i, but lazily).
+	void               EnableReservedTicks();
+	[[nodiscard]] bool ReservedTicks() const noexcept { return m_reserve; }
+	void               SettleRecorder(); // a thread leaves the renderer at the end of a piece of work
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
-	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
+	// The tick the caller's open command buffer will be submitted with. With reserved ticks (below) the
+	// first question reserves it for the caller's recorder.
+	[[nodiscard]] uint64_t         CurrentTick();
 	[[nodiscard]] bool             IsFree(uint64_t tick);
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
 	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
@@ -161,10 +174,20 @@ private:
 	[[nodiscard]] const CommandBuffer& Cmd() const noexcept { return OnStream1() ? m_command1 : m_command; }
 	DynamicState                 m_dynamic_state;
 	std::array<bool, 2>          m_host_read {}; // per recorder: a closing barrier to HOST_READ is owed
+	bool                         m_reserve = false;
+	std::array<uint64_t, 2>      m_reserved {}; // per recorder: its open buffer's reserved tick, 0 = none
+	[[nodiscard]] uint32_t       Recorder() const noexcept { return OnStream1() ? 1u : 0u; }
+	void                         TakeRendererReserved();
+	void                         SubmitOtherRecorder();          // the other recorder's reserved tick: submit or signal
+	void                         SignalReserved(uint32_t recorder); // a reserved tick with nothing recorded
+	void                         OlderOtherFirst(uint64_t mine);
 	[[nodiscard]] bool&          HostRead() noexcept { return m_host_read[OnStream1() ? 1u : 0u]; }
 	[[nodiscard]] bool           HostRead() const noexcept { return m_host_read[OnStream1() ? 1u : 0u]; }
 	bool m_last_on_compute   = false; // second host queue: where this scheduler's last command buffer went
-	bool m_ops_at_tick       = false; // an operation waits for the open command buffer's tick (under m_operation_mutex)
+	// An operation waits for the open command buffer's tick (under m_operation_mutex); per recorder
+	// with reserved ticks.
+	std::array<bool, 2> m_ops_at {};
+	[[nodiscard]] bool& OpsAtTick() noexcept { return m_ops_at[m_reserve ? Recorder() : 0u]; }
 	// Compute lane on the compute-only queue: the pool of that family, and whether the open command
 	// buffer comes from it. `m_async_armed`: a dispatch chose the lane for the open buffer; without
 	// that, whoever records first gets the main family (see OnFirstUse).
@@ -175,8 +198,8 @@ private:
 	std::array<int8_t, 8>        m_stream_lane {}; // ... and the lane that buffer went to
 	void SelectLane(bool async);
 	void BeginOpenBuffer();
-	std::queue<PendingOperation> m_pending_operations;
-	std::queue<PendingOperation> m_priority_operations;
+	std::deque<PendingOperation> m_pending_operations;
+	std::deque<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;

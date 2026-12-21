@@ -869,6 +869,13 @@ void CommandScheduler::SelectDispatchLane(bool safe) {
 // records for the main family: draws, image work, anything not known to suit a compute-only queue.
 void CommandScheduler::OnFirstUse() {
 	if (m_open_async && !m_async_armed && g_is_gpu_thread) SelectLane(false);
+	if (m_reserve && g_is_gpu_thread) {
+		// Reserved ticks, first policy: what the other recorder recorded goes to the GPU before what
+		// this buffer is about to hold. (If the caller's own tick is the older one, Submit signals it
+		// first and the caller reserves a newer one below.)
+		SubmitOtherRecorder();
+		(void)CurrentTick();
+	}
 }
 
 // Something that a compute-only queue cannot take (a render pass, an image transition) is about to
@@ -903,10 +910,15 @@ void CommandScheduler::Shutdown() {
 		}
 		m_operation_state = OperationState::Draining;
 	}
+	if (m_reserve) {
+		for (uint32_t recorder = 0; recorder < 2u; ++recorder) {
+			if (m_reserved[recorder] != 0u) SignalReserved(recorder);
+		}
+	}
 	if (!Cmd().IsInvalid()) {
 		Submit();
 	}
-	m_master.Wait(CurrentTick() - 1);
+	m_master.Wait(m_master.CurrentTick() - 1);
 	PopPendingOperations();
 	DrainPriorityOperations();
 	m_priority_thread.request_stop();
@@ -951,12 +963,36 @@ void CommandScheduler::Finish() {
 	if (!Cmd().IsInvalid()) {
 		Submit();
 	}
-	m_master.Wait(CurrentTick() - 1);
+	if (m_reserve && g_is_gpu_thread) {
+		// Everything given a tick so far, the other recorder's open buffer included.
+		SubmitOtherRecorder();
+		m_master.Wait(m_master.CurrentTick() - 1);
+	} else {
+		m_master.Wait(CurrentTick() - 1);
+	}
 	BeginNext();
 	PopPendingOperations();
 }
 
 void CommandScheduler::Wait(uint64_t tick) {
+	if (m_reserve && g_is_gpu_thread) {
+		// Reserved ticks: "tick is done" means every buffer up to it. An open buffer with a tick that
+		// old is submitted first, the older of the two first (Submit sees to that).
+		// A tick not given out yet is the next one: the caller's buffer takes it, as "the open buffer's
+		// tick" always meant.
+		if (tick >= m_master.CurrentTick()) (void)CurrentTick();
+		EXIT_IF(tick >= m_master.CurrentTick());
+		const auto me   = Recorder();
+		const bool mine = m_reserved[me] != 0u && m_reserved[me] <= tick;
+		if (mine) {
+			CheckActive();
+			Submit();
+		}
+		if (const auto theirs = m_reserved[1u - me]; theirs != 0u && theirs <= tick) SubmitOtherRecorder();
+		m_master.Wait(tick);
+		if (mine) BeginNext();
+		return;
+	}
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
@@ -981,7 +1017,7 @@ void CommandScheduler::PopPendingOperations() {
 				return;
 			}
 			operation = std::move(m_pending_operations.front());
-			m_pending_operations.pop();
+			m_pending_operations.pop_front();
 		}
 		WaitPriorityOperations(operation.tick);
 		RunOperation(std::move(operation.callback));
@@ -1024,11 +1060,26 @@ void CommandScheduler::DeferLabelOperation(Common::UniqueFunction<void>&& operat
 }
 
 bool CommandScheduler::FlushIfRecorded() {
+	if (m_reserve && g_is_gpu_thread && SkipEmptyOn() && NothingRecorded()) {
+		// Reserved ticks: nothing recorded. A tick reserved meanwhile (resources stamped with it, an
+		// operation waiting for it) is signalled; the buffer stays open.
+		bool waited_for = false;
+		{
+			std::lock_guard lock(m_operation_mutex);
+			waited_for = OpsAtTick();
+		}
+		// An operation queued for "the open buffer's tick" by a thread that reserves none waits for the
+		// next tick: it is this buffer's.
+		if (waited_for && m_reserved[Recorder()] == 0u) (void)CurrentTick();
+		if (m_reserved[Recorder()] != 0u) SignalReserved(Recorder());
+		g_diag_flush_skipped++;
+		return false;
+	}
 	if (g_is_gpu_thread && SkipEmptyOn() && NothingRecorded()) {
 		bool waited_for = false;
 		{
 			std::lock_guard lock(m_operation_mutex);
-			waited_for = m_ops_at_tick;
+			waited_for = OpsAtTick();
 		}
 		if (!waited_for) {
 			g_diag_flush_skipped++;
@@ -1058,14 +1109,35 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	// A label waits for the work recorded before it. While the open buffer holds nothing and no
 	// earlier operation waits for its tick (the queues stay in tick order), that is the previous
 	// buffer's tick, already submitted.
-	const bool nothing_recorded = label && g_is_gpu_thread && SkipEmptyOn() && CurrentTick() > 1u && NothingRecorded();
+	const bool nothing_recorded =
+	    label && g_is_gpu_thread && SkipEmptyOn() && m_master.CurrentTick() > 1u && NothingRecorded();
+	const bool reserve = m_reserve && g_is_gpu_thread;
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
 		auto&      queue = priority ? m_priority_operations : m_pending_operations;
-		const bool early = nothing_recorded && !m_ops_at_tick;
+		const bool early = nothing_recorded && !OpsAtTick();
 		if (label) (early ? g_diag_label_early : g_diag_label_at_tick)++;
-		if (!early) m_ops_at_tick = true;
-		queue.push({std::move(operation), early ? CurrentTick() - 1u : CurrentTick()});
+		if (!early) OpsAtTick() = true;
+		if (reserve) {
+			// Two recorders queue with ticks that are not in queueing order: keep the queue in tick order,
+			// or one queue's labels would wait behind the other's later tick.
+			// An early label waits for the submitted work: everything before the oldest tick that an
+			// open buffer holds (waiting for such a tick could wait for a thread that waits for this label).
+			uint64_t tick = 0;
+			if (early) {
+				tick = m_master.CurrentTick() - 1u;
+				for (const auto reserved: m_reserved) {
+					if (reserved != 0u) tick = std::min(tick, reserved - 1u);
+				}
+			} else {
+				tick = CurrentTick(); // reserves the caller's tick
+			}
+			auto at = queue.end();
+			while (at != queue.begin() && std::prev(at)->tick > tick) --at;
+			queue.insert(at, PendingOperation {std::move(operation), tick});
+		} else {
+			queue.push_back({std::move(operation), early ? CurrentTick() - 1u : CurrentTick()});
+		}
 		lock.unlock();
 		if (priority) {
 			m_operation_available.notify_one();
@@ -1097,7 +1169,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 				return;
 			}
 			operation = std::move(m_priority_operations.front());
-			m_priority_operations.pop();
+			m_priority_operations.pop_front();
 			m_priority_active_tick = operation.tick;
 		}
 		m_master.Wait(operation.tick);
@@ -1162,7 +1234,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	Cmd().m_buffer = (OnStream1() ? *m_stream_pool : m_open_async && m_async_pool ? *m_async_pool : m_command_pool).Commit();
 	{
 		std::lock_guard lock(m_operation_mutex);
-		m_ops_at_tick = false;
+		OpsAtTick() = false;
 	}
 	BeginOpenBuffer();
 	if (g_is_gpu_thread) CommandBufferBegin(m_master.CurrentTick());
@@ -1348,6 +1420,7 @@ void DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end) {
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(Cmd().IsInvalid());
+	if (m_reserve && g_is_gpu_thread) OlderOtherFirst(CurrentTick());
 	// A batch of compute dispatches ends with its command buffer.
 	if (ComputeBatchPending()) {
 		Cmd().EndRendering();
@@ -1414,7 +1487,20 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			m_master.EnableSecondLane();
 		}
 		if (async_lane && !m_master.TwoLanes()) m_master.EnableSecondLane();
-		if (m_master.TwoLanes()) {
+		if (m_reserve) {
+			// A lane per recorder, both on this one queue: it runs the buffers in submission order, which
+			// is tick order, so no buffer waits for the other lane's semaphore.
+			const auto recorder = Recorder();
+			tick                = g_is_gpu_thread ? std::exchange(m_reserved[recorder], 0u) : 0u;
+			if (tick == 0u) {
+				// Not a guest queue thread (start, shutdown): a fresh tick on the first lane, which must be
+				// newer than anything that lane has open.
+				EXIT_IF(m_reserved[0] != 0u);
+				tick = m_master.BeginSubmit(static_cast<int>(recorder));
+			}
+			if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
+			submit.AddSignal(m_master.Handle(static_cast<int>(recorder)), tick);
+		} else if (m_master.TwoLanes()) {
 			const int lane       = to_compute ? 1 : 0;
 			auto      dependency = m_master.LastPendingTick(1 - lane);
 			// A compute-queue buffer need only wait for the newest graphics-queue buffer it conflicts with.
@@ -1510,6 +1596,133 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	return tick;
 }
 
+uint64_t CommandScheduler::CurrentTick() {
+	if (!m_reserve || !g_is_gpu_thread) return m_master.CurrentTick();
+	auto& tick = m_reserved[Recorder()];
+	if (tick == 0u) tick = m_master.BeginSubmit(static_cast<int>(Recorder()));
+	return tick;
+}
+
+namespace {
+uint64_t g_diag_reserved_signalled = 0, g_diag_older_first = 0, g_diag_other_submitted = 0, g_diag_other_signalled = 0;
+uint64_t g_diag_take_signalled = 0;
+} // namespace
+
+void CommandScheduler::EnableReservedTicks() {
+	EXIT_IF(!m_streams || m_reserve);
+	m_master.EnableSecondLane();
+	m_reserve = true;
+}
+
+// The caller's recorder holds a reserved tick and recorded nothing: the tick is signalled on its lane by
+// a submission without a command buffer, so whatever waits for it (an operation, a resource stamped
+// with it, the "done up to" of later ticks) goes on; the buffer stays open and takes a new tick.
+void CommandScheduler::SignalReserved(uint32_t recorder) {
+	const auto tick = m_reserved[recorder];
+	EXIT_IF(tick == 0u);
+	if (g_is_gpu_thread) OlderOtherFirst(tick);
+	m_reserved[recorder] = 0u;
+	const auto                      semaphore = m_master.Handle(static_cast<int>(recorder));
+	vk::TimelineSemaphoreSubmitInfo timeline_info {};
+	timeline_info.signalSemaphoreValueCount = 1;
+	timeline_info.pSignalSemaphoreValues    = &tick;
+	vk::SubmitInfo submit_info {};
+	submit_info.pNext                = &timeline_info;
+	submit_info.signalSemaphoreCount = 1;
+	submit_info.pSignalSemaphores    = &semaphore;
+	vk::Result result;
+	{
+		Common::LockGuard lock(m_graphics.queue_mutex);
+		result = m_graphics.queue.submit(1, &submit_info, nullptr);
+	}
+	if (result != vk::Result::eSuccess) {
+		EXIT("vkQueueSubmit (signal only) failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
+	}
+	{
+		std::lock_guard lock(m_operation_mutex);
+		m_ops_at[recorder] = false;
+	}
+	g_diag_reserved_signalled++;
+}
+
+// Ticks are submitted in the order they were reserved: before the caller's `mine`, the other recorder's
+// older one.
+void CommandScheduler::OlderOtherFirst(uint64_t mine) {
+	const auto theirs = m_reserved[1u - Recorder()];
+	if (theirs == 0u || theirs > mine) return;
+	g_diag_older_first++;
+	SubmitOtherRecorder();
+}
+
+void CommandScheduler::SubmitOtherRecorder() {
+	// As the other thread: its command buffer, its registers, its owed barrier, its tick.
+	struct AsOther {
+		AsOther() { g_gpu_thread_role ^= 1u; }
+		~AsOther() { g_gpu_thread_role ^= 1u; }
+	} as_other;
+	const auto recorder = Recorder();
+	if (m_reserved[recorder] == 0u) {
+		// No tick: nothing stamped, and (first policy) nothing recorded that was not submitted.
+		EXIT_IF(!Cmd().IsInvalid() && Cmd().Recorded());
+		return;
+	}
+	// Only a buffer that recorded something is submitted. One that merely owes a host-read barrier keeps
+	// owing it: the barrier belongs after the shader writes its thread is about to record.
+	if (!Cmd().IsInvalid() && Cmd().Bound() && Cmd().Recorded()) {
+		g_diag_other_submitted++;
+		Flush();
+	} else {
+		g_diag_other_signalled++;
+		SignalReserved(recorder);
+	}
+}
+
+// A thread takes the renderer. While it works the other thread reserves nothing, so if its own tick
+// is newer than the other's now, it stays so: a tick of the other's open buffer that the cache meets is
+// then always "before the caller's", as the cache's comparisons assume. An own older tick that nothing
+// was recorded with is given up here.
+void CommandScheduler::TakeRendererReserved() {
+	static auto last = std::chrono::steady_clock::now(); // under the turn lock
+	if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+		std::fprintf(stderr,
+		             "[diag] reserved ticks 2s: %llu signalled without a command buffer (%llu of them on taking the renderer); "
+		             "the other recorder went first %llu times because its tick was older; other recorder submitted %llu, "
+		             "signalled %llu\n",
+		             static_cast<unsigned long long>(g_diag_reserved_signalled), static_cast<unsigned long long>(g_diag_take_signalled),
+		             static_cast<unsigned long long>(g_diag_older_first), static_cast<unsigned long long>(g_diag_other_submitted),
+		             static_cast<unsigned long long>(g_diag_other_signalled));
+		g_diag_reserved_signalled = g_diag_take_signalled = g_diag_older_first = g_diag_other_submitted = g_diag_other_signalled = 0;
+		last = now;
+	}
+	const auto me     = Recorder();
+	const auto mine   = m_reserved[me];
+	const auto theirs = m_reserved[1u - me];
+	if (mine == 0u || theirs == 0u || mine > theirs) return;
+	if (!Cmd().IsInvalid() && Cmd().Recorded()) {
+		// The caller's older buffer holds work (then the other's holds none: first policy).
+		Flush();
+	} else {
+		g_diag_take_signalled++;
+		SignalReserved(me);
+	}
+}
+
+// A thread leaves the renderer at the end of a piece of work (a guest submission's slice, commands sent
+// to it): a tick it reserved without recording is not left behind, where it would hold up the other
+// recorder's later ticks until someone forced it.
+void CommandScheduler::SettleRecorder() {
+	if (!m_reserve || !g_is_gpu_thread) return;
+	const auto me = Recorder();
+	if (Cmd().IsInvalid() && m_reserved[me] == 0u) return;
+	if (!Cmd().IsInvalid() && Cmd().Bound() && Cmd().Recorded()) {
+		// Recorded and not submitted by the work itself (commands sent to the thread): now, so nothing
+		// stays behind in a recorder whose thread may go idle.
+		Flush();
+		return;
+	}
+	if (m_reserved[me] != 0u) SignalReserved(me);
+}
+
 void CommandScheduler::EnableStreams() {
 	EXIT_IF(m_streams || m_async_pool != nullptr); // not together with the compute lane
 	m_stream_pool = std::make_unique<CommandPool>(m_graphics, m_master, m_graphics.queue_family);
@@ -1522,6 +1735,10 @@ uint64_t g_diag_stream_flushes = 0, g_diag_stream_clean = 0;
 
 void CommandScheduler::FlushOtherStream() {
 	if (!m_streams || !g_is_gpu_thread) return;
+	if (m_reserve) {
+		TakeRendererReserved();
+		return;
+	}
 	static auto last = std::chrono::steady_clock::now(); // under the turn lock
 	if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
 		std::fprintf(stderr, "[diag] recorders 2s: taking the renderer, the other thread's command buffer was submitted %llu "

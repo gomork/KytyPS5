@@ -78,6 +78,10 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	if (m_split && std::filesystem::exists("C:/Dev/kyty_threadsplit_streams")) {
 		std::fprintf(stderr, "[split] a recorder per thread ON: the compute-queue thread has its own command buffer\n");
 		renderer.GetCommandScheduler().EnableStreams();
+		if (std::filesystem::exists("C:/Dev/kyty_threadsplit_reserve")) {
+			std::fprintf(stderr, "[split] reserved ticks ON: each recorder's open buffer has a tick of its own\n");
+			renderer.GetCommandScheduler().EnableReservedTicks();
+		}
 	}
 	m_thread = std::jthread(ThreadRun, this);
 	if (m_split) m_compute_thread = std::jthread(ComputeThreadRun, this);
@@ -157,6 +161,7 @@ struct GuestGpu::TurnScope {
 	}
 	~TurnScope() {
 		if (!m_gpu->m_split) return;
+		m_gpu->m_renderer.GetCommandScheduler().SettleRecorder();
 		const auto now = std::chrono::steady_clock::now();
 		// Time handed over between packets counts as waiting, not as holding.
 		g_diag_turn_hold_ns[m_role].fetch_add(
