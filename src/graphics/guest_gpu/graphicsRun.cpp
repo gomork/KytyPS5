@@ -33,6 +33,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <immintrin.h>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -69,8 +70,81 @@ static std::atomic<int64_t>       g_diag_last_flip_ms = 0;
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
+	m_split  = std::filesystem::exists("C:/Dev/kyty_threadsplit_on");
+	if (m_split) {
+		std::fprintf(stderr, "[split] thread split by guest queue ON, stage 1: a thread for the compute queues, "
+		                     "strict turns at the renderer\n");
+	}
 	m_thread = std::jthread(ThreadRun, this);
+	if (m_split) m_compute_thread = std::jthread(ComputeThreadRun, this);
 }
+
+void GuestGpu::TurnLock::Lock() {
+	const auto ticket = m_next.fetch_add(1, std::memory_order_acq_rel);
+	for (uint32_t spin = 0;; ++spin) {
+		const auto serving = m_serving.load(std::memory_order_acquire);
+		if (serving == ticket) return;
+		if (spin < 4000u) {
+			_mm_pause();
+		} else {
+			m_serving.wait(serving, std::memory_order_acquire);
+		}
+	}
+}
+
+void GuestGpu::TurnLock::Unlock() {
+	m_serving.fetch_add(1, std::memory_order_acq_rel);
+	m_serving.notify_all();
+}
+
+namespace {
+// [diag] Per thread of the split: time holding the renderer, and time waiting for the other thread to
+// hand it over.
+std::array<std::atomic<uint64_t>, 2> g_diag_turn_hold_ns {}, g_diag_turn_wait_ns {}, g_diag_turns {};
+} // namespace
+
+// The renderer for one piece of work of a split thread. Without the split: nothing.
+struct GuestGpu::TurnScope {
+	TurnScope(GuestGpu* gpu, uint32_t role): m_gpu(gpu), m_role(role) {
+		if (!m_gpu->m_split) return;
+		const auto asked = std::chrono::steady_clock::now();
+		m_gpu->m_turn.Lock();
+		m_begin = std::chrono::steady_clock::now();
+		g_diag_turn_wait_ns[m_role].fetch_add(
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(m_begin - asked).count()),
+		    std::memory_order_relaxed);
+	}
+	~TurnScope() {
+		if (!m_gpu->m_split) return;
+		const auto now = std::chrono::steady_clock::now();
+		g_diag_turn_hold_ns[m_role].fetch_add(
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_begin).count()),
+		    std::memory_order_relaxed);
+		g_diag_turns[m_role].fetch_add(1, std::memory_order_relaxed);
+		static auto last = std::chrono::steady_clock::now(); // under the turn lock
+		if (now - last > std::chrono::seconds(2)) {
+			const double seconds = std::chrono::duration<double>(now - last).count();
+			last                 = now;
+			const auto ms        = [&](std::atomic<uint64_t>& value) {
+                return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / 1e6 / seconds;
+			};
+			const double hold0 = ms(g_diag_turn_hold_ns[0]), wait0 = ms(g_diag_turn_wait_ns[0]);
+			const double hold1 = ms(g_diag_turn_hold_ns[1]), wait1 = ms(g_diag_turn_wait_ns[1]);
+			std::fprintf(stderr,
+			             "[diag] thread split 2s (ms/s): graphics thread holds the renderer %.0f, waits for it %.0f (%llu turns); "
+			             "compute thread holds it %.0f, waits for it %.0f (%llu turns)\n",
+			             hold0, wait0, static_cast<unsigned long long>(g_diag_turns[0].exchange(0)), hold1, wait1,
+			             static_cast<unsigned long long>(g_diag_turns[1].exchange(0)));
+		}
+		m_gpu->m_turn.Unlock();
+	}
+	TurnScope(const TurnScope&)            = delete;
+	TurnScope& operator=(const TurnScope&) = delete;
+
+	GuestGpu*                             m_gpu;
+	uint32_t                              m_role;
+	std::chrono::steady_clock::time_point m_begin;
+};
 
 GuestGpu::~GuestGpu() {
 	Shutdown();
@@ -86,6 +160,9 @@ void GuestGpu::Shutdown() {
 		m_accepting = false;
 		m_stopping  = true;
 		m_work_available.SignalAll();
+	}
+	if (m_compute_thread.joinable()) {
+		m_compute_thread.join();
 	}
 	if (m_thread.joinable()) {
 		m_thread.join();
@@ -108,7 +185,11 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!m_accepting);
 	m_commands.push_back(std::move(command));
 	m_pending_commands.fetch_add(1, std::memory_order_release);
-	m_work_available.Signal();
+	if (m_split) {
+		m_work_available.SignalAll();
+	} else {
+		m_work_available.Signal();
+	}
 }
 
 void GuestGpu::ProcessCommands() {
@@ -116,6 +197,8 @@ void GuestGpu::ProcessCommands() {
 		Common::UniqueFunction<void> command;
 		{
 			Common::LockGuard lock(m_queue_mutex);
+			// Thread split: the other thread may have taken the command since the count was read.
+			if (m_split && m_commands.empty()) return;
 			EXIT_IF(m_commands.empty());
 			command = std::move(m_commands.front());
 			m_commands.pop_front();
@@ -667,13 +750,17 @@ void GuestGpu::Enqueue(Submission submission) {
 	submission.diag_enqueue_ns = TraceNs();
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
-	m_work_available.Signal();
+	if (m_split) {
+		m_work_available.SignalAll();
+	} else {
+		m_work_available.Signal();
+	}
 }
 
 void GuestGpu::WaitForIdle() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	Common::LockGuard lock(m_queue_mutex);
-	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
+	while (m_processing[0] || m_processing[1] || !m_commands.empty() || m_submission_count != 0) {
 		m_idle.Wait(&m_queue_mutex);
 	}
 }
@@ -699,7 +786,7 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::LockGuard lock(gpu->m_queue_mutex);
 				if (gpu->m_stopping) return;
-				processing = gpu->m_processing;
+				processing = gpu->m_processing[0] || gpu->m_processing[1];
 				commands   = gpu->m_commands.size();
 				for (uint32_t id = 0; id < QueueCount; id++) {
 					const auto& queue = gpu->m_queues[id];
@@ -724,31 +811,65 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 	}).detach();
 
+	ThreadLoop(gpu, 0);
+}
+
+void GuestGpu::ComputeThreadRun(void* data) {
+	auto* gpu = static_cast<GuestGpu*>(data);
+	EXIT_IF(gpu == nullptr);
+	KYTY_PROFILER_THREAD("Thread_GpuCompute");
+	g_gpu_state = gpu;
+	DiagMarkGpuThread();
+	ThreadLoop(gpu, 1);
+}
+
+void GuestGpu::ThreadLoop(GuestGpu* gpu, uint32_t role) {
+	// The guest queues of this thread: all of them without the split.
+	const bool     split          = gpu->m_split;
+	const uint32_t first          = split && role == 1u ? 1u : 0u;
+	const uint32_t last           = split && role == 0u ? 1u : QueueCount;
+	const bool     takes_commands = role == 0u;
+	const auto     has_commands   = [&] { return takes_commands && !gpu->m_commands.empty(); };
+	const auto     has_submissions = [&] {
+        if (!split) return gpu->m_submission_count != 0;
+        for (uint32_t id = first; id < last; id++) {
+            if (!gpu->m_queues[id].empty()) return true;
+        }
+        return false;
+	};
+	const auto all_idle = [&] { return gpu->m_commands.empty() && gpu->m_submission_count == 0; };
 	for (;;) {
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
-		bool                         should_stop = false;
-		uint64_t                     wake_wait   = 0;
+		bool                         should_stop  = false;
+		bool                         run_commands = false;
+		uint64_t                     wake_wait    = 0;
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
-			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
-				gpu->m_processing = false;
-				gpu->m_idle.Signal();
+			while (!has_commands() && !has_submissions() && !gpu->m_stopping) {
+				gpu->m_processing[role] = false;
+				gpu->m_idle.SignalAll();
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 			}
-			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
-				gpu->m_processing = false;
+			if (gpu->m_stopping && !has_commands() && !has_submissions()) {
+				gpu->m_processing[role] = false;
 				gpu->m_idle.SignalAll();
 				should_stop = true;
-			} else if (!gpu->m_commands.empty()) {
+			} else if (split && has_commands()) {
+				// Commands run in the order they were sent. The compute thread runs them too (between its
+				// packets), so this thread takes its turn first and only then takes them from the queue.
+				run_commands            = true;
+				gpu->m_processing[role] = true;
+			} else if (has_commands()) {
 				command = std::move(gpu->m_commands.front());
 				gpu->m_commands.pop_front();
 				EXIT_IF(gpu->m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
-				gpu->m_processing = true;
+				gpu->m_processing[role] = true;
 			} else {
-				int selected_queue = -1;
-				for (uint32_t offset = 0; offset < QueueCount; offset++) {
-					const auto id = (gpu->m_next_queue + offset) % QueueCount;
+				int            selected_queue = -1;
+				const uint32_t own            = last - first;
+				for (uint32_t offset = 0; offset < own; offset++) {
+					const auto id = first + (gpu->m_next_queue[role] + offset) % own;
 					if (!gpu->m_queues[id].empty() && gpu->SubmissionReady(gpu->m_queues[id].front())) {
 						selected_queue = static_cast<int>(id);
 						break;
@@ -756,18 +877,21 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					// A queue that yielded and nothing else to run: wait for its tick (below, unlocked).
-					for (const auto& queue: gpu->m_queues) {
+					for (uint32_t id = first; id < last; id++) {
+						const auto& queue = gpu->m_queues[id];
 						if (!queue.empty() && !queue.front().blocked && queue.front().wake_tick != 0 &&
 						    (wake_wait == 0 || queue.front().wake_tick < wake_wait))
 							wake_wait = queue.front().wake_tick;
 					}
 				}
 				if (selected_queue < 0 && wake_wait != 0) {
-					gpu->m_processing = true;
+					gpu->m_processing[role] = true;
 				} else if (selected_queue < 0) {
-					gpu->m_processing = false;
+					gpu->m_processing[role] = false;
+					if (split) gpu->m_idle.SignalAll();
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
-					for (auto& queue: gpu->m_queues) {
+					for (uint32_t id = first; id < last; id++) {
+						auto& queue = gpu->m_queues[id];
 						if (!queue.empty()) {
 							queue.front().blocked = false;
 						}
@@ -779,13 +903,14 @@ void GuestGpu::ThreadRun(void* data) {
 					submission  = std::move(queue.front());
 					queue.pop_front();
 					gpu->m_submission_count--;
-					gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
-					gpu->m_processing = true;
+					gpu->m_next_queue[role] = (static_cast<uint32_t>(selected_queue) - first + 1) % own;
+					gpu->m_processing[role] = true;
 				}
 			}
 		}
 		if (wake_wait != 0) {
-			const auto start = std::chrono::steady_clock::now();
+			const TurnScope turn(gpu, role);
+			const auto      start = std::chrono::steady_clock::now();
 			gpu->m_renderer.GetCommandScheduler().Wait(wake_wait);
 			g_diag_yield_waits.fetch_add(1);
 			g_diag_yield_wait_ns.fetch_add(static_cast<uint64_t>(
@@ -793,13 +918,34 @@ void GuestGpu::ThreadRun(void* data) {
 			continue;
 		}
 		if (should_stop) {
-			gpu->m_gfx_cp->BufferWait();
+			if (role == 0u) {
+				const TurnScope turn(gpu, role);
+				gpu->m_gfx_cp->BufferWait();
+			}
 			g_gpu_state = nullptr;
 			return;
 		}
 
+		if (run_commands) {
+			{
+				const TurnScope turn(gpu, role);
+				Common::DebugCounters::ScopedTimer busy(Common::DebugCounters::Counter::GpuThreadBusyNs);
+				const auto diag_start = std::chrono::steady_clock::now();
+				gpu->ProcessCommands();
+				DiagAddGpuThreadWork(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				    std::chrono::steady_clock::now() - diag_start).count()));
+			}
+			Common::LockGuard lock(gpu->m_queue_mutex);
+			gpu->m_processing[role] = false;
+			if (all_idle()) {
+				gpu->m_idle.SignalAll();
+			}
+			continue;
+		}
+
 		if (command) {
 			{
+				const TurnScope turn(gpu, role);
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
 				const auto diag_start = std::chrono::steady_clock::now();
@@ -812,14 +958,15 @@ void GuestGpu::ThreadRun(void* data) {
 			}
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
-			gpu->m_processing = false;
-			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
+			gpu->m_processing[role] = false;
+			if (all_idle()) {
 				gpu->m_idle.SignalAll();
 			}
 			continue;
 		}
 
 		const bool complete = [&] {
+			const TurnScope turn(gpu, role);
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
 			const auto diag_start = std::chrono::steady_clock::now();
@@ -852,9 +999,11 @@ void GuestGpu::ThreadRun(void* data) {
 					queue.front().blocked = false;
 				}
 			}
+			// The other thread's queue may have waited for what this submission did.
+			if (split) gpu->m_work_available.SignalAll();
 		}
-		gpu->m_processing = false;
-		if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
+		gpu->m_processing[role] = false;
+		if (all_idle()) {
 			gpu->m_idle.SignalAll();
 		}
 	}

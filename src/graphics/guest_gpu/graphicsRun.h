@@ -78,6 +78,21 @@ private:
 	static bool       ProcessGraphicsQueue(GuestGpu* gpu, Submission& submission);
 	static bool       ProcessComputeQueue(GuestGpu* gpu, Submission& submission);
 	static void       ThreadRun(void* data);
+	// Thread split by guest queue (start-up switch: file C:/Dev/kyty_threadsplit_on). Role 0 works on
+	// the graphics queue and on commands sent to the GPU thread, role 1 on the compute queues. Stage 1:
+	// the two take strict turns at the renderer (m_turn), so nothing runs side by side yet.
+	static void       ComputeThreadRun(void* data);
+	static void       ThreadLoop(GuestGpu* gpu, uint32_t role);
+	// A fair lock: whoever asked first gets the next turn. Spins shortly, then sleeps.
+	class TurnLock {
+	public:
+		void Lock();
+		void Unlock();
+
+	private:
+		std::atomic<uint64_t> m_next {0}, m_serving {0};
+	};
+	struct TurnScope;
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
 	RenderContext&                                 m_renderer;
@@ -96,9 +111,11 @@ private:
 	std::deque<std::shared_ptr<FastRequest>>       m_fast;
 	std::atomic_uint32_t                           m_pending_fast {0};
 	std::atomic_uint32_t                           m_pending_commands {0};
-	uint32_t                                       m_next_queue        = 0;
+	std::array<uint32_t, 2>                        m_next_queue {};
 	uint32_t                                       m_submission_count  = 0;
-	bool                                           m_processing        = false;
+	std::array<bool, 2>                            m_processing {};
+	bool                                           m_split             = false;
+	TurnLock                                       m_turn;
 	bool                                           m_accepting         = true;
 	bool                                           m_stopping          = false;
 	bool                                           m_shutdown_complete = false;
@@ -109,6 +126,7 @@ private:
 
 	std::atomic_int m_done_num = 0;
 	std::jthread    m_thread;
+	std::jthread    m_compute_thread;
 
 	friend class CommandProcessor;
 };
