@@ -100,6 +100,9 @@ private:
 	// Stage 2a (run-time switch: file C:/Dev/kyty_threadsplit_packets): a thread that has held the
 	// renderer for a time slice hands it over between two of its packets if the other thread waits.
 	void YieldTurn();
+	// Stage 3b: the renderer handed over while the calling thread waits for the GPU (masterSemaphore.h).
+	static bool PauseRelease();
+	static void PauseAcquire();
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
 	RenderContext&                                 m_renderer;

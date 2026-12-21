@@ -821,21 +821,21 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		options.stage              = ShaderType::Compute;
 		options.input_info.compute = &input_info;
 		runtime.workgroup_counts   = input_info.workgroup_counts;
-		runtime.call_table_generation = m_split_generation;
+		runtime.call_table_generation = Rec().split_generation;
 		runtime.indirect_args_address = input_info.indirect_args_address;
 		runtime.indirect_thread_dimensions =
 		    input_info.indirect_args_address != 0u && input_info.dispatch_thread_dimensions;
 		runtime.indirect_group_size = {input_info.threads_num[0], input_info.threads_num[1],
 		                               input_info.threads_num[2]};
 	}
-	m_lookup_key.stage           = options.stage;
-	m_lookup_key.hash            = params.hash;
-	m_lookup_key.user_data_count = params.user_data_count;
-	m_lookup_key.split_target    = options.stage == ShaderType::Compute && m_split_pass != 0u
-	                                   ? m_split_targets[m_split_pass - 1u]
+	Rec().lookup_key.stage           = options.stage;
+	Rec().lookup_key.hash            = params.hash;
+	Rec().lookup_key.user_data_count = params.user_data_count;
+	Rec().lookup_key.split_target    = options.stage == ShaderType::Compute && Rec().split_pass != 0u
+	                                   ? Rec().split_targets[Rec().split_pass - 1u]
 	                                   : UINT64_MAX;
-	BuildStageStaticKey(input_info, m_lookup_key.static_state);
-	auto entry = m_program_cache.find(m_lookup_key);
+	BuildStageStaticKey(input_info, Rec().lookup_key.static_state);
+	auto entry = m_program_cache.find(Rec().lookup_key);
 	if (m_draw_scan) {
 		// Draw look-ahead: queue this program's walk. Programs with call tables refresh their source
 		// first, and unknown programs translate: both happen when the draw executes.
@@ -908,10 +908,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const auto diag_restore_start = std::chrono::steady_clock::now();
 			if (source_changed && cached.RestoreLinkedPlan()) source_changed = false;
 			m_split_diag.restore += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_restore_start).count();
-			if (m_split_prewalk) {
+			if (Rec().split_prewalk) {
 				// Collecting pre-walks: this pass's walk is queued; it dispatches later as usual.
-				if (!source_changed && m_split_pass != 0u) {
-					auto& job     = m_prewalk_jobs.emplace_back();
+				if (!source_changed && Rec().split_pass != 0u) {
+					auto& job     = Rec().prewalk_jobs.emplace_back();
 					job.program   = &cached;
 					job.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 					job.runtime   = runtime;
@@ -920,14 +920,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 			// A pre-walk of this dispatch with the same user data replaces the walk.
 			const ShaderRecompiler::IR::SrtPrewalk* prewalk = nullptr;
-			if (!source_changed && m_split_pass != 0u && cached.prewalk_generation == m_split_generation &&
+			if (!source_changed && Rec().split_pass != 0u && cached.prewalk_generation == Rec().split_generation &&
 			    cached.prewalk.ok && std::ranges::equal(cached.prewalk_user_data, runtime.user_data))
 				prewalk = &cached.prewalk;
 			cached.prewalk_generation = 0;
 			const auto diag_find_start = std::chrono::steady_clock::now();
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data, prewalk);
 			m_split_diag.find += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_find_start).count();
-			if (m_split_pass == 0u) {
+			if (Rec().split_pass == 0u) {
 				m_split_diag.find0 += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_find_start).count();
 				m_split_diag.refresh0 += std::chrono::duration<double, std::milli>(diag_restore_start - diag_refresh_start).count();
 			}
@@ -942,7 +942,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if (module != nullptr)
 					DiagRepeatRecord(options.stage == ShaderType::Compute ? 1u : 0u, &cached, runtime, cached.resources, loads);
 			} else {
-				const bool may_yield = options.stage == ShaderType::Compute && m_split_pass == 0u && !m_split_prewalk &&
+				const bool may_yield = options.stage == ShaderType::Compute && Rec().split_pass == 0u && !Rec().split_prewalk &&
 				                       ShaderRecompiler::IR::SrtWalkerYieldArmed();
 				if (may_yield) ShaderRecompiler::IR::SrtWalkerAllowYield(true);
 				module = cached.FindModule<false>(runtime, push_data, prewalk);
@@ -955,7 +955,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		if (module != nullptr) return bind(*module);
 	}
-	if (m_split_prewalk) return nullptr; // nothing is translated while collecting pre-walks
+	if (Rec().split_prewalk) return nullptr; // nothing is translated while collecting pre-walks
 	CancelDrawWalks(); // translation replaces plans the queued walks may be using
 
 	options.shader_hash     = params.hash;
@@ -979,21 +979,21 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			std::fprintf(stderr, "[diag] skipping dispatches of CS addr=0x%016llx hash=0x%016llx: %s; code:%s\n",
 			             static_cast<unsigned long long>(params.Base()), static_cast<unsigned long long>(params.hash),
 			             failure.c_str(), words.c_str());
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			m_program_cache.emplace(Rec().lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
 			                 params.hash, source.unsupported_call_pc);
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			m_program_cache.emplace(Rec().lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
 	}
 	if (entry == m_program_cache.end() && options.stage == ShaderType::Compute && SplitTableCalls() &&
 	    std::ranges::count_if(source.calls, &ShaderRecompiler::ShaderSource::Call::table) == 1) {
 		// Pass 0 (the plain key) links the first function and keeps lanes with unlinkable targets.
-		source.split_target = m_lookup_key.split_target == UINT64_MAX ? 0u : m_lookup_key.split_target;
+		source.split_target = Rec().lookup_key.split_target == UINT64_MAX ? 0u : Rec().lookup_key.split_target;
 	}
 	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
@@ -1026,7 +1026,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					ShaderRecompiler::MarkFunctionUnlinkable(blamed->address);
 					if (own_pass) {
 						if (entry == m_program_cache.end())
-							m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+							m_program_cache.emplace(Rec().lookup_key, Program {.skip_dispatch = true});
 						else
 							entry->second.skip_dispatch = true;
 						return nullptr;
@@ -1046,7 +1046,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto retained = !source.calls.empty()
 		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
 		                    : nullptr;
-		entry = m_program_cache.emplace(m_lookup_key, Program {
+		entry = m_program_cache.emplace(Rec().lookup_key, Program {
 		    .call_source   = std::move(retained),
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
@@ -1702,7 +1702,7 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 		static uint64_t all = 0, passes = 0;
 		static auto     last = std::chrono::steady_clock::now();
 		all++;
-		if (m_split_pass != 0u) passes++;
+		if (Rec().split_pass != 0u) passes++;
 		if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
 			std::fprintf(stderr, "[diag] compute program lookups 2s: %llu, of split passes %llu\n",
 			             (unsigned long long)all, (unsigned long long)passes);
@@ -1747,18 +1747,18 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
 	const auto diag_get_start = std::chrono::steady_clock::now();
-	g_diag_in_split_pass = m_split_pass != 0u;
+	g_diag_in_split_pass = Rec().split_pass != 0u;
 	const auto* module = GetProgram(params, input_info, push_data);
 	g_diag_in_split_pass = false;
 	m_split_diag.get_program += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diag_get_start).count();
-	if (m_split_pass == 0u && module != nullptr) {
+	if (Rec().split_pass == 0u && module != nullptr) {
 		// [diag] Split dispatches whose user data equals the previous dispatch of the same program
 		// (only those could reuse last frame's pass materialization).
 		static std::unordered_map<uint64_t, std::vector<uint32_t>> last_user;
 		static uint64_t same = 0, different = 0;
 		static std::array<uint64_t, 64> changed_words {};
 		static auto     last = std::chrono::steady_clock::now();
-		const auto entry0 = m_program_cache.find(m_lookup_key);
+		const auto entry0 = m_program_cache.find(Rec().lookup_key);
 		if (entry0 != m_program_cache.end() && entry0->second.call_source && entry0->second.call_source->split_target == 0u &&
 		    !entry0->second.call_source->split_functions.empty()) {
 			const std::vector<uint32_t> now_user(params.user_data.begin(), params.user_data.begin() + params.user_data_count);
@@ -1783,14 +1783,14 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 			}
 		}
 	}
-	if (m_split_pass == 0u) {
+	if (Rec().split_pass == 0u) {
 		// Pass 0 of a split table-call program names the passes that follow: one per function.
-		m_split_targets.clear();
-		m_split_hash = params.hash;
-		const auto entry = m_program_cache.find(m_lookup_key);
+		Rec().split_targets.clear();
+		Rec().split_hash = params.hash;
+		const auto entry = m_program_cache.find(Rec().lookup_key);
 		if (module != nullptr && !module->info.info.uses_gds && entry != m_program_cache.end() &&
 		    entry->second.call_source && entry->second.call_source->split_target == 0u) {
-			m_split_targets = entry->second.call_source->split_functions;
+			Rec().split_targets = entry->second.call_source->split_functions;
 		}
 	}
 	{
@@ -1822,19 +1822,19 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 			return result;
 		}();
 		if (skip.address != 0 && params.Base() == skip.address) {
-			if (m_split_pass == 0u) {
+			if (Rec().split_pass == 0u) {
 				static std::atomic<uint32_t> reported {0};
-				const auto passes = static_cast<uint32_t>(1u + m_split_targets.size());
+				const auto passes = static_cast<uint32_t>(1u + Rec().split_targets.size());
 				if (reported.exchange(passes) != passes) {
 					std::string targets;
-					for (size_t i = 0; i < m_split_targets.size(); ++i)
-						targets += fmt::format(" {}:{:x}", i + 1u, m_split_targets[i]);
+					for (size_t i = 0; i < Rec().split_targets.size(); ++i)
+						targets += fmt::format(" {}:{:x}", i + 1u, Rec().split_targets[i]);
 					std::fprintf(stderr, "[diag] skip-pass: shader at 0x%016llx has %u passes:%s\n",
 					             static_cast<unsigned long long>(skip.address), passes, targets.c_str());
 					std::fflush(stderr);
 				}
 			}
-			const bool in_range = m_split_pass >= skip.first && m_split_pass <= skip.last;
+			const bool in_range = Rec().split_pass >= skip.first && Rec().split_pass <= skip.last;
 			if (in_range != skip.invert) return nullptr;
 		}
 	}
@@ -2136,27 +2136,27 @@ private:
 } // namespace
 
 void PipelineCache::RunPrewalks() {
-	if (m_prewalk_jobs.empty()) return;
+	if (Rec().prewalk_jobs.empty()) return;
 	static PrewalkPool pool;
 	// [diag] Pre-walks per 2 s, how many the GPU thread must repeat, and the time the batch took.
 	static uint64_t diag_jobs = 0, diag_failed = 0;
 	static double   diag_ms   = 0.0;
 	static auto     diag_last = std::chrono::steady_clock::now();
 	const auto      start     = std::chrono::steady_clock::now();
-	const auto      generation = m_split_generation;
+	const auto      generation = Rec().split_generation;
 	const std::function<void(size_t)> job = [&](size_t index) {
-		auto& j = m_prewalk_jobs[index];
+		auto& j = Rec().prewalk_jobs[index];
 		j.runtime.user_data = j.user_data;
 		ShaderRecompiler::IR::PrewalkSrt(j.program->resource_plan, j.runtime, j.program->prewalk);
 		j.program->prewalk_user_data = j.user_data;
 		j.program->prewalk_generation = generation;
 	};
-	pool.Run(m_prewalk_jobs.size(), job);
+	pool.Run(Rec().prewalk_jobs.size(), job);
 	const auto now = std::chrono::steady_clock::now();
 	diag_ms += std::chrono::duration<double, std::milli>(now - start).count();
-	diag_jobs += m_prewalk_jobs.size();
-	for (const auto& j: m_prewalk_jobs) diag_failed += j.program->prewalk.ok ? 0u : 1u;
-	m_prewalk_jobs.clear();
+	diag_jobs += Rec().prewalk_jobs.size();
+	for (const auto& j: Rec().prewalk_jobs) diag_failed += j.program->prewalk.ok ? 0u : 1u;
+	Rec().prewalk_jobs.clear();
 	if (now - diag_last > std::chrono::seconds(2)) {
 		std::fprintf(stderr, "[diag] split pre-walks 2s: %llu walks, %llu left to the GPU thread, %.1f ms waiting\n",
 		             (unsigned long long)diag_jobs, (unsigned long long)diag_failed, diag_ms);
@@ -2337,8 +2337,8 @@ const ShaderRecompiler::IR::SrtPrewalk* PipelineCache::TakeDrawWalk(Program& pro
 }
 
 bool PipelineCache::SplitPrefetchNeeded() const {
-	return std::ranges::any_of(m_split_targets, [&](uint64_t target) {
-		return !m_split_ready.contains({m_split_hash, target});
+	return std::ranges::any_of(Rec().split_targets, [&](uint64_t target) {
+		return !m_split_ready.contains({Rec().split_hash, target});
 	});
 }
 
@@ -2391,7 +2391,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
-	if (m_split_pass != 0u) m_split_ready.emplace(m_split_hash, m_split_targets[m_split_pass - 1u]);
+	if (Rec().split_pass != 0u) m_split_ready.emplace(Rec().split_hash, Rec().split_targets[Rec().split_pass - 1u]);
 	if (!inserted) {
 		return pipeline;
 	}

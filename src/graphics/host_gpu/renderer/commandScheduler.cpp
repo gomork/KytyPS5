@@ -1020,6 +1020,37 @@ void CommandScheduler::Wait(uint64_t tick) {
 	}
 }
 
+void CommandScheduler::WaitPaused(uint64_t tick, Common::Mutex& held) {
+	if (!m_reserve || !g_is_gpu_thread || !OverlapPolicy()) {
+		Wait(tick);
+		return;
+	}
+	// As Wait: every open buffer up to the tick is submitted first.
+	if (tick >= m_master.CurrentTick()) (void)CurrentTick();
+	EXIT_IF(tick >= m_master.CurrentTick());
+	const auto me = Recorder();
+	if (m_first[me] != 0u && m_first[me] <= tick) {
+		CheckActive();
+		Submit();
+		BeginNext();
+	}
+	if (const auto theirs = m_first[1u - me]; theirs != 0u && theirs <= tick) SubmitOtherRecorder();
+	if (IsFree(tick)) return;
+	// Only with nothing recorded in the caller's buffer: the other thread may submit it meanwhile.
+	if (Cmd().IsInvalid() || Cmd().Recorded()) {
+		m_master.Wait(tick);
+		return;
+	}
+	held.Unlock();
+	if (RendererPauseRelease()) {
+		m_master.Wait(tick);
+		RendererPauseAcquire();
+	} else {
+		m_master.Wait(tick);
+	}
+	held.Lock();
+}
+
 void CommandScheduler::PopPendingOperations() {
 	for (;;) {
 		PendingOperation operation;

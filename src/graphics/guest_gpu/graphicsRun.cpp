@@ -54,7 +54,7 @@ static bool FastRequestsInWaitApply() {
 		checked = now;
 		on      = !std::filesystem::exists("C:/Dev/kyty_waitfaults_off");
 	}
-	return g_gpu_state != nullptr && on;
+	return g_gpu_state != nullptr && on && !RendererPaused();
 }
 
 static void ServeFastRequestsInWait() {
@@ -132,6 +132,42 @@ uint64_t TurnSliceTicks() {
 }
 } // namespace
 
+namespace {
+// Stage 3b (run-time switch: file C:/Dev/kyty_threadsplit_pause, with the recorders ordered by conflict):
+// the renderer handed over during a GPU wait.
+std::atomic<uint64_t> g_diag_pauses {0}, g_diag_pause_ns {0};
+thread_local std::chrono::steady_clock::time_point t_pause_begin;
+bool PauseOn() {
+	static int64_t checked = 0; // read and written under the turn lock
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_pause");
+	}
+	return on;
+}
+} // namespace
+
+bool GuestGpu::PauseRelease() {
+	auto* gpu = g_gpu_state;
+	if (gpu == nullptr || !gpu->m_split || !PauseOn()) return false;
+	t_pause_begin = std::chrono::steady_clock::now();
+	gpu->m_turn.Unlock();
+	return true;
+}
+
+void GuestGpu::PauseAcquire() {
+	auto* gpu = g_gpu_state;
+	gpu->m_turn.Lock();
+	gpu->m_renderer.GetCommandScheduler().FlushOtherStream();
+	const auto ns = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_pause_begin).count());
+	t_turn_yielded_ns += ns; // not time holding the renderer
+	t_turn_begin_tsc = __rdtsc();
+	g_diag_pauses.fetch_add(1, std::memory_order_relaxed);
+	g_diag_pause_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+
 void GuestGpu::YieldTurn() {
 	if (!m_split || !m_turn.HasWaiter()) return;
 	if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) return;
@@ -182,11 +218,14 @@ struct GuestGpu::TurnScope {
 			std::fprintf(stderr,
 			             "[diag] thread split 2s (ms/s): graphics thread holds the renderer %.0f, waits for it %.0f (%llu turns); "
 			             "compute thread holds it %.0f, waits for it %.0f (%llu turns); handed over between packets: "
-			             "%llu times by the graphics thread, %llu by the compute thread\n",
+			             "%llu times by the graphics thread, %llu by the compute thread; handed over during GPU waits: %llu "
+			             "times, %.0f ms/s\n",
 			             hold0, wait0, static_cast<unsigned long long>(g_diag_turns[0].exchange(0)), hold1, wait1,
 			             static_cast<unsigned long long>(g_diag_turns[1].exchange(0)),
 			             static_cast<unsigned long long>(g_diag_turn_yields[0].exchange(0)),
-			             static_cast<unsigned long long>(g_diag_turn_yields[1].exchange(0)));
+			             static_cast<unsigned long long>(g_diag_turn_yields[1].exchange(0)),
+			             static_cast<unsigned long long>(g_diag_pauses.exchange(0)),
+			             static_cast<double>(g_diag_pause_ns.exchange(0)) / 1e6 / seconds);
 		}
 		m_gpu->m_turn.Unlock();
 	}
@@ -823,6 +862,7 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_state = gpu;
 	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
+	SetRendererPause(&GuestGpu::PauseRelease, &GuestGpu::PauseAcquire);
 	DiagMarkGpuThread();
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(

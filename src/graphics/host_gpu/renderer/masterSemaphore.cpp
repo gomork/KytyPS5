@@ -110,6 +110,31 @@ void ServeFastRequests() {
 	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) g_wait_service();
 }
 
+namespace {
+bool (*g_pause_release)() = nullptr;
+void (*g_pause_acquire)() = nullptr;
+thread_local bool t_renderer_paused = false;
+} // namespace
+
+void SetRendererPause(bool (*release)(), void (*acquire)()) {
+	g_pause_release = release;
+	g_pause_acquire = acquire;
+}
+bool RendererPauseRelease() {
+	if (g_pause_release == nullptr || t_renderer_paused) return false;
+	t_renderer_paused = true; // before the hand-over: from here on this thread touches nothing shared
+	if (g_pause_release()) return true;
+	t_renderer_paused = false;
+	return false;
+}
+void RendererPauseAcquire() {
+	g_pause_acquire();
+	t_renderer_paused = false;
+}
+bool RendererPaused() {
+	return t_renderer_paused;
+}
+
 void SetMasterWaitService(void (*service)(), bool (*applies)()) {
 	g_wait_service_applies = applies;
 	g_wait_service         = service;
@@ -195,8 +220,10 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	const auto diag_ns = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - diag_start).count());
 	DiagAddGpuThreadWait(diag_ns);
-	DiagNoteGuestQueueWait(diag_ns, diag_other_ready);
-	DiagNoteTickWait(tick, diag_host, DiagHostClock());
+	if (!t_renderer_paused) { // their counters belong to whoever has the renderer
+		DiagNoteGuestQueueWait(diag_ns, diag_other_ready);
+		DiagNoteTickWait(tick, diag_host, DiagHostClock());
+	}
 	if (result == vk::Result::eErrorDeviceLost) {
 		DiagReportDeviceFault(m_graphics);
 		EXIT("GPU wait failed: ErrorDeviceLost, tick=%llu\n", static_cast<unsigned long long>(tick));

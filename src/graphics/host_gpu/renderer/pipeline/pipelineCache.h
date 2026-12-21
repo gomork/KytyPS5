@@ -14,6 +14,7 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -32,6 +33,9 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// The caller's recorder in the thread split by guest queue (render.h, commandScheduler.cpp).
+extern thread_local uint32_t g_gpu_recorder;
 
 struct GraphicContext;
 struct ShaderParams;
@@ -217,11 +221,11 @@ public:
 	// Split table calls: a compute dispatch whose shader picks material functions from a call
 	// table runs once per linked function (see ShaderSource::split_target). The renderer starts
 	// at pass 0; GetComputeProgram for pass 0 records the passes that follow.
-	void     BeginSplitDispatch() { m_split_pass = 0; m_split_targets.clear(); ++m_split_generation; }
+	void     BeginSplitDispatch() { Rec().split_pass = 0; Rec().split_targets.clear(); ++Rec().split_generation; }
 	// Split-pass pre-walks: while collecting, program lookups of passes 1..N queue their SRT walk and
 	// return no program; RunPrewalks then walks them on worker threads.
-	void SetSplitPrewalk(bool on) { m_split_prewalk = on; }
-	[[nodiscard]] bool SplitPrewalkActive() const { return m_split_prewalk; }
+	void SetSplitPrewalk(bool on) { Rec().split_prewalk = on; }
+	[[nodiscard]] bool SplitPrewalkActive() const { return Rec().split_prewalk; }
 	void RunPrewalks();
 	[[nodiscard]] static bool SplitPrewalkEnabled();
 	// Draw look-ahead: the command processor scans the draws that follow (BeginDrawScan .. EndDrawScan),
@@ -237,11 +241,11 @@ public:
 	// [diag] KYTY_DIAG_REPEAT=1: at each flip, how many stage lookups repeated the previous frame's
 	// program and user data, with the same walk and the same resources, on unchanged pages.
 	void DiagFrameEnd();
-	void     SetSplitPass(uint32_t pass) { m_split_pass = pass; }
-	[[nodiscard]] uint32_t SplitPassCount() const { return 1u + static_cast<uint32_t>(m_split_targets.size()); }
-	[[nodiscard]] const std::vector<uint64_t>& SplitTargets() const { return m_split_targets; }
-	[[nodiscard]] uint64_t SplitHash() const { return m_split_hash; }
-	[[nodiscard]] uint32_t SplitPass() const { return m_split_pass; }
+	void     SetSplitPass(uint32_t pass) { Rec().split_pass = pass; }
+	[[nodiscard]] uint32_t SplitPassCount() const { return 1u + static_cast<uint32_t>(Rec().split_targets.size()); }
+	[[nodiscard]] const std::vector<uint64_t>& SplitTargets() const { return Rec().split_targets; }
+	[[nodiscard]] uint64_t SplitHash() const { return Rec().split_hash; }
+	[[nodiscard]] uint32_t SplitPass() const { return Rec().split_pass; }
 	// Whether a pass after the first may still need its pipeline built (it has not dispatched yet).
 	[[nodiscard]] bool SplitPrefetchNeeded() const;
 	// Starts building the pipeline of this program's module on a worker thread, so the passes of
@@ -322,16 +326,27 @@ private:
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
-	ProgramKey                             m_lookup_key;
-	uint32_t                               m_split_pass = 0;
-	uint64_t                               m_split_generation = 0; // Counts compute dispatches.
-	bool                                   m_split_prewalk    = false;
 	struct PrewalkJob {
 		Program*                         program = nullptr;
 		std::vector<uint32_t>            user_data;
 		ShaderRecompiler::IR::SrtRuntime runtime;
 	};
-	std::vector<PrewalkJob> m_prewalk_jobs;
+	// What belongs to the dispatch or draw being worked on. Thread split by guest queue: each recorder
+	// (g_gpu_recorder) works on one of its own, so there is a set per recorder.
+	struct PerRecorder {
+		ProgramKey              lookup_key;
+		uint32_t                split_pass    = 0;
+		bool                    split_prewalk = false;
+		std::vector<PrewalkJob> prewalk_jobs;
+		std::vector<uint64_t>   split_targets;
+		uint64_t                split_hash = 0; // Shader of the split dispatch.
+		// Counts the recorder's compute dispatches. What is read once per dispatch is kept under this
+		// number, also in the shared Program objects, so the two recorders count in ranges of their own.
+		uint64_t                split_generation = 0;
+	};
+	std::array<PerRecorder, 2>       m_per_recorder {PerRecorder {}, PerRecorder {.split_generation = uint64_t {1} << 62u}};
+	[[nodiscard]] PerRecorder&       Rec() noexcept { return m_per_recorder[g_gpu_recorder]; }
+	[[nodiscard]] const PerRecorder& Rec() const noexcept { return m_per_recorder[g_gpu_recorder]; }
 	// Draw look-ahead walks. The array never moves or resizes: workers reach a job by index and own
 	// it only between winning its state (Pending -> Running) and storing Done.
 	static constexpr size_t DrawWalkJobsMax = 384;
@@ -353,8 +368,6 @@ private:
 	} m_draw_walk_diag;
 	void RunDrawWalk(size_t index);
 	const ShaderRecompiler::IR::SrtPrewalk* TakeDrawWalk(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime);
-	std::vector<uint64_t>                  m_split_targets;
-	uint64_t                               m_split_hash = 0; // Shader of the split dispatch.
 	std::set<std::pair<uint64_t, uint64_t>> m_split_ready;   // (shader, target) passes dispatched before.
 	std::unordered_map<uint64_t, std::future<Pipeline>> m_pending_compute; // By module id.
 	vk::PipelineCache             m_driver_cache = nullptr;

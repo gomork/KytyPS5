@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 
 #include "common/common.h"
+#include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -69,6 +70,10 @@ public:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
 	void                      Wait(uint64_t tick);
+	// As Wait, for a caller whose own command buffer holds nothing and who keeps no cache state across
+	// the wait: its thread gives the renderer to the other guest queue thread meanwhile (thread split;
+	// see SetRendererPause). `held`: the context mutex, which the caller holds exactly once.
+	void                      WaitPaused(uint64_t tick, Common::Mutex& held);
 	void                      PopPendingOperations();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);

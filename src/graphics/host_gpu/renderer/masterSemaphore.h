@@ -24,6 +24,13 @@ void ServeFastRequests();
 // [diag] Frame breakdown: the GPU thread marks itself, its working time is added up, and its waits
 // in MasterSemaphore::Wait are counted separately ("[diag] frame breakdown 2s").
 void DiagMarkGpuThread();
+// Thread split by guest queue: a guest queue thread gives the renderer to the other one while it waits
+// for the GPU, at a point where its command buffer holds nothing and it keeps no cache state across
+// the wait (graphicsRun.cpp sets the two functions). Release returns false if it did not hand over.
+void SetRendererPause(bool (*release)(), void (*acquire)());
+bool RendererPauseRelease();
+void RendererPauseAcquire();
+bool RendererPaused(); // the calling thread has handed the renderer over
 void DiagAddGpuThreadWork(uint64_t ns);
 
 class MasterSemaphore {
