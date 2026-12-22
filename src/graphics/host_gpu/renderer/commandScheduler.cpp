@@ -36,6 +36,11 @@ namespace Libs::Graphics {
 thread_local uint32_t g_gpu_thread_role = 0;
 // The caller's recorder (render.h): follows the role once the compute-queue thread has its own buffer.
 thread_local uint32_t g_gpu_recorder = 0;
+// [diag] Early labels that the rule "before the oldest open tick" alone would have released before their
+// own queue's submitted work.
+static std::atomic<uint64_t> g_diag_label_too_early {0};
+// [diag] Times an older operation was queued in front of one whose tick the operations runner waited for.
+static std::atomic<uint64_t> g_diag_runner_looked_again {0};
 
 namespace {
 // Thread split, recorders ordered by conflict: inside a submission there are no access notes and no
@@ -1188,13 +1193,21 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 		if (reserve) {
 			// Two recorders queue with ticks that are not in queueing order: keep the queue in tick order,
 			// or one queue's labels would wait behind the other's later tick.
-			// An early label waits for the submitted work: everything before the oldest tick that an
-			// open buffer holds (waiting for such a tick could wait for a thread that waits for this label).
+			// An early label waits for the submitted work. Of the other recorder that is everything before
+			// the oldest tick an open buffer holds (waiting for an open buffer's tick could wait for a
+			// thread that waits for this label). Of the label's OWN queue it is everything it submitted,
+			// whatever the other recorder still has open: with both buffers open the other's oldest tick
+			// can be older than that, and a label released by it alone would tell the game that work is
+			// done which the GPU has not run yet (the game then reuses memory that work still reads).
 			uint64_t tick = 0;
 			if (early) {
 				tick = m_master.CurrentTick() - 1u;
 				for (const auto first: m_first) {
 					if (first != 0u) tick = std::min(tick, first - 1u);
+				}
+				if (const auto own = m_last_submitted[Recorder()]; own > tick) {
+					g_diag_label_too_early.fetch_add(1, std::memory_order_relaxed);
+					tick = own;
 				}
 			} else {
 				tick = CurrentTick(); // reserves the caller's tick
@@ -1225,8 +1238,10 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	uint64_t overdue = 0; // the front tick the last wait ended without
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
+		uint64_t         waited_tick = 0;
 		{
 			std::unique_lock lock(m_operation_mutex);
 			m_operation_available.wait(lock, [this, &stop] {
@@ -1235,9 +1250,29 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			if (stop.stop_requested()) {
 				return;
 			}
-			operation = std::move(m_priority_operations.front());
-			m_priority_operations.pop_front();
-			m_priority_active_tick = operation.tick;
+			// Reserved ticks (thread split): the front operation's tick can be one that a recorder's OPEN buffer
+			// holds, and an operation with an older tick can be queued in front of it afterwards (an early
+			// label of the other queue takes the tick before the oldest open one). Taken out and waited for,
+			// the front one would hold up those older, runnable ones - and a thread that waits for them while
+			// it holds the renderer then waits for ever, because only the other thread submits that buffer
+			// (seen with the compute thread handing over between packets: no tick for 20 s, 57 operations
+			// queued for the tick before the open one). So here the front operation stays queued until its
+			// tick is done, and the wait for it is short enough to see a new front.
+			if (m_reserve) {
+				waited_tick = m_priority_operations.front().tick;
+				if (overdue != 0u && waited_tick < overdue) g_diag_runner_looked_again.fetch_add(1, std::memory_order_relaxed);
+				overdue = 0u;
+				if (m_master.IsFree(waited_tick)) waited_tick = 0;
+			}
+			if (waited_tick == 0u) {
+				operation = std::move(m_priority_operations.front());
+				m_priority_operations.pop_front();
+				m_priority_active_tick = operation.tick;
+			}
+		}
+		if (waited_tick != 0u) {
+			overdue = m_master.WaitFor(waited_tick, 500'000u) ? 0u : waited_tick;
+			continue;
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {
@@ -1275,14 +1310,20 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 }
 
 void CommandScheduler::WaitPriorityOperationsRaw(uint64_t tick) {
-	std::unique_lock lock(m_operation_mutex);
-	m_operation_available.wait(lock, [this, tick] {
-		const bool active_before_or_at =
-		    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
-		const bool queued_before_or_at =
-		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
-		return !active_before_or_at && !queued_before_or_at;
-	});
+	// [diag] For the stall report: a guest queue thread that waits here with the renderer in its hands.
+	const bool mark = m_reserve && g_is_gpu_thread && !RendererPaused();
+	if (mark) SplitMark(g_gpu_thread_role, 6u);
+	{
+		std::unique_lock lock(m_operation_mutex);
+		m_operation_available.wait(lock, [this, tick] {
+			const bool active_before_or_at =
+			    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
+			const bool queued_before_or_at =
+			    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
+			return !active_before_or_at && !queued_before_or_at;
+		});
+	}
+	if (mark) SplitMark(g_gpu_thread_role, 0u);
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
@@ -1588,6 +1629,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			}
 			if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
 			submit.AddSignal(m_master.Handle(static_cast<int>(recorder)), tick);
+			m_last_submitted[recorder] = std::max(m_last_submitted[recorder], tick);
 		} else if (m_master.TwoLanes()) {
 			const int lane       = to_compute ? 1 : 0;
 			auto      dependency = m_master.LastPendingTick(1 - lane);
@@ -1794,6 +1836,7 @@ void CommandScheduler::SignalReserved(uint32_t recorder) {
 		std::lock_guard lock(m_operation_mutex);
 		m_ops_at[recorder] = false;
 	}
+	m_last_submitted[recorder] = std::max(m_last_submitted[recorder], tick);
 	g_diag_reserved_signalled++;
 }
 
@@ -1853,13 +1896,15 @@ void CommandScheduler::TakeRendererReserved() {
 			for (const auto& [text, count]: g_diag_conflict_why) why.emplace_back(count, text);
 			std::sort(why.begin(), why.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 			std::string reasons;
-			for (size_t i = 0; i < why.size() && i < 8u; ++i) reasons += " [" + std::to_string(why[i].first) + "x " + why[i].second + "]";
+			for (size_t i = 0; i < why.size() && i < 12u; ++i) reasons += " [" + std::to_string(why[i].first) + "x " + why[i].second + "]";
 			std::fprintf(stderr,
 			             "[diag] recorder overlap 2s: %llu draws/dispatches/copies began while the other buffer held work, %llu "
-			             "while it held none; %llu conflicts submitted the other buffer; %llu tick bumps; conflicts by reason:%s\n",
+			             "while it held none; %llu conflicts submitted the other buffer; %llu tick bumps; %llu early labels held "
+			             "back for their own queue's submitted work; %llu older operations overtook one waiting for an unfinished tick; conflicts by reason:%s\n",
 			             static_cast<unsigned long long>(g_diag_side_by_side), static_cast<unsigned long long>(g_diag_scopes_alone),
 			             static_cast<unsigned long long>(g_diag_conflicts), static_cast<unsigned long long>(g_diag_bumps),
-			             reasons.c_str());
+			             static_cast<unsigned long long>(g_diag_label_too_early.exchange(0)),
+			             static_cast<unsigned long long>(g_diag_runner_looked_again.exchange(0)), reasons.c_str());
 			g_diag_side_by_side = g_diag_scopes_alone = g_diag_conflicts = g_diag_bumps = 0;
 			g_diag_conflict_why.clear();
 		}

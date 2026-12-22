@@ -75,6 +75,7 @@ void CommandBufferBegin(uint64_t tick = 0); // a new command buffer starts recor
 // reported with OverlapNoteShared and keeps the full order.
 void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write); // bound to a shader
 void OverlapNoteCopy(uint64_t vaddr, uint64_t size, bool write);   // copied by the emulator
+void OverlapNoteCopyAs(uint64_t vaddr, uint64_t size, bool write, const char* why); // [diag] with a named reason
 void OverlapNoteAnywhere(bool write);
 void OverlapNoteReadsEverything();
 void OverlapNoteImmediateLabel();

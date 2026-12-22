@@ -176,10 +176,12 @@ void GuestGpu::PauseAcquire() {
 	g_diag_pause_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
-// (An experiment that had the compute queues' thread give the renderer to the graphics thread between
-// any two of its packets halved the graphics thread's blocked time, but with both command buffers open
-// most of the time it ended once in a GPU hang and once in a device loss, 2026-12-22: the order between
-// the two recorders is not safe enough for that yet. Removed; kyty_tools/patches has the diff.)
+// (An experiment, 2026-12-22: the compute queues' thread gave the renderer to the graphics thread between
+// any two of its packets. It halved the graphics thread's blocked time, but the graphics thread then
+// idled as long waiting for the compute queues' results: the frame rate went down, not up. It also found
+// a deadlock of the label operations with a command buffer left open across a hand-over, fixed in
+// CommandScheduler::PriorityOperationsThread; one run ended in a device loss whose cause is not known.
+// Removed; kyty_tools/patches has the diff.)
 void GuestGpu::YieldTurn() {
 	if (!m_split || !m_turn.HasWaiter()) return;
 	if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) return;
@@ -924,10 +926,11 @@ void GuestGpu::ThreadRun(void* data) {
 				if (gpu->m_split && same >= 2u && same <= 4u) {
 					static const char* names[] = {"running", "waiting for the renderer", "handed over, waiting for the GPU",
 					                              "handed over, waiting for operations", "handed over, publishing",
-					                              "holding the renderer, waiting for the other thread's download window"};
+					                              "holding the renderer, waiting for the other thread's download window",
+					                              "holding the renderer, waiting for operations"};
 					std::fprintf(stderr, "[stall] no tick for %u s. graphics thread: %s; compute thread: %s; turn lock: ticket %llu "
 					             "served, %llu given\n",
-					             same * 5u, names[std::min(SplitMarked(0), 5u)], names[std::min(SplitMarked(1), 5u)],
+					             same * 5u, names[std::min(SplitMarked(0), 6u)], names[std::min(SplitMarked(1), 6u)],
 					             static_cast<unsigned long long>(gpu->m_turn.DiagServing()),
 					             static_cast<unsigned long long>(gpu->m_turn.DiagNext()));
 					gpu->m_renderer.GetCommandScheduler().DiagStallState();

@@ -59,6 +59,9 @@ public:
 
 	void Refresh();
 	void Wait(uint64_t tick);
+	// Until the tick is done or the time is over (true: done). For a waiter that has to look again at what
+	// it waits for: no wait service, no diagnostics.
+	[[nodiscard]] bool WaitFor(uint64_t tick, uint64_t timeout_ns);
 
 	// Two lanes (second host queue). Ticks stay global: one per command buffer, in recording order.
 	// Each lane has a timeline semaphore of its own, signalled with the ticks of the buffers submitted

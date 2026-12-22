@@ -707,7 +707,7 @@ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> f
 		const auto id = FindBuffer(address, 4u);
 		if (IsBufferInvalid(id)) continue;
 		// A copy that reads what a shader wrote: after the other recorder's writes of it (thread split).
-		OverlapNoteCopy(address, 4u, false);
+		OverlapNoteCopyAs(address, 4u, false, "the walker's dwords copied on the GPU");
 		const auto& buffer = m_slot_buffers[id];
 		copies.push_back({buffer.Handle(), vk::BufferCopy {buffer.Offset(address), dst_offset + uint64_t {index} * 4u, 4u}});
 	}

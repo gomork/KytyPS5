@@ -201,6 +201,7 @@ private:
 	// Per recorder: the oldest tick its open buffer holds (m_reserved is the newest; they differ after a
 	// Bump). The buffer is submitted with the newest, which finishes them all.
 	std::array<uint64_t, 2>      m_first {};
+	std::array<uint64_t, 2>      m_last_submitted {}; // per recorder: the newest tick it submitted or signalled
 	bool                         m_no_older_first = false; // a conflict submits the other's buffer whatever its tick
 	void                         Bump();
 	[[nodiscard]] uint32_t       Recorder() const noexcept { return OnStream1() ? 1u : 0u; }

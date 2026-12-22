@@ -157,6 +157,53 @@ void DiagNoteGuestQueueWait(uint64_t ns, bool other_ready); // [diag] graphicsRu
 uint64_t DiagHostClock();                                            // [diag] commandScheduler.cpp
 void     DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end); // [diag] commandScheduler.cpp
 
+bool MasterSemaphore::WaitFor(uint64_t tick, uint64_t timeout_ns) {
+	if (IsFree(tick)) return true;
+	Refresh();
+	if (IsFree(tick)) return true;
+	vk::SemaphoreWaitInfo wait_info {};
+	wait_info.semaphoreCount = 1;
+	wait_info.pSemaphores    = &m_semaphore;
+	wait_info.pValues        = &tick;
+	std::array<vk::Semaphore, 2> lane_semaphores {};
+	std::array<uint64_t, 2>      lane_values {};
+	if (TwoLanes()) {
+		uint32_t count = 0;
+		{
+			std::unique_lock lock(m_lane_mutex);
+			// As in Wait: a tick that was not given out yet is in no lane's list.
+			if (!m_lane_submitted.wait_for(lock, std::chrono::nanoseconds(timeout_ns),
+			                               [&] { return m_current_tick.load(std::memory_order_acquire) > tick; })) {
+				return false;
+			}
+			for (size_t lane = 0; lane < 2u; ++lane) {
+				const auto& pending = m_pending[lane];
+				const auto  after   = std::upper_bound(pending.begin(), pending.end(), tick);
+				if (after == pending.begin()) continue;
+				lane_semaphores[count] = lane == 0 ? m_semaphore : m_second;
+				lane_values[count]     = *(after - 1);
+				count++;
+			}
+		}
+		if (count == 0u) {
+			Refresh();
+			return IsFree(tick);
+		}
+		wait_info.semaphoreCount = count;
+		wait_info.pSemaphores    = lane_semaphores.data();
+		wait_info.pValues        = lane_values.data();
+	}
+	const auto result = m_graphics.device.waitSemaphores(&wait_info, timeout_ns);
+	if (result == vk::Result::eTimeout) return false;
+	if (result == vk::Result::eErrorDeviceLost) {
+		DiagReportDeviceFault(m_graphics);
+		EXIT("GPU wait failed: ErrorDeviceLost, tick=%llu\n", static_cast<unsigned long long>(tick));
+	}
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	Refresh();
+	return IsFree(tick);
+}
+
 void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
 		return;

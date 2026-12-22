@@ -306,7 +306,10 @@ struct OverlapOpen {
 	uint32_t    notes  = 0;
 } g_ov_by[2]; // per recorder
 OverlapOpen& OvNow() { return g_ov_by[g_gpu_recorder]; }
+// [diag] A caller names its conflicts (the reason shown in "recorder overlap 2s").
+thread_local const char* t_overlap_why_as = nullptr;
 void OverlapDepend(uint64_t tick, const char* why) {
+	if (t_overlap_why_as != nullptr) why = t_overlap_why_as;
 	if (tick > OvNow().dep) {
 		OvNow().dep = tick;
 		OvNow().why = why;
@@ -444,6 +447,12 @@ void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write) {
 // A range the emulator copies from or to (uploads, merges, readback and download copies).
 void OverlapNoteCopy(uint64_t vaddr, uint64_t size, bool write) {
 	OverlapNote(vaddr, size, write ? OverlapAccess::CopyWrite : OverlapAccess::CopyRead);
+}
+
+void OverlapNoteCopyAs(uint64_t vaddr, uint64_t size, bool write, const char* why) {
+	t_overlap_why_as = why;
+	OverlapNote(vaddr, size, write ? OverlapAccess::CopyWrite : OverlapAccess::CopyRead);
+	t_overlap_why_as = nullptr;
 }
 
 // A shader that addresses memory directly. Reading: after every upload the other queue recorded (its
