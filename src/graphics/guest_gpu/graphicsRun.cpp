@@ -83,6 +83,17 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 			renderer.GetCommandScheduler().EnableReservedTicks();
 		}
 	}
+	// Staged pipeline, last stage: Vulkan recording and submission on a thread of their own (start-up
+	// switch; first version: not with the thread split, and not with the compute-only queue lane).
+	if (std::filesystem::exists("C:/Dev/kyty_recordthread_on")) {
+		if (m_split || std::filesystem::exists("C:/Dev/kyty_asyncqueue_on")) {
+			std::fprintf(stderr, "[record] recording thread NOT started: the thread split or the compute-only queue lane is on\n");
+		} else {
+			std::fprintf(stderr, "[record] recording thread ON: commands are recorded into a stream, replayed and submitted "
+			                     "by a thread of their own\n");
+			renderer.GetCommandScheduler().EnableRecordingThread();
+		}
+	}
 	m_thread = std::jthread(ThreadRun, this);
 	if (m_split) m_compute_thread = std::jthread(ComputeThreadRun, this);
 }

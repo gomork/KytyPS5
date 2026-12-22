@@ -69,7 +69,7 @@ struct DiagFrame {
 	static constexpr uint32_t                     Slots     = 4096;
 	uint32_t                                      next      = 0;
 	std::deque<uint32_t>                          pending;
-	std::unordered_map<VkCommandBuffer, uint32_t> open;
+	std::unordered_map<const void*, uint32_t>     open; // by command buffer wrapper
 	uint64_t                                      last_end      = 0;
 	double                                        busy_ms       = 0.0;
 	double                                        max_buffer_ms = 0.0;
@@ -376,7 +376,7 @@ void ClockSyncCalibrate(GraphicContext& graphics) {
 	ClockSyncTrack(graphics);
 }
 
-void DiagFrameBegin(GraphicContext& graphics, vk::CommandBuffer buffer) {
+void DiagFrameBegin(GraphicContext& graphics, const void* key, CommandRecorder buffer) {
 	if (!DiagFrameOn() || !Common::DiagTimingOn()) return;
 	std::lock_guard lock(g_frame_mutex);
 	if (g_frame == nullptr) {
@@ -398,15 +398,15 @@ void DiagFrameBegin(GraphicContext& graphics, vk::CommandBuffer buffer) {
 	const auto slot = f.next++ % DiagFrame::Slots;
 	buffer.resetQueryPool(f.pool, slot * 2u, 2u);
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eNone, f.pool, slot * 2u);
-	f.open[static_cast<VkCommandBuffer>(buffer)] = slot;
+	f.open[key] = slot;
 }
 
-void DiagFrameEnd(vk::CommandBuffer buffer) {
+void DiagFrameEnd(const void* key, CommandRecorder buffer) {
 	if (!DiagFrameOn()) return;
 	std::lock_guard lock(g_frame_mutex);
 	if (g_frame == nullptr) return;
 	auto& f  = *g_frame;
-	auto  it = f.open.find(static_cast<VkCommandBuffer>(buffer));
+	auto  it = f.open.find(key);
 	if (it == f.open.end()) return;
 	// [diag] C:/Dev/kyty_endstamp_top: the end stamp without waiting for the end of the pipeline, to
 	// tell a buffer's work from the latency of the end-of-pipe stamp itself.
@@ -653,6 +653,33 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 	return m_buffers[*found];
 }
 
+std::pair<vk::CommandBuffer, size_t> CommandScheduler::CommandPool::CommitDeferred() {
+	constexpr auto Busy     = std::numeric_limits<uint64_t>::max();
+	auto           gpu_tick = m_master.KnownGpuTick();
+	const auto     search   = [this, &gpu_tick](size_t begin, size_t end) -> std::optional<size_t> {
+		for (size_t index = begin; index < end; ++index) {
+			if (gpu_tick >= m_ticks[index]) return index;
+		}
+		return std::nullopt;
+	};
+	auto found = search(m_hint, m_ticks.size());
+	if (!found) {
+		m_master.Refresh();
+		gpu_tick = m_master.KnownGpuTick();
+		found    = search(m_hint, m_ticks.size());
+	}
+	if (!found) found = search(0, m_hint);
+	if (!found) found = Grow();
+	m_ticks[*found] = Busy;
+	m_hint          = (*found + 1) % m_ticks.size();
+	return {m_buffers[*found], *found};
+}
+
+void CommandScheduler::CommandPool::Retire(size_t index, uint64_t tick) {
+	EXIT_IF(index >= m_ticks.size() || m_ticks[index] != std::numeric_limits<uint64_t>::max());
+	m_ticks[index] = tick;
+}
+
 bool CommandScheduler::InDeferredOperation() noexcept {
 	return g_deferred_callback_scheduler != nullptr;
 }
@@ -842,13 +869,104 @@ uint64_t g_diag_lane_switches = 0, g_diag_lane_flushes = 0, g_diag_lane_required
 
 void SetOverlapHostLane(int lane); // shaderResourceBarrier.cpp
 
+void CommandScheduler::EnableRecordingThread() {
+	// One recorder and one lane: the stream stands for the one open command buffer.
+	EXIT_IF(m_deferred || m_streams || m_reserve || m_async_pool != nullptr);
+	// What the renderer's start recorded into a Vulkan buffer of its own goes to the queue first.
+	const bool open = !m_command.IsInvalid();
+	if (open) Submit();
+	m_deferred         = true;
+	m_command.m_stream = &m_stream;
+	m_recording_thread = std::jthread([this] { RecordingThread(); });
+	if (open) BeginCommand();
+}
+
+// Until the recording thread has given every submission handed to it to the queue.
+void CommandScheduler::WaitRecorded() {
+	if (!m_deferred) return;
+	const auto target = m_recorded_tick.load(std::memory_order_acquire);
+	for (auto done = m_submitted_tick.load(std::memory_order_acquire); done < target;
+	     done = m_submitted_tick.load(std::memory_order_acquire)) {
+		m_submitted_tick.wait(done, std::memory_order_acquire);
+	}
+}
+
+void CommandScheduler::RecordingThread() {
+
+	vk::CommandBuffer buffer       = nullptr;
+	size_t            buffer_index = 0;
+	const auto        acquire      = [this, &buffer, &buffer_index] {
+		if (buffer == nullptr) {
+			std::tie(buffer, buffer_index) = m_command_pool.CommitDeferred();
+			vk::CommandBufferBeginInfo begin_info {};
+			begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+			EXIT_NOT_IMPLEMENTED(buffer.begin(&begin_info) != vk::Result::eSuccess);
+		}
+		return buffer;
+	};
+	for (;;) {
+		auto chunk = m_chunk_queue.Pop();
+		if (chunk == nullptr) break;
+		CommandStream::Replay(*chunk, acquire, [&](const CommandStream::Entry& entry) {
+			EXIT_IF(entry.kind != CommandStream::RecordKind::Submit);
+			SubmitRecorded(buffer, buffer_index, *static_cast<const RecordedSubmit*>(entry.Payload()));
+		});
+		m_chunk_queue.Recycle(std::move(chunk));
+	}
+	// A scheduler only stops after its last submission.
+	EXIT_IF(buffer != nullptr);
+}
+
+void CommandScheduler::SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index, const RecordedSubmit& recorded) {
+	if (buffer != nullptr) {
+		EXIT_NOT_IMPLEMENTED(buffer.end() != vk::Result::eSuccess);
+	}
+	// A submission without commands still signals its tick.
+	auto                            submit = recorded.info;
+	vk::TimelineSemaphoreSubmitInfo timeline_info {};
+	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
+	timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
+	timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
+	timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
+	vk::SubmitInfo submit_info {};
+	submit_info.pNext                = &timeline_info;
+	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
+	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
+	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
+	submit_info.commandBufferCount   = buffer != nullptr ? 1u : 0u;
+	submit_info.pCommandBuffers      = buffer != nullptr ? &buffer : nullptr;
+	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
+	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
+	vk::Result result;
+	{
+		Common::LockGuard lock(m_graphics.queue_mutex);
+		result = m_graphics.queue.submit(1, &submit_info, nullptr);
+	}
+	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorDeviceLost) {
+			DiagMeshCountersOnDeviceLost();
+			DiagReportDeviceFault(m_graphics);
+		}
+		EXIT("vkQueueSubmit (recording thread) failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), recorded.tick);
+	}
+	if (buffer != nullptr) {
+		m_command_pool.Retire(buffer_index, recorded.tick);
+		buffer = nullptr;
+	}
+	// Ticks are submitted in order, by this thread alone.
+	m_submitted_tick.store(recorded.tick, std::memory_order_release);
+	m_submitted_tick.notify_all();
+}
+
 // Begins the caller's command buffer (m_buffer already set) for the open lane.
 void CommandScheduler::BeginOpenBuffer() {
-	vk::CommandBufferBeginInfo begin {};
-	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-	EXIT_NOT_IMPLEMENTED(Cmd().m_buffer.begin(&begin) != vk::Result::eSuccess);
+	if (Cmd().m_stream == nullptr) {
+		vk::CommandBufferBeginInfo begin {};
+		begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+		EXIT_NOT_IMPLEMENTED(Cmd().m_buffer.begin(&begin) != vk::Result::eSuccess);
+	}
 	Cmd().m_recorded = false;
-	DiagFrameBegin(m_graphics, Cmd().m_buffer);
+	DiagFrameBegin(m_graphics, &Cmd(), Cmd().Recorder());
 	// The dynamic state describes the graphics recorder's buffer.
 	if (!OnStream1()) m_dynamic_state.Invalidate();
 	if (g_is_gpu_thread && m_async_pool) {
@@ -945,6 +1063,11 @@ void CommandScheduler::Shutdown() {
 		Submit();
 	}
 	m_master.Wait(m_master.CurrentTick() - 1);
+	if (m_recording_thread.joinable()) {
+		// Every recorded submission has completed.
+		m_chunk_queue.Stop();
+		m_recording_thread.join();
+	}
 	PopPendingOperations();
 	DrainPriorityOperations();
 	m_priority_thread.request_stop();
@@ -1354,7 +1477,11 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!Cmd().IsInvalid());
 	// The next buffer starts on the lane of the last one; a dispatch or the first recorder changes it.
 	m_async_armed      = false;
-	Cmd().m_buffer = (OnStream1() ? *m_stream_pool : m_open_async && m_async_pool ? *m_async_pool : m_command_pool).Commit();
+	if (Cmd().m_stream != nullptr) {
+		Cmd().m_open = true; // the recording thread takes the Vulkan buffer when the first command arrives
+	} else {
+		Cmd().m_buffer = (OnStream1() ? *m_stream_pool : m_open_async && m_async_pool ? *m_async_pool : m_command_pool).Commit();
+	}
 	{
 		std::lock_guard lock(m_operation_mutex);
 		OpsAtTick() = false;
@@ -1565,8 +1692,30 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		Cmd().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost,
 		                                   {}, 1, &barrier, 0, nullptr, 0, nullptr);
 	}
-	DiagFrameEnd(Cmd().m_buffer);
+	DiagFrameEnd(&Cmd(), Cmd().Recorder());
 	Cmd().End();
+	if (Cmd().m_stream != nullptr) {
+		// Recording thread: the tick is given here, in submission order; the thread ends the Vulkan
+		// buffer it replayed the stream into and submits it with this record. Waiting for the tick waits
+		// for that too: the timeline only reaches it after the submission.
+		const auto tick = m_master.NextTick();
+		if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
+		submit.AddSignal(m_master.Handle(), tick);
+		if (g_is_gpu_thread) {
+			m_master.Refresh();
+			DiagQueue2Sizing(tick, m_master.KnownGpuTick());
+			OverlapSizing(tick, m_master.KnownGpuTick());
+			DiagFrameNoteCategory(OverlapLastCategory());
+		}
+		auto* recorded = m_stream.RecordSpecial<RecordedSubmit>(CommandStream::RecordKind::Submit);
+		recorded->info = submit;
+		recorded->tick = tick;
+		m_recorded_tick.store(tick, std::memory_order_release);
+		m_stream.Publish();
+		Cmd().m_open = false;
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+		return tick;
+	}
 	const auto buffer   = Cmd().m_buffer;
 	auto&      graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);

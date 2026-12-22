@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -129,6 +130,16 @@ public:
 	// shaderResourceBarrier.cpp say so) submits that buffer; the caller's own buffer is not submitted
 	// for it: if its tick is the older one it takes a newer tick as well (Bump) and keeps the old one
 	// unfinished until it is submitted, so its tick is again newer than everything it can meet.
+	// Recording thread, the last stage of the staged GPU pipeline (start-up switch: file
+	// C:/Dev/kyty_recordthread_on; not with the thread split or the compute-only queue lane). The open
+	// command buffer is a stream of recorded commands instead of a Vulkan buffer: a thread of its own
+	// replays the stream into Vulkan buffers and submits them in order, so the driver's work for every
+	// command and vkQueueSubmit leave the GPU thread. A tick still completes when the GPU finished its
+	// buffer; it only reaches the queue a little later than Submit() returns (WaitRecorded for the rare
+	// user of the queue that relies on the order of submissions there).
+	void               EnableRecordingThread();
+	[[nodiscard]] bool RecordingThreadOn() const noexcept { return m_deferred; }
+	void               WaitRecorded();
 	[[nodiscard]] bool     OverlapPolicy();
 	[[nodiscard]] uint64_t OtherOpenFirst() const noexcept { return m_first[1u - Recorder()]; }
 	void                   Conflict(const char* why);
@@ -155,6 +166,9 @@ private:
 		// The tick the buffer of the last Commit was submitted with (two recorders: it is not the tick
 		// that was current at the Commit).
 		void              Stamp(uint64_t tick) noexcept { m_ticks[m_last] = tick; }
+		// For the recording thread: a buffer that is busy until Retire() gives it the tick of its submission.
+		[[nodiscard]] std::pair<vk::CommandBuffer, size_t> CommitDeferred();
+		void                                               Retire(size_t index, uint64_t tick);
 
 	private:
 		static constexpr size_t GrowStep = 4;
@@ -234,6 +248,19 @@ private:
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
 	OperationState               m_operation_state      = OperationState::Open;
+	// Recording thread. A submission recorded into the stream: the thread submits it in order.
+	struct RecordedSubmit {
+		SubmitInfo info;
+		uint64_t   tick = 0;
+	};
+	void RecordingThread();
+	void SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index, const RecordedSubmit& recorded);
+	bool                  m_deferred = false;
+	CommandChunkQueue     m_chunk_queue;
+	CommandStream         m_stream {&m_chunk_queue};
+	std::atomic<uint64_t> m_recorded_tick {0};  // the newest tick handed to the recording thread
+	std::atomic<uint64_t> m_submitted_tick {0}; // the newest tick it gave to vkQueueSubmit
+	std::jthread          m_recording_thread;   // declared last: it stops first
 };
 
 } // namespace Libs::Graphics

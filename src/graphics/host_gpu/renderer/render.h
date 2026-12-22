@@ -131,7 +131,8 @@ public:
 
 	KYTY_CLASS_NO_COPY(CommandBuffer);
 
-	[[nodiscard]] bool IsInvalid() const noexcept { return m_buffer == nullptr; }
+	// With a stream (the recording thread, commandScheduler.h) there is no Vulkan buffer on this side.
+	[[nodiscard]] bool IsInvalid() const noexcept { return m_stream != nullptr ? !m_open : m_buffer == nullptr; }
 
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
@@ -151,7 +152,9 @@ public:
 	// [diag] The handle without the recorder bookkeeping, for timer stamps around a recorder.
 	[[nodiscard]] CommandRecorder RawForDiag() const noexcept { return Recorder(); }
 	// The recorder without the bookkeeping of Handle() (the scheduler's own begin/end commands).
-	[[nodiscard]] CommandRecorder Recorder() const noexcept { return CommandRecorder(m_buffer); }
+	[[nodiscard]] CommandRecorder Recorder() const noexcept {
+		return m_stream != nullptr ? CommandRecorder(m_stream) : CommandRecorder(m_buffer);
+	}
 	void FirstUse() const noexcept; // the buffer's first recorder: its scheduler may still change its lane
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
@@ -172,6 +175,9 @@ private:
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
+	// The recording thread's stream instead of a Vulkan buffer, and whether a command buffer is open in it.
+	CommandStream*      m_stream = nullptr;
+	bool                m_open   = false;
 	CommandScheduler*   m_owner  = nullptr;
 	mutable bool        m_recorded = false;
 	mutable RenderState m_render_state;

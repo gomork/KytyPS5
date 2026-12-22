@@ -38,6 +38,7 @@ void CommandBuffer::Begin() {
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 
+	if (m_stream != nullptr) return; // the recording thread begins the Vulkan buffer
 	auto result = m_buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
@@ -46,6 +47,7 @@ void CommandBuffer::Begin() {
 void CommandBuffer::End() const {
 	EndRendering();
 	// Not through Handle(): ending the buffer records nothing (and must not count as work in it).
+	if (m_stream != nullptr) return; // the recording thread ends the Vulkan buffer at the submit record
 	auto buffer = m_buffer;
 
 	auto result = buffer.end();

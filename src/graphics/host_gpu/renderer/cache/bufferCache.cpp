@@ -1679,6 +1679,9 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			submit_info.commandBufferCount = 1;
 			submit_info.pCommandBuffers    = &side_copy.buffer;
 			const auto wait_start = std::chrono::steady_clock::now();
+			// The copy reads what submitted command buffers wrote: with the recording thread they must
+			// have reached the queue first.
+			m_scheduler.WaitRecorded();
 			{
 				Common::LockGuard lock(graphics.queue_mutex);
 				if (const auto result = graphics.queue.submit(1, &submit_info, side_copy.fence); result != vk::Result::eSuccess) {
