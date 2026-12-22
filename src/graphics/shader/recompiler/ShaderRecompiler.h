@@ -1,6 +1,7 @@
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SHADERRECOMPILER_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SHADERRECOMPILER_H_
 
+#include <memory>
 #include "common/common.h"
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
@@ -54,6 +55,29 @@ struct ShaderSource {
 			std::vector<uint32_t> data; // Values of table_data registers for this entry.
 			bool                  operator==(const TableEntry& other) const = default;
 		};
+		// A parsed table's entries, immutable once made: the passes of one split dispatch read the same
+		// call table and share one list (copying it into every pass's source cost ~35 us per pass).
+		class TableEntryList {
+		public:
+			using List = std::vector<TableEntry>;
+			TableEntryList() = default;
+			explicit TableEntryList(List&& list): m_list(std::make_shared<const List>(std::move(list))) {}
+			[[nodiscard]] const List& Get() const noexcept {
+				static const List empty;
+				return m_list != nullptr ? *m_list : empty;
+			}
+			[[nodiscard]] size_t            size() const noexcept { return Get().size(); }
+			[[nodiscard]] bool              empty() const noexcept { return Get().empty(); }
+			[[nodiscard]] const TableEntry& operator[](size_t index) const noexcept { return Get()[index]; }
+			[[nodiscard]] auto              begin() const noexcept { return Get().begin(); }
+			[[nodiscard]] auto              end() const noexcept { return Get().end(); }
+			[[nodiscard]] bool              operator==(const TableEntryList& other) const {
+				return m_list == other.m_list || Get() == other.Get();
+			}
+
+		private:
+			std::shared_ptr<const List> m_list;
+		};
 		uint32_t instruction;
 		std::array<IR::Value, 2> target;
 		std::bitset<128> preserved_registers;
@@ -65,7 +89,7 @@ struct ShaderSource {
 		// Other registers loaded from the same entry (scalar register, byte offset in the entry),
 		// such as a data pointer passed to the function; each case sets them to its entry's values.
 		std::vector<std::pair<uint32_t, uint32_t>> table_data;
-		std::vector<TableEntry>  table_entries;
+		TableEntryList           table_entries;
 	};
 	struct Linked {
 		struct Function { uint32_t offset; uint32_t size; uint64_t address = 0; };
@@ -74,7 +98,7 @@ struct ShaderSource {
 		std::vector<Function> functions;
 		std::vector<uint32_t> observed_function;
 		// Per call site, the table entries the link used (empty for single-target calls).
-		std::vector<std::vector<Call::TableEntry>> table_entries;
+		std::vector<Call::TableEntryList> table_entries;
 		// Per call site, the single target the link used (0 for table calls).
 		std::vector<uint64_t> call_addresses;
 		// Values of decoded.link_operands' link constants, passed as extra user data.

@@ -240,7 +240,8 @@ bool SameLinkedEntries(const ShaderSource& source, const ShaderSource::Linked& l
 	    std::ranges::find(linked.functions, target, &ShaderSource::Linked::Function::address) == linked.functions.end())
 		return now == then;
 	const auto own = [&](const ShaderSource::Call::TableEntry& entry) { return entry.address == target; };
-	return std::ranges::equal(now | std::views::filter(own), then | std::views::filter(own));
+	if (now == then) return true; // the same list, or equal ones
+	return std::ranges::equal(now.Get() | std::views::filter(own), then.Get() | std::views::filter(own));
 }
 
 } // namespace
@@ -539,7 +540,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			struct TableCache {
 				uint64_t generation = 0, base = 0, bytes = 0;
 				uint32_t stride = 0, low = 0, high = 0;
-				std::vector<ShaderSource::Call::TableEntry> entries;
+				ShaderSource::Call::TableEntryList entries;
 			};
 			thread_local TableCache table_cache;
 			const auto bytes     = entries * site.table_stride;
@@ -567,7 +568,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			diag.table_read += DiagMs(diag_read);
 			diag.table_reads++;
 			const auto diag_parse = std::chrono::steady_clock::now();
-			site.table_entries.clear();
+			std::vector<ShaderSource::Call::TableEntry> parsed;
 			// (high, low) of entries without data registers, in an open-addressed set: the table has
 			// ~60,000 used rows for ~200 targets, and a node-based set cost a third of a ms per parse.
 			// Keys are never 0 (rows with a null target are skipped); 4096 targets at most (below).
@@ -583,7 +584,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 					}
 				}
 			};
-			uint64_t used_rows = 0;
+			uint64_t used_rows = 0, last_key = 0;
 			for (uint64_t entry = 0; entry < entries; ++entry) {
 				const auto first = entry * site.table_stride / sizeof(uint32_t);
 				const auto low   = words[first + site.table_dword_offset[0] / sizeof(uint32_t)];
@@ -593,36 +594,41 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				if (address == 0u) continue;
 				++used_rows;
 				if (site.table_data.empty()) {
-					if (first_sight((uint64_t {high} << 32u) | low)) {
-						site.table_entries.push_back({low, high, address, {}});
-						if (site.table_entries.size() > 4096u) break; // refused below
+					// Runs of rows share a target: only a change of target goes to the set.
+					const auto key = (uint64_t {high} << 32u) | low;
+					if (key == last_key) continue;
+					last_key = key;
+					if (first_sight(key)) {
+						parsed.push_back({low, high, address, {}});
+						if (parsed.size() > 4096u) break; // refused below
 					}
 					continue;
 				}
 				ShaderSource::Call::TableEntry candidate {low, high, address, {}};
 				for (const auto& [reg, offset]: site.table_data)
 					candidate.data.push_back(words[first + offset / sizeof(uint32_t)]);
-				if (std::ranges::find(site.table_entries, candidate) == site.table_entries.end())
-					site.table_entries.push_back(candidate);
+				if (std::ranges::find(parsed, candidate) == parsed.end())
+					parsed.push_back(candidate);
 			}
-			EXIT_NOT_IMPLEMENTED(site.table_entries.size() > 4096u);
+			EXIT_NOT_IMPLEMENTED(parsed.size() > 4096u);
 			{
 				// [diag] The table's shape, whenever it changes.
 				thread_local std::tuple<uint64_t, uint64_t, size_t> last_shape {};
-				const std::tuple<uint64_t, uint64_t, size_t> shape {entries, used_rows, site.table_entries.size()};
+				const std::tuple<uint64_t, uint64_t, size_t> shape {entries, used_rows, parsed.size()};
 				if (shape != last_shape) {
 					last_shape = shape;
 					std::fprintf(stderr, "[diag] call table at 0x%016llx: %llu rows (%llu bytes of %llu), %llu used, %zu distinct targets\n",
 					             static_cast<unsigned long long>(table.Base48()), static_cast<unsigned long long>(entries),
 					             static_cast<unsigned long long>(size), static_cast<unsigned long long>(table.GetSize()),
-					             static_cast<unsigned long long>(used_rows), site.table_entries.size());
+					             static_cast<unsigned long long>(used_rows), parsed.size());
 				}
 			}
 			// Row order does not matter to the chain; a stable order keeps the linked program
 			// unchanged while only the table's rows or data move.
-			std::ranges::sort(site.table_entries, {}, [](const ShaderSource::Call::TableEntry& entry) {
+			std::ranges::sort(parsed, {}, [](const ShaderSource::Call::TableEntry& entry) {
 				return std::pair {entry.address, entry.low};
 			});
+			site.table_entries = ShaderSource::Call::TableEntryList(std::move(parsed));
 			if (shareable)
 				table_cache = {runtime.call_table_generation, table.Base48(), bytes, site.table_stride,
 				               site.table_dword_offset[0], site.table_dword_offset[1], site.table_entries};
