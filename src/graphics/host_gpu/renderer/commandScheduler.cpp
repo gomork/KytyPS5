@@ -1020,6 +1020,20 @@ void CommandScheduler::Wait(uint64_t tick) {
 	}
 }
 
+bool CommandScheduler::SubmitForHandOver(uint64_t tick) {
+	if (!m_reserve || !g_is_gpu_thread || !OverlapPolicy()) return false;
+	if (tick >= m_master.CurrentTick()) (void)CurrentTick();
+	EXIT_IF(tick >= m_master.CurrentTick());
+	const auto me = Recorder();
+	if (m_first[me] != 0u && m_first[me] <= tick) {
+		CheckActive();
+		Submit();
+		BeginNext();
+	}
+	if (const auto theirs = m_first[1u - me]; theirs != 0u && theirs <= tick) SubmitOtherRecorder();
+	return !Cmd().IsInvalid() && !Cmd().Recorded();
+}
+
 void CommandScheduler::WaitPaused(uint64_t tick, Common::Mutex& held) {
 	if (!m_reserve || !g_is_gpu_thread || !OverlapPolicy()) {
 		Wait(tick);
@@ -1247,6 +1261,10 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 		}
 		if (const auto theirs = m_first[1u - me]; theirs != 0u && theirs <= tick) SubmitOtherRecorder();
 	}
+	WaitPriorityOperationsRaw(tick);
+}
+
+void CommandScheduler::WaitPriorityOperationsRaw(uint64_t tick) {
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(lock, [this, tick] {
 		const bool active_before_or_at =

@@ -74,6 +74,12 @@ public:
 	// the wait: its thread gives the renderer to the other guest queue thread meanwhile (thread split;
 	// see SetRendererPause). `held`: the context mutex, which the caller holds exactly once.
 	void                      WaitPaused(uint64_t tick, Common::Mutex& held);
+	// For a caller that hands the renderer over itself (the buffer cache's sync download): submits every
+	// open buffer up to the tick, as Wait does, and says whether the caller's thread may hand over now
+	// (its own command buffer then holds nothing).
+	[[nodiscard]] bool        SubmitForHandOver(uint64_t tick);
+	// WaitPriorityOperations without the submissions: for a thread that has handed the renderer over.
+	void                      WaitPriorityOperationsRaw(uint64_t tick);
 	void                      PopPendingOperations();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);

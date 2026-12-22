@@ -301,7 +301,14 @@ private:
 	void SetUnprotectedClean(uint64_t begin, uint64_t end); // lazy pages without GPU-dirty state
 	void RestoreLazy(uint64_t begin, uint64_t end);         // after a download cleaned them
 	void ProtectWrittenFromBits(const uint32_t* words, uint64_t first_word, uint64_t count);
-	uint64_t m_download_guard_begin = 0, m_download_guard_end = 0; // range a sync download works on
+	// Range a sync download works on, per guest queue thread (g_gpu_thread_role): with the thread split
+	// one thread's download can wait while the other's runs.
+	std::array<uint64_t, 2> m_download_guard_begin {}, m_download_guard_end {};
+	// Thread split, download hand-over: the pages of a downloaded window stop counting as GPU-written
+	// (except where GPU writes were recorded since); and the same for the window of the other thread's
+	// download whose bytes are published but whose thread has not got the renderer back yet.
+	void SettleDownloaded(uint64_t start, uint64_t end);
+	void SettleOtherDownload(uint64_t vaddr, uint64_t size);
 	uint32_t m_fast_fault_blocked   = 0;                           // operations that wait mid-change
 	void MigrateSharedGranules();
 	void ExpireHot(); // drops every hot mark, protecting the pages again

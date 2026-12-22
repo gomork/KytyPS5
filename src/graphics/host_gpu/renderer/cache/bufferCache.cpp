@@ -19,6 +19,9 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
+#include <immintrin.h>
+#include <thread>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <chrono>
@@ -889,6 +892,94 @@ void BufferCache::LazyScanNow() {
 	m_lazy_pending = {};
 }
 
+namespace {
+// Thread split, stage 3c (run-time switch: file C:/Dev/kyty_threadsplit_pause_dl, with kyty_threadsplit_pause):
+// a sync download for a GAME FAULT (it runs between two packets, where its thread keeps no other state)
+// hands the renderer to the other guest queue thread while the GPU copies. From the moment the copy is
+// recorded the window is clean in the cache's books, but its bytes reach guest memory only when the
+// waiting thread publishes them, which it does without the renderer. Until then the other thread keeps
+// off the window: whatever asks about its bytes waits for the publish (it waits holding the renderer,
+// which the publisher does not need).
+struct DownloadWindow {
+	std::atomic<uint64_t> begin {0}, end {0}; // end != 0: a download is waiting
+};
+std::array<DownloadWindow, 2> g_download_windows; // by g_gpu_thread_role
+// Published, but its thread has not got the renderer back to settle the pages: whoever meets the window
+// first settles it (the bytes are there; only the tracker still calls the pages GPU-written).
+std::array<DownloadWindow, 2> g_download_settle;
+thread_local bool             t_fault_command   = false; // the running ReadMemory serves another thread's fault
+thread_local bool             t_download_handed = false; // the last sync download handed the renderer over
+thread_local bool             t_no_handover     = false; // this fault is being handled again: keep the renderer
+std::atomic<uint64_t>         g_diag_dl_again {0};
+std::atomic<uint64_t>         g_diag_dl_handed {0}, g_diag_dl_handed_ns {0}, g_diag_dl_window_waits {0}, g_diag_dl_window_wait_ns {0};
+
+bool DownloadPauseOn() {
+	static int64_t checked = 0; // read and written with the renderer
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_pause_dl");
+	}
+	return on;
+}
+
+// The other guest queue thread's waiting download covers part of the range?
+bool OtherDownloadCovers(uint64_t vaddr, uint64_t size) {
+	const auto& window = g_download_windows[1u - g_gpu_thread_role];
+	const auto  end    = window.end.load(std::memory_order_acquire);
+	return end != 0u && window.begin.load(std::memory_order_acquire) < vaddr + size && vaddr < end;
+}
+
+// Until its bytes are in guest memory.
+void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
+	if (g_download_windows[1u - g_gpu_thread_role].end.load(std::memory_order_relaxed) == 0u) return;
+	if (!GuestGpu::IsGpuThread() || RendererPaused() || !OtherDownloadCovers(vaddr, size)) return;
+	const auto start = std::chrono::steady_clock::now();
+	for (uint32_t spin = 0; OtherDownloadCovers(vaddr, size); ++spin) {
+		if (spin < 2000u) {
+			_mm_pause();
+		} else {
+			std::this_thread::yield();
+		}
+	}
+	g_diag_dl_window_waits.fetch_add(1, std::memory_order_relaxed);
+	g_diag_dl_window_wait_ns.fetch_add(
+	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+	    std::memory_order_relaxed);
+}
+} // namespace
+
+void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
+	if (!m_gpu_modified_ranges.Intersects(start, end - start)) {
+		m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+		RestoreLazy(start, end);
+		return;
+	}
+	// GPU writes were recorded into the window since the download: only the pages between them.
+	uint64_t   at     = start;
+	const auto settle = [&](uint64_t first, uint64_t last) {
+		first = Common::AlignUp(first, uint64_t {4096});
+		last  = Common::AlignDown(last, uint64_t {4096});
+		if (first >= last) return;
+		m_memory_tracker.UnmarkRegionAsGpuModified(first, last - first);
+		RestoreLazy(first, last);
+	};
+	m_gpu_modified_ranges.ForEachInRange(start, end - start, [&](uint64_t first, uint64_t last) {
+		settle(at, first);
+		at = std::max(at, last);
+	});
+	settle(at, end);
+}
+
+void BufferCache::SettleOtherDownload(uint64_t vaddr, uint64_t size) {
+	if (!GuestGpu::IsGpuThread() || RendererPaused()) return;
+	const auto& pending = g_download_settle[1u - g_gpu_thread_role];
+	const auto  end     = pending.end.load(std::memory_order_acquire);
+	if (end == 0u) return;
+	const auto begin = pending.begin.load(std::memory_order_acquire);
+	if (begin < vaddr + size && vaddr < end) SettleDownloaded(begin, end);
+}
+
 bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 	if (m_fast_fault_blocked != 0 || m_write_track == nullptr || WriteTrackOff() || TrackedReadbackEnabled()) return false;
 	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
@@ -902,7 +993,15 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 	const auto start = std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 	const auto end   = std::min(std::max(start + DownloadWindowSize, vaddr + size), buffer.CpuAddress() + buffer.Size());
 	if (end > ShaderRecompiler::WriteTrackCoverage) return false;
-	if (m_download_guard_begin < end && start < m_download_guard_end) return false;
+	for (size_t thread = 0; thread < 2u; ++thread) {
+		if (m_download_guard_begin[thread] < end && start < m_download_guard_end[thread]) return false;
+	}
+	// Nor the window of a download whose thread handed the renderer over (either thread's).
+	for (const auto& window: g_download_windows) {
+		if (const auto window_end = window.end.load(std::memory_order_acquire);
+		    window_end != 0u && window.begin.load(std::memory_order_acquire) < end && start < window_end)
+			return false;
+	}
 	// Every tracked writer of the window finished, as DownloadBufferMemory requires to trust the bits.
 	constexpr uint64_t word_bytes = uint64_t {32} << 12u;
 	const auto         begin_w    = Common::AlignDown(start, word_bytes);
@@ -1300,20 +1399,26 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	WaitOtherDownload(vaddr, size);
+	SettleOtherDownload(vaddr, size);
 	const CommandBufferPlainScope overlap_scope; // a copy of a known range, then a wait
 	const DiagGpuScope            gpu_scope(m_scheduler, "buffer downloads");
 	OverlapNoteCopy(vaddr, size, false);
+	if constexpr (!async) t_download_handed = false;
 	// Fast faults served inside this download's GPU waits must not touch its range.
 	struct Guard {
 		BufferCache& cache;
 		uint64_t     begin, end;
-		Guard(BufferCache& c, uint64_t b, uint64_t e): cache(c), begin(c.m_download_guard_begin), end(c.m_download_guard_end) {
-			cache.m_download_guard_begin = b;
-			cache.m_download_guard_end   = e;
+		uint32_t     thread;
+		Guard(BufferCache& c, uint64_t b, uint64_t e)
+		    : cache(c), begin(c.m_download_guard_begin[g_gpu_thread_role]), end(c.m_download_guard_end[g_gpu_thread_role]),
+		      thread(g_gpu_thread_role) {
+			cache.m_download_guard_begin[thread] = b;
+			cache.m_download_guard_end[thread]   = e;
 		}
 		~Guard() {
-			cache.m_download_guard_begin = begin;
-			cache.m_download_guard_end   = end;
+			cache.m_download_guard_begin[thread] = begin;
+			cache.m_download_guard_end[thread]   = end;
 		}
 	} guard {*this, vaddr, vaddr + size};
 	if (buffer.shared) {
@@ -1608,9 +1713,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                download = std::move(download)] {
 		download.buffer->Invalidate(download.offset, total_size);
 		if constexpr (!async) {
-			// [diag] How many downloaded bytes the GPU actually changed.
+			// [diag] How many downloaded bytes the GPU actually changed (not from a thread that handed the
+			// renderer over: the counters are not its own then).
 			std::vector<uint8_t> old;
 			for (const auto& copy: copies) {
+				if (RendererPaused()) break;
 				old.resize(copy.size);
 				if (!Libs::LibKernel::Memory::TryReadBacking(buffer_address + copy.srcOffset, old.data(), copy.size)) continue;
 				const auto* fresh = download.mapped + (copy.dstOffset - download.offset);
@@ -1652,9 +1759,38 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			}
 		}
 		const auto wait_start = std::chrono::steady_clock::now();
-		m_scheduler.Wait(tick);
-		m_scheduler.WaitPriorityOperations(tick);
-		publish();
+		bool       handed     = false;
+		if (t_fault_command && !t_no_handover && DownloadPauseOn() && m_scheduler.SubmitForHandOver(tick)) {
+			// The copy is submitted and this thread's command buffer holds nothing: the other guest queue
+			// thread may have the renderer while the GPU copies. It keeps off the window until the bytes
+			// are published, which needs no renderer.
+			auto& window = g_download_windows[g_gpu_thread_role];
+			window.begin.store(vaddr, std::memory_order_release);
+			window.end.store(vaddr + size, std::memory_order_release);
+			if (RendererPauseRelease()) {
+				m_scheduler.GetMasterSemaphore().Wait(tick);
+				m_scheduler.WaitPriorityOperationsRaw(tick);
+				publish();
+				auto& settle = g_download_settle[g_gpu_thread_role];
+				settle.begin.store(vaddr, std::memory_order_release);
+				settle.end.store(vaddr + size, std::memory_order_release);
+				window.end.store(0u, std::memory_order_release);
+				RendererPauseAcquire();
+				handed            = true;
+				t_download_handed = true;
+				g_diag_dl_handed.fetch_add(1, std::memory_order_relaxed);
+				g_diag_dl_handed_ns.fetch_add(
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count()),
+				    std::memory_order_relaxed);
+			} else {
+				window.end.store(0u, std::memory_order_release);
+			}
+		}
+		if (!handed) {
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+			publish();
+		}
 		const auto now = std::chrono::steady_clock::now();
 		const auto ms  = std::chrono::duration<double, std::milli>(now - wait_start).count();
 		auto&      d   = g_diag_downloads;
@@ -1690,6 +1826,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			std::fprintf(stderr, "[diag] sync downloads 2s: side copies %llu (%.0f ms), flushed: writer submitted %llu (%.0f ms), writer in current %llu (%.0f ms), unknown %llu (%.0f ms)\n",
 			             (unsigned long long)d.side, d.side_ms, (unsigned long long)d.older, d.older_ms,
 			             (unsigned long long)d.current, d.current_ms, (unsigned long long)d.unknown, d.unknown_ms);
+			if (DownloadPauseOn())
+				std::fprintf(stderr, "[diag] download hand-over 2s: %llu downloads waited with the renderer handed over (%.0f ms); the "
+				             "other thread kept off a window %llu times (%.1f ms); %llu write faults handled again because the "
+				             "other thread wrote the pages on the GPU meanwhile\n",
+				             (unsigned long long)g_diag_dl_handed.exchange(0), static_cast<double>(g_diag_dl_handed_ns.exchange(0)) / 1e6,
+				             (unsigned long long)g_diag_dl_window_waits.exchange(0),
+				             static_cast<double>(g_diag_dl_window_wait_ns.exchange(0)) / 1e6,
+				             (unsigned long long)g_diag_dl_again.exchange(0));
 			{
 				std::vector<std::pair<double, std::string>> causes;
 				for (const auto& [key, flush]: g_diag_flush) causes.emplace_back(flush.ms, key);
@@ -2080,10 +2224,22 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		}
 		g_diag_download_site  = site;
 		g_diag_download_stack = captured;
+		// Thread split: a window whose download the other thread still waits for.
+		WaitOtherDownload(vaddr, size);
+		SettleOtherDownload(vaddr, size);
+		struct FaultCommand {
+			bool previous;
+			explicit FaultCommand(bool remote): previous(t_fault_command) { t_fault_command = remote; }
+			~FaultCommand() { t_fault_command = previous; }
+		} fault_command {remote};
 		DownloadTrackedNow(vaddr, size); // hot pages only
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
+		// Thread split: more than once if a download handed the renderer over and the other thread then
+		// recorded GPU writes into the faulting pages (see the end of the loop).
+		for (;;) {
+		t_download_handed = false;
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 		if (IsRegionGpuModified(vaddr, size)) {
 			// Tracked memory whose writers have all finished settles in one wide window: the
@@ -2134,8 +2290,15 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				}
 			}
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
-				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
-				RestoreLazy(start, end);
+				if (t_download_handed) {
+					// The other thread had the renderer during the download and may have recorded GPU writes
+					// into the window since, or settled it already.
+					SettleDownloaded(start, end);
+					g_download_settle[g_gpu_thread_role].end.store(0u, std::memory_order_release);
+				} else {
+					m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+					RestoreLazy(start, end);
+				}
 				if (diag_faults && is_write && !diag_fault.ranges.empty()) {
 					uint64_t total = 0;
 					for (const auto& [b, e]: diag_fault.ranges) total += e - b;
@@ -2169,6 +2332,17 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			g_diag_download_write = false;
 			if (!is_write && tracked_fault && TrackedReadbackEnabled()) MarkHot(vaddr, size);
 		}
+		if (is_write && t_download_handed && IsRegionGpuModified(vaddr, size)) {
+			// The game's write comes after that GPU write, as if this fault had arrived after it: the
+			// pages are downloaded again, this time keeping the renderer, and only then count as written
+			// by the game.
+			t_no_handover = true;
+			g_diag_dl_again.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		break;
+		}
+		t_no_handover = false;
 		if (is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 			QueueBdaSync(vaddr, size);
@@ -2866,10 +3040,12 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+	WaitOtherDownload(vaddr, size); // "no": only once the bytes of a waiting download are in guest memory
 	return m_gpu_modified_ranges.Intersects(vaddr, size);
 }
 
 bool BufferCache::HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+	WaitOtherDownload(vaddr, size);
 	return m_gpu_modified_ranges.Contains(vaddr, size);
 }
 
