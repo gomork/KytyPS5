@@ -706,6 +706,8 @@ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> f
 	for (const auto& [index, address]: fills) {
 		const auto id = FindBuffer(address, 4u);
 		if (IsBufferInvalid(id)) continue;
+		// A copy that reads what a shader wrote: after the other recorder's writes of it (thread split).
+		OverlapNoteCopy(address, 4u, false);
 		const auto& buffer = m_slot_buffers[id];
 		copies.push_back({buffer.Handle(), vk::BufferCopy {buffer.Offset(address), dst_offset + uint64_t {index} * 4u, 4u}});
 	}
@@ -947,6 +949,7 @@ void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
 	if (g_download_windows[1u - g_gpu_thread_role].end.load(std::memory_order_relaxed) == 0u) return;
 	if (!GuestGpu::IsGpuThread() || RendererPaused() || !OtherDownloadCovers(vaddr, size)) return;
 	const auto start = std::chrono::steady_clock::now();
+	SplitMark(g_gpu_thread_role, 5u);
 	for (uint32_t spin = 0; OtherDownloadCovers(vaddr, size); ++spin) {
 		if (spin < 2000u) {
 			_mm_pause();
@@ -954,12 +957,24 @@ void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
 			std::this_thread::yield();
 		}
 	}
+	SplitMark(g_gpu_thread_role, 0u);
 	g_diag_dl_window_waits.fetch_add(1, std::memory_order_relaxed);
 	g_diag_dl_window_wait_ns.fetch_add(
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
 	    std::memory_order_relaxed);
 }
 } // namespace
+
+// [diag] For the stall report.
+void DiagDownloadWindowsReport() {
+	for (uint32_t thread = 0; thread < 2u; ++thread) {
+		std::fprintf(stderr, "[stall]   thread %u: download window 0x%llx..0x%llx, published and not settled 0x%llx..0x%llx\n", thread,
+		             static_cast<unsigned long long>(g_download_windows[thread].begin.load()),
+		             static_cast<unsigned long long>(g_download_windows[thread].end.load()),
+		             static_cast<unsigned long long>(g_download_settle[thread].begin.load()),
+		             static_cast<unsigned long long>(g_download_settle[thread].end.load()));
+	}
+}
 
 void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
 	if (!m_gpu_modified_ranges.Intersects(start, end - start)) {
@@ -1783,8 +1798,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			// In the middle of a draw or dispatch (the walker's download) the context mutex is held.
 			const auto context_depth = ReleaseContextLocks(m_scheduler.Context());
 			if (RendererPauseRelease()) {
+				const auto thread = g_gpu_thread_role;
+				SplitMark(thread, 2u);
 				m_scheduler.GetMasterSemaphore().Wait(tick);
+				SplitMark(thread, 3u);
 				m_scheduler.WaitPriorityOperationsRaw(tick);
+				SplitMark(thread, 4u);
 				publish();
 				auto& settle = g_download_settle[g_gpu_thread_role];
 				settle.begin.store(vaddr, std::memory_order_release);

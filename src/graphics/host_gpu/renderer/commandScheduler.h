@@ -121,6 +121,7 @@ public:
 	void               EnableReservedTicks();
 	[[nodiscard]] bool ReservedTicks() const noexcept { return m_reserve; }
 	void               SettleRecorder(); // a thread leaves the renderer at the end of a piece of work
+	void               DiagStallState(); // [diag] for the stall report: ticks and operation queues, read as they are
 	// Stage 2b-ii-b (run-time switch: file C:/Dev/kyty_threadsplit_overlap, with reserved ticks): the two
 	// recorders are ordered by CONFLICT, not by first use, so both buffers hold work at once. An access
 	// that depends on work in the other recorder's open buffer (the access notes of

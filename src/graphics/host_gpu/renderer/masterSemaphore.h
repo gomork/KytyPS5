@@ -31,6 +31,12 @@ void SetRendererPause(bool (*release)(), void (*acquire)());
 bool RendererPauseRelease();
 void RendererPauseAcquire();
 bool RendererPaused(); // the calling thread has handed the renderer over
+// [diag] Thread split: what each guest queue thread (0 graphics, 1 compute) is doing, for the stall
+// report in the GPU heartbeat. 0 running, 1 waiting for the renderer, 2 handed over: waiting for the GPU,
+// 3 handed over: waiting for operations, 4 handed over: publishing, 5 holding the renderer and
+// waiting for the other thread's download window.
+void     SplitMark(uint32_t thread, uint32_t where);
+uint32_t SplitMarked(uint32_t thread);
 void DiagAddGpuThreadWork(uint64_t ns);
 
 class MasterSemaphore {

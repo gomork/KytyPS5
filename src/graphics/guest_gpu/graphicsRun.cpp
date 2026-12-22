@@ -87,11 +87,19 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	if (m_split) m_compute_thread = std::jthread(ComputeThreadRun, this);
 }
 
+uint64_t DiagTakeWaitWithRenderer(uint32_t role); // commandScheduler.cpp
+
+void DiagDownloadWindowsReport(); // bufferCache.cpp
+
 void GuestGpu::TurnLock::Lock() {
 	const auto ticket = m_next.fetch_add(1, std::memory_order_acq_rel);
+	SplitMark(g_gpu_thread_role, 1u);
 	for (uint32_t spin = 0;; ++spin) {
 		const auto serving = m_serving.load(std::memory_order_acquire);
-		if (serving == ticket) return;
+		if (serving == ticket) {
+			SplitMark(g_gpu_thread_role, 0u);
+			return;
+		}
 		if (spin < 4000u) {
 			_mm_pause();
 		} else {
@@ -168,6 +176,10 @@ void GuestGpu::PauseAcquire() {
 	g_diag_pause_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
+// (An experiment that had the compute queues' thread give the renderer to the graphics thread between
+// any two of its packets halved the graphics thread's blocked time, but with both command buffers open
+// most of the time it ended once in a GPU hang and once in a device loss, 2026-12-22: the order between
+// the two recorders is not safe enough for that yet. Removed; kyty_tools/patches has the diff.)
 void GuestGpu::YieldTurn() {
 	if (!m_split || !m_turn.HasWaiter()) return;
 	if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) return;
@@ -219,13 +231,15 @@ struct GuestGpu::TurnScope {
 			             "[diag] thread split 2s (ms/s): graphics thread holds the renderer %.0f, waits for it %.0f (%llu turns); "
 			             "compute thread holds it %.0f, waits for it %.0f (%llu turns); handed over between packets: "
 			             "%llu times by the graphics thread, %llu by the compute thread; handed over during GPU waits: %llu "
-			             "times, %.0f ms/s\n",
+			             "times, %.0f ms/s; GPU waits holding the renderer: graphics %.0f, compute %.0f ms/s\n",
 			             hold0, wait0, static_cast<unsigned long long>(g_diag_turns[0].exchange(0)), hold1, wait1,
 			             static_cast<unsigned long long>(g_diag_turns[1].exchange(0)),
 			             static_cast<unsigned long long>(g_diag_turn_yields[0].exchange(0)),
 			             static_cast<unsigned long long>(g_diag_turn_yields[1].exchange(0)),
 			             static_cast<unsigned long long>(g_diag_pauses.exchange(0)),
-			             static_cast<double>(g_diag_pause_ns.exchange(0)) / 1e6 / seconds);
+			             static_cast<double>(g_diag_pause_ns.exchange(0)) / 1e6 / seconds,
+			             static_cast<double>(DiagTakeWaitWithRenderer(0)) / 1e6 / seconds,
+			             static_cast<double>(DiagTakeWaitWithRenderer(1)) / 1e6 / seconds);
 		}
 		m_gpu->m_turn.Unlock();
 	}
@@ -899,6 +913,27 @@ void GuestGpu::ThreadRun(void* data) {
 			             commands, queues.empty() ? " all empty" : queues.c_str(),
 			             static_cast<unsigned long long>(master.CurrentTick() - 1u),
 			             static_cast<unsigned long long>(master.KnownGpuTick()));
+			{
+				// [diag] Thread split: nothing was given a tick since the last beat although there is work:
+				// what each guest queue thread waits for, and the state it waits on.
+				static uint64_t last_tick = 0;
+				static uint32_t same      = 0;
+				const auto      tick      = master.CurrentTick();
+				same                      = tick == last_tick && (processing || commands != 0 || !queues.empty()) ? same + 1u : 0u;
+				last_tick                 = tick;
+				if (gpu->m_split && same >= 2u && same <= 4u) {
+					static const char* names[] = {"running", "waiting for the renderer", "handed over, waiting for the GPU",
+					                              "handed over, waiting for operations", "handed over, publishing",
+					                              "holding the renderer, waiting for the other thread's download window"};
+					std::fprintf(stderr, "[stall] no tick for %u s. graphics thread: %s; compute thread: %s; turn lock: ticket %llu "
+					             "served, %llu given\n",
+					             same * 5u, names[std::min(SplitMarked(0), 5u)], names[std::min(SplitMarked(1), 5u)],
+					             static_cast<unsigned long long>(gpu->m_turn.DiagServing()),
+					             static_cast<unsigned long long>(gpu->m_turn.DiagNext()));
+					gpu->m_renderer.GetCommandScheduler().DiagStallState();
+					DiagDownloadWindowsReport();
+				}
+			}
 			std::fflush(stderr);
 		}
 	}).detach();

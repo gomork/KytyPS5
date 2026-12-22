@@ -89,6 +89,8 @@ private:
 		void Lock();
 		void Unlock();
 
+		[[nodiscard]] uint64_t DiagServing() const noexcept { return m_serving.load(std::memory_order_relaxed); }
+		[[nodiscard]] uint64_t DiagNext() const noexcept { return m_next.load(std::memory_order_relaxed); }
 		[[nodiscard]] bool HasWaiter() const noexcept {
 			return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1u;
 		}

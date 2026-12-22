@@ -116,6 +116,16 @@ void (*g_pause_acquire)() = nullptr;
 thread_local bool t_renderer_paused = false;
 } // namespace
 
+namespace {
+std::array<std::atomic<uint32_t>, 2> g_split_where {};
+} // namespace
+void SplitMark(uint32_t thread, uint32_t where) {
+	g_split_where[thread & 1u].store(where, std::memory_order_relaxed);
+}
+uint32_t SplitMarked(uint32_t thread) {
+	return g_split_where[thread & 1u].load(std::memory_order_relaxed);
+}
+
 void SetRendererPause(bool (*release)(), void (*acquire)()) {
 	g_pause_release = release;
 	g_pause_acquire = acquire;

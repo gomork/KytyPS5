@@ -576,8 +576,16 @@ void DiagAddGpuThreadWork(uint64_t ns) {
 	g_gpu_thread_work_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
+// [diag] Thread split: GPU waits a guest queue thread made WITHOUT handing the renderer over, per thread.
+static std::array<std::atomic<uint64_t>, 2> g_diag_wait_with_renderer {};
+uint64_t DiagTakeWaitWithRenderer(uint32_t role) {
+	return g_diag_wait_with_renderer[role].exchange(0, std::memory_order_relaxed);
+}
 void DiagAddGpuThreadWait(uint64_t ns) {
-	if (g_is_gpu_thread) g_gpu_thread_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+	if (g_is_gpu_thread) {
+		g_gpu_thread_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+		if (!RendererPaused()) g_diag_wait_with_renderer[g_gpu_thread_role].fetch_add(ns, std::memory_order_relaxed);
+	}
 }
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master, uint32_t family)
@@ -1058,6 +1066,7 @@ void CommandScheduler::WaitPaused(uint64_t tick) {
 	}
 	const auto depth = ReleaseContextLocks(m_context);
 	if (RendererPauseRelease()) {
+		SplitMark(g_gpu_thread_role, 2u);
 		m_master.Wait(tick);
 		RendererPauseAcquire();
 	} else {
@@ -1889,6 +1898,31 @@ void CommandScheduler::SettleRecorder() {
 		return;
 	}
 	if (m_reserved[me] != 0u) SignalReserved(me);
+}
+
+void CommandScheduler::DiagStallState() {
+	uint64_t priority_front = 0, pending_front = 0, active = 0;
+	size_t   priority_size = 0, pending_size = 0;
+	if (std::unique_lock lock(m_operation_mutex, std::try_to_lock); lock.owns_lock()) {
+		priority_size  = m_priority_operations.size();
+		pending_size   = m_pending_operations.size();
+		priority_front = m_priority_operations.empty() ? 0u : m_priority_operations.front().tick;
+		pending_front  = m_pending_operations.empty() ? 0u : m_pending_operations.front().tick;
+		active         = m_priority_active_tick;
+	} else {
+		std::fprintf(stderr, "[stall]   the operation mutex is held\n");
+	}
+	std::fprintf(stderr,
+	             "[stall]   recorder 0: open ticks %llu..%llu, buffer %s%s; recorder 1: open ticks %llu..%llu, buffer %s%s; "
+	             "next tick %llu, done %llu; priority operations: %zu queued (front tick %llu), running tick %llu; other "
+	             "operations: %zu (front tick %llu)\n",
+	             static_cast<unsigned long long>(m_first[0]), static_cast<unsigned long long>(m_reserved[0]),
+	             m_command.IsInvalid() ? "none" : "open", m_command.Recorded() ? " with work" : "",
+	             static_cast<unsigned long long>(m_first[1]), static_cast<unsigned long long>(m_reserved[1]),
+	             m_command1.IsInvalid() ? "none" : "open", m_command1.Recorded() ? " with work" : "",
+	             static_cast<unsigned long long>(m_master.CurrentTick()), static_cast<unsigned long long>(m_master.KnownGpuTick()),
+	             priority_size, static_cast<unsigned long long>(priority_front), static_cast<unsigned long long>(active),
+	             pending_size, static_cast<unsigned long long>(pending_front));
 }
 
 void CommandScheduler::EnableStreams() {
