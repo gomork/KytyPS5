@@ -524,7 +524,7 @@ int DiagTimerKind(const ShaderComputeInputInfo& input_info, uint32_t split_pass)
 	return module.function_code.empty() ? 1 : 0;
 }
 
-int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind, uint64_t hash = 0) {
+int DiagGpuTimerBegin(RenderContext& context, CommandRecorder buffer, int kind, uint64_t hash = 0) {
 	if (!Common::DiagGpuTimersOn()) return -1;
 	// Draws record inside render passes, where a command-buffer reset is not allowed: their queries are
 	// reset from the host, or without that feature in the buffer before the pass (DiagGpuDrawTimerArm).
@@ -630,7 +630,7 @@ int DiagGpuTimerBegin(RenderContext& context, vk::CommandBuffer buffer, int kind
 	return static_cast<int>(pair);
 }
 
-void DiagGpuTimerEnd(vk::CommandBuffer buffer, int pair) {
+void DiagGpuTimerEnd(CommandRecorder buffer, int pair) {
 	if (pair < 0 || g_gpu_timer == nullptr) return;
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, g_gpu_timer->pool, static_cast<uint32_t>(pair) * 2u + 1u);
 }
@@ -647,10 +647,10 @@ void DiagGpuScopeEnd(const CommandBuffer& command, int pair) {
 }
 
 // [diag] GPU time of draws (kind 2), reported with the compute times.
-int DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer, uint64_t hash) {
+int DiagGpuDrawTimerBegin(RenderContext& context, CommandRecorder buffer, uint64_t hash) {
 	return DiagGpuTimerBegin(context, buffer, 2, hash);
 }
-void DiagGpuDrawTimerArm(RenderContext& context, vk::CommandBuffer buffer) {
+void DiagGpuDrawTimerArm(RenderContext& context, CommandRecorder buffer) {
 	if (!Common::DiagGpuTimersOn() || context.GetGraphics().host_query_reset_enabled) return;
 	if (g_gpu_timer == nullptr) {
 		// Created by the first timed dispatch (DiagGpuTimerBegin).
@@ -667,7 +667,7 @@ void DiagGpuDrawTimerArm(RenderContext& context, vk::CommandBuffer buffer) {
 	t.armed_next = start;
 	t.armed_end  = start + N;
 }
-void DiagGpuDrawTimerEnd(vk::CommandBuffer buffer, int pair) {
+void DiagGpuDrawTimerEnd(CommandRecorder buffer, int pair) {
 	DiagGpuTimerEnd(buffer, pair);
 }
 
@@ -1675,7 +1675,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 }
 
 
-uint64_t RenderExecutor::RecordThreadDimsConversion(vk::CommandBuffer command, uint64_t threads_address,
+uint64_t RenderExecutor::RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
                                                     const uint32_t (&group_size)[3]) {
 	const DiagGpuScope gpu_scope(m_context.GetCommandScheduler(), "thread-count conversion");
 	constexpr uint64_t Slot  = 16u; // VkDispatchIndirectCommand, padded

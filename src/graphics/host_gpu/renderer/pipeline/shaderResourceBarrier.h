@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_SHADERRESOURCEBARRIER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_SHADERRESOURCEBARRIER_H_
 
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
@@ -17,10 +18,10 @@ vk::PipelineStageFlags  ShaderPipelineStages(vk::ShaderStageFlags stages);
 vk::MemoryBarrier       MakeShaderWriteDependency();
 vk::BufferMemoryBarrier MakeGdsDependency(vk::Buffer buffer);
 bool HasShaderBufferWrites(const ShaderStageRuntime& runtime);
-void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages);
-void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
+void ShaderAccessBarrier(CommandRecorder vk_buffer, vk::PipelineStageFlags source_stages);
+void ShaderWriteHazardBarrier(CommandRecorder vk_buffer,
                               vk::PipelineStageFlags destination_stages);
-void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages);
+void ShaderWriteBarrier(CommandRecorder vk_buffer, vk::PipelineStageFlags source_stages);
 
 // Compute dispatch batch. Every compute dispatch used to be fenced: a barrier from all commands
 // before a writing one and a barrier to all commands after each. On AMD such a barrier waits
@@ -43,9 +44,9 @@ struct ComputeAccess {
 [[nodiscard]] bool ComputeBatchPending();
 // Records the dispatch about to be issued: the barrier it needs, then its accesses.
 // reads_anything: it can read memory outside its buffers (device-address loads).
-void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything);
+void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything);
 // A guest compute sync point: what follows must see what the batch wrote.
-void ComputeBatchSync(vk::CommandBuffer vk_buffer);
+void ComputeBatchSync(CommandRecorder vk_buffer);
 // While alive, CommandBuffer::Handle() leaves the batch open (a dispatch of it is being recorded).
 class ComputeBatchScope {
 public:

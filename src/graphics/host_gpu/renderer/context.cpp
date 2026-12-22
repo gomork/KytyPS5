@@ -33,12 +33,12 @@ void CommandBuffer::FirstUse() const noexcept {
 
 void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || IsInvalid());
-	auto buffer = Handle();
+	(void)Handle();
 
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 
-	auto result = buffer.begin(&begin_info);
+	auto result = m_buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
@@ -102,7 +102,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	g_diag_end_by_state = false;
 	// Compute dispatches still without their closing barrier get it before the render pass; and a
 	// command buffer with a render pass is not one of plain compute work.
-	if (RecorderBatchCloseDue()) CommandBufferHook(m_buffer);
+	if (RecorderBatchCloseDue()) CommandBufferHook(Recorder());
 
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
 	for (uint32_t i = 0; i < state.num_color_attachments; i++) {
@@ -137,11 +137,11 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
-	if (gpu_thread) DiagGpuDrawTimerArm(m_context, m_buffer); // [diag] before the pass: queries for its draws
+	if (gpu_thread) DiagGpuDrawTimerArm(m_context, Recorder()); // [diag] before the pass: queries for its draws
 	// Not through Handle(): beginning a pass is no undeclared recorder (its attachments are tracked).
 	if (m_owner != nullptr) m_owner->RequireMainLane(); // a compute-only queue takes no render pass
 	m_recorded = true;
-	m_buffer.beginRendering(rendering);
+	Recorder().beginRendering(rendering);
 	m_render_state = state;
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
@@ -156,7 +156,7 @@ void CommandBuffer::EndRendering() const {
 	if (!g_diag_end_by_state && DiagCurrentGuestQueue() >= 0) g_diag_passes.enders[_ReturnAddress()]++;
 	g_render_pass_ends++;
 	m_recorded = true;
-	m_buffer.endRendering();
+	Recorder().endRendering();
 	m_rendering = false;
 }
 

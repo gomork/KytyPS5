@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -104,7 +105,7 @@ struct SubmitInfo {
 extern thread_local uint32_t g_gpu_recorder;
 extern bool                  g_compute_batch_close_due_by[2];
 inline bool&                 RecorderBatchCloseDue() noexcept { return g_compute_batch_close_due_by[g_gpu_recorder]; }
-void        ComputeBatchClose(vk::CommandBuffer buffer);
+void        ComputeBatchClose(CommandRecorder buffer);
 bool        ComputeBatchPending();
 // Second host queue, stage 2 bookkeeping (pipeline/shaderResourceBarrier.h): while set, the command
 // buffer being recorded holds nothing but batched compute dispatches and buffer uploads; any other
@@ -113,7 +114,7 @@ extern bool  g_cb_plain_watch_by[2];
 inline bool& RecorderPlainWatch() noexcept { return g_cb_plain_watch_by[g_gpu_recorder]; }
 extern uint64_t g_render_pass_ends; // render passes ended so far (GPU thread)
 extern bool     g_open_buffer_async; // the GPU thread's open command buffer is one of the compute-only family
-void        CommandBufferHook(vk::CommandBuffer buffer);
+void        CommandBufferHook(CommandRecorder buffer);
 // [diag] What is being processed (a guest packet's opcode, and a note set by some paths), for the
 // count of what first puts other work into a compute command buffer.
 extern uint32_t    g_diag_cb_opcode;
@@ -135,18 +136,22 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept {
+	// The recorder of the open command buffer: it takes vk::CommandBuffer's calls (commandRecorder.h) and
+	// either makes them at once or appends them to the stream the recording thread replays.
+	[[nodiscard]] CommandRecorder Handle() const noexcept {
 		if (!m_recorded) [[unlikely]] FirstUse();
 		m_recorded = true;
-		if (RecorderBatchCloseDue() | RecorderPlainWatch()) [[unlikely]] CommandBufferHook(m_buffer);
-		return m_buffer;
+		if (RecorderBatchCloseDue() | RecorderPlainWatch()) [[unlikely]] CommandBufferHook(Recorder());
+		return Recorder();
 	}
 	// Whether anything took the handle since the buffer was begun: every recorder goes through
 	// Handle(), so a buffer nobody asked for holds no work.
 	[[nodiscard]] bool Recorded() const noexcept { return m_recorded; }
 	[[nodiscard]] bool Rendering() const noexcept { return m_rendering; } // a render pass is open
 	// [diag] The handle without the recorder bookkeeping, for timer stamps around a recorder.
-	[[nodiscard]] vk::CommandBuffer RawForDiag() const noexcept { return m_buffer; }
+	[[nodiscard]] CommandRecorder RawForDiag() const noexcept { return Recorder(); }
+	// The recorder without the bookkeeping of Handle() (the scheduler's own begin/end commands).
+	[[nodiscard]] CommandRecorder Recorder() const noexcept { return CommandRecorder(m_buffer); }
 	void FirstUse() const noexcept; // the buffer's first recorder: its scheduler may still change its lane
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
@@ -326,7 +331,7 @@ private:
 	uint64_t                              m_diag_thread_dims_tag   = 0; // [diag] CS address of the conversion
 	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in
 	// m_thread_dims_ring.
-	uint64_t RecordThreadDimsConversion(vk::CommandBuffer command, uint64_t threads_address,
+	uint64_t RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
 	                                    const uint32_t (&group_size)[3]);
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};

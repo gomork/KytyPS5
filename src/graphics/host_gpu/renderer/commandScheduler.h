@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "common/common.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
@@ -24,15 +25,15 @@ void DiagReportDeviceFault(GraphicContext& graphics); // [diag] VK_EXT_device_fa
 // bottom-of-pipe marker after each guest dispatch and draw; after a device loss the report lists the
 // work that started and never finished.
 void     DiagBreadcrumbInit(GraphicContext& graphics);
-uint32_t DiagBreadcrumbBegin(vk::CommandBuffer buffer, uint32_t kind, uint64_t a, uint64_t b, uint32_t x, uint32_t y,
+uint32_t DiagBreadcrumbBegin(CommandRecorder buffer, uint32_t kind, uint64_t a, uint64_t b, uint32_t x, uint32_t y,
                              uint32_t z);
-void     DiagBreadcrumbEnd(vk::CommandBuffer buffer, uint32_t id);
+void     DiagBreadcrumbEnd(CommandRecorder buffer, uint32_t id);
 void     DiagBreadcrumbReport();
 // [diag] GPU time of draws, reported in "[diag] gpu compute time" (renderCompute.cpp).
-int  DiagGpuDrawTimerBegin(RenderContext& context, vk::CommandBuffer buffer, uint64_t hash = 0);
+int  DiagGpuDrawTimerBegin(RenderContext& context, CommandRecorder buffer, uint64_t hash = 0);
 // Before a render pass begins: resets timer queries for its draws (a reset is not allowed inside).
-void DiagGpuDrawTimerArm(RenderContext& context, vk::CommandBuffer buffer);
-void DiagGpuDrawTimerEnd(vk::CommandBuffer buffer, int pair);
+void DiagGpuDrawTimerArm(RenderContext& context, CommandRecorder buffer);
+void DiagGpuDrawTimerEnd(CommandRecorder buffer, int pair);
 // [diag] GPU time of a recorder that is neither a draw nor a dispatch (copies, uploads, readbacks,
 // clears...), by name, with the GPU timers on: "[diag] gpu time by recorder". Not inside a render pass
 // (the queries are reset in the buffer), and not nested: the outermost scope counts.

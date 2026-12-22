@@ -746,7 +746,7 @@ void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source) {
 		index++;
 	}
 	auto&      slot       = g.staging[index];
-	const auto vk_command = command.Handle();
+	const auto vk_command = command.Handle().Direct();
 	Barrier(vk_command, slot.image.image, vk::ImageLayout::eUndefined,
 	        vk::ImageLayout::eTransferDstOptimal, 1, TRANSFER, TRANSFER_WRITE);
 	vk::ImageBlit blit {};

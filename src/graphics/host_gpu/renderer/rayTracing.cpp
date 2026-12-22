@@ -129,7 +129,7 @@ StateLayout Layout(size_t blases, size_t pairs, size_t walks, uint32_t instance_
 }
 
 // Each step consumes what the one before wrote, the last one on the host.
-void Barrier(vk::CommandBuffer command) {
+void Barrier(CommandRecorder command) {
 	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
 	                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
 	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands |

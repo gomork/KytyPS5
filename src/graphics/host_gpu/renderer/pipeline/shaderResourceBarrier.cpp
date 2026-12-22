@@ -110,7 +110,7 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 	return has_writes;
 }
 
-void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
+void ShaderAccessBarrier(CommandRecorder vk_buffer, vk::PipelineStageFlags source_stages) {
 	const vk::MemoryBarrier barrier {
 	    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
@@ -118,7 +118,7 @@ void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sou
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
-void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
+void ShaderWriteHazardBarrier(CommandRecorder vk_buffer,
                               vk::PipelineStageFlags destination_stages) {
 	const vk::MemoryBarrier barrier {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
@@ -205,7 +205,7 @@ uint64_t OtherRecorderOpenFirst(); // the oldest tick the other recorder's open 
 void     RecorderConflict(const char* why);
 void     RecorderSideBySide(bool other_open); // [diag]
 
-void CommandBufferHook(vk::CommandBuffer buffer) {
+void CommandBufferHook(CommandRecorder buffer) {
 	if (RecorderBatchCloseDue()) ComputeBatchClose(buffer);
 	if (RecorderPlainWatch()) {
 		if (CbNow().plain) {
@@ -855,7 +855,7 @@ bool Overlaps(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, uint64_t
 	return false;
 }
 
-void ComputeSyncBarrier(vk::CommandBuffer vk_buffer) {
+void ComputeSyncBarrier(CommandRecorder vk_buffer) {
 	const vk::MemoryBarrier barrier {
 	    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
 	                     vk::AccessFlagBits::eIndirectCommandRead,
@@ -887,7 +887,7 @@ bool ComputeBatchPending() {
 	return BatchNow().pending;
 }
 
-void ComputeBatchClose(vk::CommandBuffer vk_buffer) {
+void ComputeBatchClose(CommandRecorder vk_buffer) {
 	RecorderBatchCloseDue() = false;
 	if (!BatchNow().pending) return;
 	BatchNow().pending = false;
@@ -897,14 +897,14 @@ void ComputeBatchClose(vk::CommandBuffer vk_buffer) {
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eDrawIndirect);
 }
 
-void ComputeBatchSync(vk::CommandBuffer vk_buffer) {
+void ComputeBatchSync(CommandRecorder vk_buffer) {
 	if (!BatchNow().pending || (BatchNow().written.empty() && !BatchNow().has_writes)) return;
 	ComputeSyncBarrier(vk_buffer);
 	ClearRanges();
 	BatchNow().guest_syncs++;
 }
 
-void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything) {
+void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything) {
 	auto& b          = BatchNow();
 	bool  has_writes = false;
 	for (const auto& access: accesses) has_writes |= access.written;
@@ -963,7 +963,7 @@ ComputeBatchScope::~ComputeBatchScope() {
 	RecorderPlainWatch()          = m_plain_watch && (CbNow().plain || ReasonsWanted());
 }
 
-void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
+void ShaderWriteBarrier(CommandRecorder vk_buffer, vk::PipelineStageFlags source_stages) {
 	const auto barrier = MakeShaderWriteDependency();
 	// A compute-only queue knows no graphics stages.
 	vk_buffer.pipelineBarrier(source_stages,

@@ -927,7 +927,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	return prepared;
 }
 
-static void CommitVertexBuffers(vk::CommandBuffer            vk_buffer,
+static void CommitVertexBuffers(CommandRecorder vk_buffer,
                                 const PreparedVertexBuffers& prepared) {
 	if (prepared.count != 0) {
 		// Guest descriptor bounds must survive allocation merging in the cache.
@@ -936,7 +936,7 @@ static void CommitVertexBuffers(vk::CommandBuffer            vk_buffer,
 	}
 }
 
-static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBuffer& prepared) {
+static void CommitIndexBuffer(CommandRecorder vk_buffer, const PreparedIndexBuffer& prepared) {
 	if (prepared.buffer == nullptr) {
 		return;
 	}
@@ -965,7 +965,7 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  index_addr);
 }
 
-static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_buffer,
+static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
                                const DrawCallInfo& draw, const DrawEmitInfo& emit) {
 	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kPointList:
@@ -1263,7 +1263,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		if (functions.begin == nullptr || functions.end == nullptr) functions = {};
 		return functions;
 	}();
-	const bool draw_labels = label_functions.begin != nullptr;
+	// (Only while commands go straight to the Vulkan buffer: the label text is not copied into a stream.)
+	const bool draw_labels = label_functions.begin != nullptr && vk_buffer.IsDirect();
 	if (draw_labels) {
 		const auto& sh_ctx = buffer.GetShaders();
 		const auto  text   = fmt::format(
@@ -1274,7 +1275,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		VkDebugUtilsLabelEXT label {};
 		label.sType      = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
 		label.pLabelName = text.c_str();
-		label_functions.begin(static_cast<VkCommandBuffer>(vk_buffer), &label);
+		label_functions.begin(static_cast<VkCommandBuffer>(vk_buffer.Direct()), &label);
 	}
 	uint32_t  crumb      = 0;
 	const int draw_timer = DiagGpuDrawTimerBegin(
@@ -1302,7 +1303,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	DiagBreadcrumbEnd(vk_buffer, crumb);
 	DiagGpuDrawTimerEnd(vk_buffer, draw_timer);
 	m_context.GetBufferCache().StampWrites();
-	if (draw_labels) label_functions.end(static_cast<VkCommandBuffer>(vk_buffer));
+	if (draw_labels) label_functions.end(static_cast<VkCommandBuffer>(vk_buffer.Direct()));
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);

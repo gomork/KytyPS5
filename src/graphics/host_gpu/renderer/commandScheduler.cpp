@@ -1404,7 +1404,7 @@ void DiagBreadcrumbInit(GraphicContext& graphics) {
 	std::fprintf(stderr, "[diag] breadcrumbs: on (%u slots)\n", BreadcrumbSlots);
 }
 
-uint32_t DiagBreadcrumbBegin(vk::CommandBuffer buffer, uint32_t kind, uint64_t a, uint64_t b, uint32_t x, uint32_t y,
+uint32_t DiagBreadcrumbBegin(CommandRecorder buffer, uint32_t kind, uint64_t a, uint64_t b, uint32_t x, uint32_t y,
                              uint32_t z) {
 	if (g_breadcrumb_marks == nullptr) return 0;
 	if (++g_breadcrumb_next == 0u) ++g_breadcrumb_next;
@@ -1415,7 +1415,7 @@ uint32_t DiagBreadcrumbBegin(vk::CommandBuffer buffer, uint32_t kind, uint64_t a
 	return id;
 }
 
-void DiagBreadcrumbEnd(vk::CommandBuffer buffer, uint32_t id) {
+void DiagBreadcrumbEnd(CommandRecorder buffer, uint32_t id) {
 	if (g_breadcrumb_marks == nullptr || id == 0u) return;
 	const auto slot = id & (BreadcrumbSlots - 1u);
 	buffer.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eBottomOfPipe, vk::Buffer(g_breadcrumb_buffer),
@@ -1552,7 +1552,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	// A batch of compute dispatches ends with its command buffer.
 	if (ComputeBatchPending()) {
 		Cmd().EndRendering();
-		ComputeBatchClose(Cmd().m_buffer);
+		ComputeBatchClose(Cmd().Recorder());
 	}
 
 	if (HostRead()) {

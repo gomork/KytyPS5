@@ -247,7 +247,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		    !Fsr::Enabled() || (Fsr::Reads(request, inputs) && raw(input, 3) &&
 		                        raw(*dlss_bindings[0], 1) && raw(*dlss_bindings[1], 2) &&
 		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
-		if (readable && Upscale(command, request, inputs)) {
+		if (readable && Upscale(command.Direct(), request, inputs)) {
 			ResetBindings();
 			return;
 		}
