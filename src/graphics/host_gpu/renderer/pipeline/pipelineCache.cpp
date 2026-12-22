@@ -831,6 +831,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	Rec().lookup_key.stage           = options.stage;
 	Rec().lookup_key.hash            = params.hash;
 	Rec().lookup_key.user_data_count = params.user_data_count;
+	Rec().lookup_key.recorder        = g_gpu_recorder;
 	Rec().lookup_key.split_target    = options.stage == ShaderType::Compute && Rec().split_pass != 0u
 	                                   ? Rec().split_targets[Rec().split_pass - 1u]
 	                                   : UINT64_MAX;
@@ -1046,6 +1047,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto retained = !source.calls.empty()
 		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
 		                    : nullptr;
+		if (m_program_cache.size() + 1u >= ProgramCacheRoom) {
+			static bool said = false;
+			if (!said) std::fprintf(stderr, "[split] the program cache outgrew its reserved room: inserts can rehash\n");
+			said = true;
+		}
 		entry = m_program_cache.emplace(Rec().lookup_key, Program {
 		    .call_source   = std::move(retained),
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
@@ -1097,6 +1103,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
     : m_graphics(graphics), m_image_heap(image_heap),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	// A lookup keeps its iterator while its walk may hand the renderer to the other guest queue thread
+	// (thread split), whose lookups insert: with room for this many programs no insert rehashes.
+	m_program_cache.reserve(ProgramCacheRoom);
 	InitializeDriverCache();
 	LoadBufferLayouts();
 	WarmUp(shader_store);
@@ -2144,8 +2153,10 @@ void PipelineCache::RunPrewalks() {
 	static auto     diag_last = std::chrono::steady_clock::now();
 	const auto      start     = std::chrono::steady_clock::now();
 	const auto      generation = Rec().split_generation;
+	// The jobs run on pool threads, which are no recorder: the caller's list, taken here.
+	auto&           jobs       = Rec().prewalk_jobs;
 	const std::function<void(size_t)> job = [&](size_t index) {
-		auto& j = Rec().prewalk_jobs[index];
+		auto& j = jobs[index];
 		j.runtime.user_data = j.user_data;
 		ShaderRecompiler::IR::PrewalkSrt(j.program->resource_plan, j.runtime, j.program->prewalk);
 		j.program->prewalk_user_data = j.user_data;

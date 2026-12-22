@@ -408,7 +408,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
                                     bool async_compute) {
 	m_context.GetCommandScheduler().PopPendingOperations();
 	// The pipeline cache's split state belongs to this dispatch until all passes are issued.
-	Common::LockGuard lock(m_context.GetMutex());
+	const ContextLock lock(m_context);
 	RunSplitPasses([&] {
 		DispatchDirectPass(buffer, thread_group_x, thread_group_y, thread_group_z, mode, async_compute);
 	});
@@ -417,7 +417,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
 	m_context.GetCommandScheduler().PopPendingOperations();
-	Common::LockGuard lock(m_context.GetMutex());
+	const ContextLock lock(m_context);
 	RunSplitPasses([&] { DispatchIndirectPass(buffer, args_addr, mode, async_compute); });
 }
 
@@ -825,7 +825,7 @@ bool RenderExecutor::SplitCensusRead(uint64_t tick, std::vector<uint8_t>& run) {
 	auto& scheduler = m_context.GetCommandScheduler();
 	// The census is submitted and this dispatch has nothing bound: the other guest queue thread may have
 	// the renderer while the GPU works (thread split).
-	scheduler.WaitPaused(tick, m_context.GetMutex());
+	scheduler.WaitPaused(tick);
 	scheduler.WaitPriorityOperations(tick);
 	auto* words = reinterpret_cast<volatile uint32_t*>(m_fp_summary->Mapped().data());
 	if (words[8] != 0u) return false; // more workgroups than fingerprints: run them all
@@ -1130,7 +1130,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 		return;
 	}
 
-	Common::LockGuard lock(m_context.GetMutex());
+	const ContextLock lock(m_context);
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
@@ -1402,7 +1402,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
 	const CommandBufferPlainScope overlap_scope; // as in DispatchDirectPass
 	const bool thread_dimensions = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
-	Common::LockGuard lock(m_context.GetMutex());
+	const ContextLock lock(m_context);
 	// The arguments as guest memory holds them, when no GPU write to them is outstanding.
 	vk::DispatchIndirectCommand args {};
 	bool args_known = !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&

@@ -112,6 +112,37 @@ private:
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;
 };
 
+// The context mutex as the executor holds it for a draw or dispatch, counted per thread. Thread split by
+// guest queue: a thread that hands the renderer to the other one in the middle of a draw or dispatch
+// gives up every hold it has on the context mutex (the other thread's draws take it too), and takes
+// them again afterwards.
+extern thread_local uint32_t g_context_lock_depth;
+class ContextLock {
+public:
+	explicit ContextLock(RenderContext& context): m_mutex(context.GetMutex()) {
+		m_mutex.Lock();
+		++g_context_lock_depth;
+	}
+	~ContextLock() {
+		--g_context_lock_depth;
+		m_mutex.Unlock();
+	}
+	KYTY_CLASS_NO_COPY(ContextLock);
+
+private:
+	Common::Mutex& m_mutex;
+};
+inline uint32_t ReleaseContextLocks(RenderContext& context) {
+	const auto depth = g_context_lock_depth;
+	for (uint32_t i = 0; i < depth; ++i) context.GetMutex().Unlock();
+	g_context_lock_depth = 0;
+	return depth;
+}
+inline void RestoreContextLocks(RenderContext& context, uint32_t depth) {
+	for (uint32_t i = 0; i < depth; ++i) context.GetMutex().Lock();
+	g_context_lock_depth = depth;
+}
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_

@@ -71,9 +71,9 @@ public:
 	void                      Shutdown();
 	void                      Wait(uint64_t tick);
 	// As Wait, for a caller whose own command buffer holds nothing and who keeps no cache state across
-	// the wait: its thread gives the renderer to the other guest queue thread meanwhile (thread split;
-	// see SetRendererPause). `held`: the context mutex, which the caller holds exactly once.
-	void                      WaitPaused(uint64_t tick, Common::Mutex& held);
+	// the wait: its thread gives the renderer (and its holds on the context mutex) to the other guest
+	// queue thread meanwhile (thread split; see SetRendererPause).
+	void                      WaitPaused(uint64_t tick);
 	// For a caller that hands the renderer over itself (the buffer cache's sync download): submits every
 	// open buffer up to the tick, as Wait does, and says whether the caller's thread may hand over now
 	// (its own command buffer then holds nothing).

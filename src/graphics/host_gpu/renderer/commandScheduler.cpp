@@ -5,6 +5,7 @@
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 
 #include "gpu_blit_shaders/gpu_queue_probe_spv.h"
@@ -1034,7 +1035,7 @@ bool CommandScheduler::SubmitForHandOver(uint64_t tick) {
 	return !Cmd().IsInvalid() && !Cmd().Recorded();
 }
 
-void CommandScheduler::WaitPaused(uint64_t tick, Common::Mutex& held) {
+void CommandScheduler::WaitPaused(uint64_t tick) {
 	if (!m_reserve || !g_is_gpu_thread || !OverlapPolicy()) {
 		Wait(tick);
 		return;
@@ -1055,14 +1056,14 @@ void CommandScheduler::WaitPaused(uint64_t tick, Common::Mutex& held) {
 		m_master.Wait(tick);
 		return;
 	}
-	held.Unlock();
+	const auto depth = ReleaseContextLocks(m_context);
 	if (RendererPauseRelease()) {
 		m_master.Wait(tick);
 		RendererPauseAcquire();
 	} else {
 		m_master.Wait(tick);
 	}
-	held.Lock();
+	RestoreContextLocks(m_context, depth);
 }
 
 void CommandScheduler::PopPendingOperations() {

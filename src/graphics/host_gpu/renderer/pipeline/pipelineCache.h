@@ -306,6 +306,10 @@ private:
 		uint32_t              user_data_count = 0;
 		std::vector<uint32_t> static_state;
 		uint64_t              split_target    = UINT64_MAX; // Split table-call pass, or none.
+		// Thread split by guest queue: a Program keeps what its last lookup worked out (resource plan,
+		// resources, specialization, modules), and a lookup can now be in the middle of its walk while
+		// the other thread looks the same shader up. So each recorder has Program objects of its own.
+		uint32_t              recorder        = 0;
 
 		bool operator==(const ProgramKey&) const = default;
 	};
@@ -324,6 +328,7 @@ private:
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
+	static constexpr size_t ProgramCacheRoom = size_t {1} << 17u;
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
 	struct PrewalkJob {

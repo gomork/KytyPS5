@@ -29,6 +29,8 @@ namespace Libs::Graphics {
 // [diag] Host view of the mesh counters, also read when the device is lost.
 static volatile uint32_t* g_diag_mesh_words = nullptr;
 
+thread_local uint32_t g_context_lock_depth = 0;
+
 RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
     : m_graphics(graphics), m_render_executor(*this), m_render_executor1(*this), m_command_scheduler(*this, graphics),
       m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()), m_sampler_cache(graphics),

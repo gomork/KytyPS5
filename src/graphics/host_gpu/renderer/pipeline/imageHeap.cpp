@@ -278,7 +278,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	auto memory = std::ranges::find_if(
 	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
 	// A table follows its descriptor's size, as the first program of a draw acquires it.
-	if (memory == m_memories.end() || ((*memory)->size != size && (*memory)->draw != m_draw)) {
+	if (memory == m_memories.end() || ((*memory)->size != size && (*memory)->draw != m_current[g_gpu_recorder])) {
 		if (!m_context.IsMapped(request.base, size)) return false;
 		if (memory == m_memories.end()) {
 			// The guest republishes tables at new bases; a copy that idled a frame moves there,
@@ -310,10 +310,10 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	}
 	// A draw refreshes a table and a view takes its changes once, so all programs of the draw see
 	// one snapshot and one set of kinds.
-	if ((*memory)->draw != m_draw) {
+	if ((*memory)->draw != m_current[g_gpu_recorder]) {
 		++g_heap_diag.refreshes;
 		if (!Refresh(**memory)) return false;
-		(*memory)->draw = m_draw;
+		(*memory)->draw = m_current[g_gpu_recorder];
 	}
 	const auto root   = IR::ImageHeapResource(*request.root, 0u);
 	auto&      views  = (*memory)->views;
@@ -362,7 +362,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 			changed.clear();
 		}
 	}
-	if (std::ranges::find(m_active, view->get()) == m_active.end()) m_active.push_back(view->get());
+	if (std::ranges::find(Active(), view->get()) == Active().end()) Active().push_back(view->get());
 	const auto& selected = **view;
 	result = {.slots      = selected.buffer->BufferDeviceAddress(),
 	          .slot_count = static_cast<uint32_t>(selected.slots.size() - 1u),
@@ -865,7 +865,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	KYTY_PROFILER_FUNCTION();
 	const CommandBufferPlainScope overlap_scope; // the heap's own rules (OverlapNoteHeapUse / Update)
 	OverlapNoteHeapUse();
-	for (auto* view: m_active) {
+	for (auto* view: Active()) {
 		if (view->dirty_begin == view->dirty_end) continue;
 		OverlapNoteHeapUpdate();
 		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
@@ -890,7 +890,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		}
 		view->dirty_begin = view->dirty_end = 0;
 	}
-	m_active.clear();
+	Active().clear();
 	Retire();
 	// Images that left the read layout since discovery, such as by its own uploads, return to it
 	// now, freed ones too; the next discovery still takes their changes.
@@ -970,7 +970,7 @@ void ImageHeap::Drop(Memory& memory) {
 	auto& scheduler = m_context.GetCommandScheduler();
 	Unwatch(memory);
 	for (auto& view: memory.views) {
-		std::erase(m_active, view.get());
+		for (auto& active: m_active_by) std::erase(active, view.get());
 		for (uint64_t probe = 0; probe < view->count; ++probe) {
 			Release(view->slots[(view->first + probe * view->step) / 4u]);
 		}

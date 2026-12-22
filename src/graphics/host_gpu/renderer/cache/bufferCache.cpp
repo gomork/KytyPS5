@@ -908,9 +908,21 @@ std::array<DownloadWindow, 2> g_download_windows; // by g_gpu_thread_role
 // first settles it (the bytes are there; only the tracker still calls the pages GPU-written).
 std::array<DownloadWindow, 2> g_download_settle;
 thread_local bool             t_fault_command   = false; // the running ReadMemory serves another thread's fault
+// The running ReadMemory serves this thread's own resource walk (a draw or dispatch is being prepared: its
+// programs are looked up before it binds or records anything of its own).
+thread_local bool             t_walker_download = false;
+bool WalkPauseOn() {
+	static int64_t checked = 0; // read and written with the renderer
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_pause_walk");
+	}
+	return on;
+}
 thread_local bool             t_download_handed = false; // the last sync download handed the renderer over
 thread_local bool             t_no_handover     = false; // this fault is being handled again: keep the renderer
-std::atomic<uint64_t>         g_diag_dl_again {0};
+std::atomic<uint64_t>         g_diag_dl_again {0}, g_diag_dl_walker {0}, g_diag_dl_fault {0};
 std::atomic<uint64_t>         g_diag_dl_handed {0}, g_diag_dl_handed_ns {0}, g_diag_dl_window_waits {0}, g_diag_dl_window_wait_ns {0};
 
 bool DownloadPauseOn() {
@@ -1760,13 +1772,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 		const auto wait_start = std::chrono::steady_clock::now();
 		bool       handed     = false;
-		if (t_fault_command && !t_no_handover && DownloadPauseOn() && m_scheduler.SubmitForHandOver(tick)) {
+		if ((t_fault_command || (t_walker_download && WalkPauseOn())) && !t_no_handover && DownloadPauseOn() &&
+		    m_scheduler.SubmitForHandOver(tick)) {
 			// The copy is submitted and this thread's command buffer holds nothing: the other guest queue
 			// thread may have the renderer while the GPU copies. It keeps off the window until the bytes
 			// are published, which needs no renderer.
 			auto& window = g_download_windows[g_gpu_thread_role];
 			window.begin.store(vaddr, std::memory_order_release);
 			window.end.store(vaddr + size, std::memory_order_release);
+			// In the middle of a draw or dispatch (the walker's download) the context mutex is held.
+			const auto context_depth = ReleaseContextLocks(m_scheduler.Context());
 			if (RendererPauseRelease()) {
 				m_scheduler.GetMasterSemaphore().Wait(tick);
 				m_scheduler.WaitPriorityOperationsRaw(tick);
@@ -1776,6 +1791,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				settle.end.store(vaddr + size, std::memory_order_release);
 				window.end.store(0u, std::memory_order_release);
 				RendererPauseAcquire();
+				RestoreContextLocks(m_scheduler.Context(), context_depth);
+				(t_walker_download ? g_diag_dl_walker : g_diag_dl_fault).fetch_add(1, std::memory_order_relaxed);
 				handed            = true;
 				t_download_handed = true;
 				g_diag_dl_handed.fetch_add(1, std::memory_order_relaxed);
@@ -1784,6 +1801,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				    std::memory_order_relaxed);
 			} else {
 				window.end.store(0u, std::memory_order_release);
+				RestoreContextLocks(m_scheduler.Context(), context_depth);
 			}
 		}
 		if (!handed) {
@@ -1829,11 +1847,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			if (DownloadPauseOn())
 				std::fprintf(stderr, "[diag] download hand-over 2s: %llu downloads waited with the renderer handed over (%.0f ms); the "
 				             "other thread kept off a window %llu times (%.1f ms); %llu write faults handled again because the "
-				             "other thread wrote the pages on the GPU meanwhile\n",
+				             "other thread wrote the pages on the GPU meanwhile; by kind: %llu for game faults, %llu for a walk\n",
 				             (unsigned long long)g_diag_dl_handed.exchange(0), static_cast<double>(g_diag_dl_handed_ns.exchange(0)) / 1e6,
 				             (unsigned long long)g_diag_dl_window_waits.exchange(0),
 				             static_cast<double>(g_diag_dl_window_wait_ns.exchange(0)) / 1e6,
-				             (unsigned long long)g_diag_dl_again.exchange(0));
+				             (unsigned long long)g_diag_dl_again.exchange(0), (unsigned long long)g_diag_dl_fault.exchange(0),
+				             (unsigned long long)g_diag_dl_walker.exchange(0));
 			{
 				std::vector<std::pair<double, std::string>> causes;
 				for (const auto& [key, flush]: g_diag_flush) causes.emplace_back(flush.ms, key);
@@ -2207,7 +2226,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	const auto queued_at  = std::chrono::steady_clock::now();
 	const bool remote     = !GuestGpu::IsGpuThread();
 	const bool gpu_waited = remote && MasterSemaphoreWaiting(); // the GPU thread waits on the GPU now
-	auto full = [this, vaddr, size, is_write, site, captured, queued_at, remote, gpu_waited] {
+	const bool walker_read = walker != nullptr && !remote && !is_write;
+	auto full = [this, vaddr, size, is_write, site, captured, queued_at, remote, gpu_waited, walker_read] {
 		const auto started = std::chrono::steady_clock::now();
 		struct WorkTimer {
 			bool                                  remote;
@@ -2228,10 +2248,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		WaitOtherDownload(vaddr, size);
 		SettleOtherDownload(vaddr, size);
 		struct FaultCommand {
-			bool previous;
-			explicit FaultCommand(bool remote): previous(t_fault_command) { t_fault_command = remote; }
-			~FaultCommand() { t_fault_command = previous; }
-		} fault_command {remote};
+			bool previous, previous_walker;
+			FaultCommand(bool remote, bool walker): previous(t_fault_command), previous_walker(t_walker_download) {
+				t_fault_command   = remote;
+				t_walker_download = walker;
+			}
+			~FaultCommand() {
+				t_fault_command   = previous;
+				t_walker_download = previous_walker;
+			}
+		} fault_command {remote, walker_read};
 		DownloadTrackedNow(vaddr, size); // hot pages only
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;

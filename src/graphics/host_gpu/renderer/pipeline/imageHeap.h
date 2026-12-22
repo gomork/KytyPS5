@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <array>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,9 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// The caller's recorder in the thread split by guest queue (render.h, commandScheduler.cpp).
+extern thread_local uint32_t g_gpu_recorder;
 
 class Buffer;
 class CommandBuffer;
@@ -36,7 +40,8 @@ public:
 	KYTY_CLASS_NO_COPY(ImageHeap);
 
 	// Starts a draw or dispatch, before its programs acquire views.
-	void BeginDraw() { ++m_draw; }
+	// Thread split by guest queue: each recorder is in a draw of its own (a number from one counter).
+	void BeginDraw() { m_current[g_gpu_recorder] = ++m_draw; }
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	// Sampler heap (binding IR::SamplerHeapBinding of the heap set): the group of a guest sampler
@@ -141,8 +146,10 @@ private:
 	PageManager&                         m_page_manager;
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
 	std::vector<std::unique_ptr<Memory>> m_memories;
-	std::vector<View*>                   m_active; // Acquired since the last commit.
-	uint64_t                             m_draw         = 1;
+	std::array<std::vector<View*>, 2>    m_active_by; // Per recorder: acquired since its last commit.
+	[[nodiscard]] std::vector<View*>&    Active() noexcept { return m_active_by[g_gpu_recorder]; }
+	uint64_t                             m_draw         = 1; // The newest draw number given out.
+	std::array<uint64_t, 2>              m_current {1, 1};   // Per recorder: the draw it is in.
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	std::vector<Element>                              m_elements;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;

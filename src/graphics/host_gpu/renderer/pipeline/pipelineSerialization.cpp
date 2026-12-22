@@ -75,8 +75,9 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 
 // Record fields, shared by writing and reading.
 template <class S, class Key> void IoKey(S& io, Key& key) {
-	// Stored programs have no calls, so split_target keeps its default (no split pass).
-	auto& [stage, hash, user_data_count, static_state, split_target] = key;
+	// Stored programs have no calls, so split_target keeps its default (no split pass). The recorder
+	// (thread split) is not stored either: a record serves both (see the load below).
+	auto& [stage, hash, user_data_count, static_state, split_target, recorder] = key;
 	IoAll(io, stage, hash, user_data_count, static_state);
 }
 
@@ -238,6 +239,13 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			if (!complete()) {
 				return false;
 			}
+			// Thread split with a recorder per thread: the compute-queue thread looks programs up under
+			// its own key, so a stored compute program is entered for it as well (same SPIR-V module).
+			static const bool twins = std::filesystem::exists("C:/Dev/kyty_threadsplit_on") &&
+			                          std::filesystem::exists("C:/Dev/kyty_threadsplit_streams");
+			auto twin_key = key;
+			twin_key.recorder = 1;
+			const bool twin = twins && key.stage == ShaderType::Compute;
 			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
 			if (inserted &&
 			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
@@ -245,6 +253,14 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
+			if (twin) {
+				const auto [second, second_inserted] = m_program_cache.try_emplace(std::move(twin_key));
+				if (second_inserted && !ShaderRecompiler::IR::LoadResourcePlan(plan, second->second.resource_plan)) {
+					m_program_cache.erase(second);
+				} else {
+					second->second.modules.push_back(module);
+				}
+			}
 			program->second.modules.push_back(std::move(module));
 			break;
 		}
