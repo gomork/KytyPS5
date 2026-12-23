@@ -148,6 +148,60 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		std::fflush(stderr);
 		EXIT("storage buffer range is unsupported\n");
 	}
+	{
+		// [diag] KYTY_DIAG_WINDOW=1: the written buffers whose V# comes from GPU-written memory (the walker waits
+		// for it today). Is their memory already in cache buffers, and marked as written on the GPU, BEFORE this
+		// binding? Then a shader that took the V# from the GPU itself could write there by address.
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_DIAG_WINDOW");
+			return value != nullptr && value[0] == '1';
+		}();
+		struct Watched {
+			uint64_t program;
+			uint32_t pc;
+			uint64_t binds = 0, backed = 0, marked = 0, pages = 0, pages_missing = 0, bytes = 0, max_size = 0;
+			uint64_t last_address = 0, last_size = 0, moved = 0;
+		};
+		static Watched watched[] = {{0xa19405f3da6f63beull, 644}, {0xd18adac417c5bda2ull, 1400}, {0xf733f4ddd4c445ccull, 92},
+		                            {0x1877cfd510b8e088ull, 356}, {0xcb9ae72eee6f8215ull, 356}, {0x78272daf629b667cull, 320}};
+		if (on && resource.written) {
+			for (auto& w: watched) {
+				if (w.program != g_diag_last_bind_program || w.pc != resource.first_use_pc) continue;
+				auto&    cache   = context.GetBufferCache();
+				uint64_t missing = 0, count = 0;
+				for (uint64_t page = address & ~uint64_t {4095}; page < address + size; page += 4096u, ++count)
+					missing += cache.IsRegionRegistered(page, 4096u) ? 0u : 1u;
+				w.binds++;
+				w.backed += missing == 0u ? 1u : 0u;
+				w.marked += cache.IsRegionGpuModified(address, size) ? 1u : 0u;
+				w.pages += count;
+				w.pages_missing += missing;
+				w.bytes += size;
+				w.max_size = std::max<uint64_t>(w.max_size, size);
+				w.moved += w.last_address != address || w.last_size != size ? 1u : 0u;
+				w.last_address = address;
+				w.last_size    = size;
+			}
+			static auto last = std::chrono::steady_clock::now();
+			if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+				last = now;
+				for (auto& w: watched) {
+					if (w.binds == 0u) continue;
+					std::fprintf(stderr, "[diag] window 2s: 0x%016llx pc %u: %llu bindings, %llu with every page already in a cache "
+					             "buffer (%llu of %llu pages missing), %llu already marked GPU-written; %llu bytes on average, "
+					             "largest %llu; last 0x%llx + 0x%llx; differs from the binding before %llu times\n",
+					             (unsigned long long)w.program, w.pc, (unsigned long long)w.binds, (unsigned long long)w.backed,
+					             (unsigned long long)w.pages_missing, (unsigned long long)w.pages, (unsigned long long)w.marked,
+					             (unsigned long long)(w.bytes / w.binds), (unsigned long long)w.max_size,
+					             (unsigned long long)w.last_address, (unsigned long long)w.last_size, (unsigned long long)w.moved);
+					const auto program = w.program;
+					const auto pc      = w.pc;
+					w                  = {program, pc};
+				}
+				std::fflush(stderr);
+			}
+		}
+	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
 	    address, size, resource.written,
 	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, tracked);
