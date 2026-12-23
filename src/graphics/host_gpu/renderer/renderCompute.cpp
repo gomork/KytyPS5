@@ -409,6 +409,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	m_context.GetCommandScheduler().PopPendingOperations();
 	// The pipeline cache's split state belongs to this dispatch until all passes are issued.
 	const ContextLock lock(m_context);
+	m_dispatch_cs = buffer.GetShaders().GetCs().cs_regs.data_addr;
 	RunSplitPasses([&] {
 		DispatchDirectPass(buffer, thread_group_x, thread_group_y, thread_group_z, mode, async_compute);
 	});
@@ -418,6 +419,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
                                       bool async_compute) {
 	m_context.GetCommandScheduler().PopPendingOperations();
 	const ContextLock lock(m_context);
+	m_dispatch_cs = buffer.GetShaders().GetCs().cs_regs.data_addr;
 	RunSplitPasses([&] { DispatchIndirectPass(buffer, args_addr, mode, async_compute); });
 }
 
@@ -956,6 +958,31 @@ void RenderExecutor::SubmitPeriodically() {
 	m_periodic_count = 0;
 }
 
+namespace {
+// Compute shaders whose dispatches waited for a census (GPU thread only). A handful per game.
+std::array<uint64_t, 16> g_waiting_dispatches {};
+void NoteDispatchWaits(uint64_t cs_address) {
+	if (cs_address == 0u) return;
+	for (auto& entry: g_waiting_dispatches) {
+		if (entry == cs_address) return;
+		if (entry == 0u) {
+			entry = cs_address;
+			return;
+		}
+	}
+	g_waiting_dispatches[cs_address % g_waiting_dispatches.size()] = cs_address;
+}
+} // namespace
+
+bool RenderExecutor::DispatchWaits(uint64_t cs_address) noexcept {
+	if (cs_address == 0u) return false;
+	for (const auto entry: g_waiting_dispatches) {
+		if (entry == cs_address) return true;
+		if (entry == 0u) return false;
+	}
+	return false;
+}
+
 void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) {
 	auto& cache = m_context.GetPipelineCache();
 	cache.m_split_diag = {};
@@ -1003,6 +1030,7 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 	uint64_t             census_tick = 0;
 	bool                 census      = false;
 	if (count > 3u && m_split_fp.recorded && SplitSkipEnabled() && SplitCensusRecord()) {
+		NoteDispatchWaits(m_dispatch_cs);
 		census      = true;
 		census_tick = scheduler.CurrentTick();
 		scheduler.Flush();

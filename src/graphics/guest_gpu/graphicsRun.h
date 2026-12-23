@@ -8,6 +8,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 
+#include <functional>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -111,6 +112,20 @@ private:
 	void ResolveThread();
 	void StopExecution();
 	void RunUrgentCommands();
+
+public:
+	// Pipelined, execution thread: a command from another thread (a game fault) that has to wait for the GPU can
+	// have the following operations executed meanwhile. Only between two operations, and not nested.
+	[[nodiscard]] bool CanExecuteWhileWaiting() const noexcept { return m_urgent_running && !m_executing_nested; }
+	// Executes operations while waiting() holds and operations are queued. Commands that other threads send
+	// meanwhile run between the operations, after before_commands() (the caller's own command is still in
+	// progress: what it must have done before a later command runs, it does there).
+	void ExecuteWhile(const std::function<bool()>& waiting, const std::function<void()>& before_commands);
+
+private:
+	bool m_urgent_running   = false; // execution thread: inside RunUrgentCommands
+	uint32_t m_urgent_batch = 0;     // execution thread: commands RunUrgentCommands took and has not counted off yet
+	bool m_executing_nested = false; // execution thread: inside ExecuteWhile
 	// Command processor thread: runs a command on the execution thread, in operation order, and waits for it.
 	void ExecuteSync(Common::UniqueFunction<void>&& command);
 	// Thread split by guest queue (start-up switch: file C:/Dev/kyty_threadsplit_on). Role 0 works on

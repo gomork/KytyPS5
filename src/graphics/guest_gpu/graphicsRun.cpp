@@ -2790,15 +2790,69 @@ void GuestGpu::RunUrgentCommands() {
 	}
 	if (commands.empty()) return;
 	DiagSetCurrentGuestQueue(-1);
+	m_urgent_running = true;
+	m_urgent_batch   = static_cast<uint32_t>(commands.size());
 	for (auto& command: commands) {
 		command();
 	}
+	m_urgent_running = false;
+	m_urgent_batch   = 0;
 	g_diag_pipe_urgent.fetch_add(commands.size(), std::memory_order_relaxed);
 	m_urgent_pending.fetch_sub(static_cast<uint32_t>(commands.size()), std::memory_order_release);
 	// A label may have reached the guest: queues blocked on a wait retry, and whoever waits for an idle GPU looks.
 	Common::LockGuard lock(m_queue_mutex);
 	m_work_available.SignalAll();
 	m_idle.SignalAll();
+}
+
+void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::function<void()>& before_commands) {
+	EXIT_IF(!m_urgent_running || m_executing_nested);
+	m_executing_nested = true;
+	auto&    operations = m_resolving ? m_resolved : m_operations;
+	uint32_t count      = 0;
+	while (waiting()) {
+		// Commands other threads sent since: they must not stand behind the caller's (other game faults would
+		// wait for as long as these operations take).
+		if (m_urgent_pending.load(std::memory_order_acquire) != m_urgent_batch) {
+			std::vector<Common::UniqueFunction<void>> commands;
+			{
+				std::lock_guard lock(m_urgent_mutex);
+				commands.swap(m_urgent_commands);
+			}
+			if (!commands.empty()) {
+				before_commands();
+				DiagSetCurrentGuestQueue(-1);
+				for (auto& command: commands) {
+					command();
+				}
+				g_diag_pipe_urgent.fetch_add(commands.size(), std::memory_order_relaxed);
+				m_urgent_pending.fetch_sub(static_cast<uint32_t>(commands.size()), std::memory_order_release);
+				Common::LockGuard lock(m_queue_mutex);
+				m_work_available.SignalAll();
+				m_idle.SignalAll();
+				continue;
+			}
+		}
+		if (m_pending_fast.load(std::memory_order_relaxed) != 0) ServeFastRequests();
+		// Not into an operation that is known to wait for the GPU itself (a split dispatch's census): the
+		// caller's command would stay open for as long.
+		const auto* const next = operations.TryPeek();
+		if (next == nullptr) break;
+		if ((next->kind == GpuOperationKind::DispatchDirect || next->kind == GpuOperationKind::DispatchIndirect) &&
+		    next->state.shaders != nullptr && RenderExecutor::DispatchWaits(next->state.shaders->GetCs().cs_regs.data_addr)) {
+			break;
+		}
+		auto operation = operations.TryPop();
+		if (!operation) break;
+		operation->processor->Execute(*operation);
+		const auto sequence = operation->sequence;
+		operation.reset();
+		m_executed.Publish(sequence);
+		if ((++count & 15u) == 0u) m_executed.Notify();
+	}
+	m_executed.Notify();
+	DiagSetCurrentGuestQueue(-1);
+	m_executing_nested = false;
 }
 
 // The GPU thread of a pipelined GPU: it owns the renderer and executes the operations in the order the command

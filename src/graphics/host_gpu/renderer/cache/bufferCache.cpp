@@ -929,6 +929,66 @@ thread_local bool             t_no_handover     = false; // this fault is being 
 std::atomic<uint64_t>         g_diag_dl_again {0}, g_diag_dl_walker {0}, g_diag_dl_fault {0};
 std::atomic<uint64_t>         g_diag_dl_handed {0}, g_diag_dl_handed_ns {0}, g_diag_dl_window_waits {0}, g_diag_dl_window_wait_ns {0};
 
+// Pipelined GPU (one execution thread): a sync download for a GAME FAULT runs between two operations. While the
+// GPU copies, the execution thread goes on with the operations that follow instead of waiting, under the rules
+// of stage 3c above: the window is clean in the cache's books from the moment the copy is recorded, its bytes
+// reach guest memory at the publish, and whatever asks about its bytes before that has them published first
+// (WaitOtherDownload: here the asker itself waits for the copy and publishes). The fault's thread waits as
+// before. Run-time switch: the file C:/Dev/kyty_faultnest_off.
+struct NestedDownload {
+	bool                         active    = false; // operations are being executed inside a fault's download
+	bool                         published = false;
+	uint64_t                     begin = 0, end = 0;
+	const std::function<void()>* complete = nullptr; // waits for the copy and publishes
+};
+NestedDownload g_nested_download; // execution thread only
+struct NestedSettle {
+	uint64_t begin = 0, end = 0; // published inside the nested operations, pages not settled yet
+} g_nested_settle;
+thread_local bool     t_nest_allowed = false; // the running sync download is a game fault's own (ReadMemory)
+std::atomic<uint64_t> g_diag_nest_downloads {0}, g_diag_nest_early {0}, g_diag_nest_ns {0}, g_diag_nest_again {0},
+    g_diag_nest_kept {0};
+// Pages the game writes and the GPU keeps writing: an operation executed inside such a fault's download wrote
+// the page again, so it had to be downloaded a second time (see ReadMemory). Their next faults wait as before.
+struct NestRedoPage {
+	uint64_t page  = 0;
+	uint32_t skips = 0;
+};
+std::array<NestRedoPage, 256> g_nest_redo_pages {}; // execution thread only
+constexpr uint32_t            NestRedoSkips = 64;
+bool NestRedoKnown(uint64_t vaddr) {
+	auto& entry = g_nest_redo_pages[(vaddr >> 14u) & 255u];
+	if (entry.page != (vaddr >> 14u) || entry.skips == 0u) return false;
+	--entry.skips;
+	return true;
+}
+void NestRedoNote(uint64_t vaddr) {
+	g_nest_redo_pages[(vaddr >> 14u) & 255u] = {vaddr >> 14u, NestRedoSkips};
+}
+
+bool FaultNestOn() {
+	static int64_t checked = 0; // execution thread
+	static bool    on      = true;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = !std::filesystem::exists("C:/Dev/kyty_faultnest_off");
+	}
+	return on;
+}
+
+// [diag] "bytes the GPU actually changed" per sync download (see the publish in DownloadBufferMemory).
+bool DiagDownloadDiffOn() {
+	static std::atomic<int64_t> checked {0};
+	static std::atomic<bool>    on {false};
+	const auto now = Common::CoarseNowNs();
+	if (auto last = checked.load(std::memory_order_relaxed);
+	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		std::error_code ec;
+		on.store(std::filesystem::exists("C:/Dev/kyty_diag_downloads", ec), std::memory_order_relaxed);
+	}
+	return on.load(std::memory_order_relaxed);
+}
+
 bool DownloadPauseOn() {
 	static int64_t checked = 0; // read and written with the renderer
 	static bool    on      = false;
@@ -948,6 +1008,12 @@ bool OtherDownloadCovers(uint64_t vaddr, uint64_t size) {
 
 // Until its bytes are in guest memory.
 void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
+	if (g_nested_download.active && GuestGpu::IsGpuThread() && !g_nested_download.published &&
+	    g_nested_download.begin < vaddr + size && vaddr < g_nested_download.end) {
+		// An operation executed inside a fault's download asks about its window: the bytes first.
+		(*g_nested_download.complete)();
+		g_diag_nest_early.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (g_download_windows[1u - g_gpu_thread_role].end.load(std::memory_order_relaxed) == 0u) return;
 	if (!GuestGpu::IsGpuThread() || RendererPaused() || !OtherDownloadCovers(vaddr, size)) return;
 	const auto start = std::chrono::steady_clock::now();
@@ -1002,6 +1068,8 @@ void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
 
 void BufferCache::SettleOtherDownload(uint64_t vaddr, uint64_t size) {
 	if (!GuestGpu::IsGpuThread() || RendererPaused()) return;
+	if (g_nested_settle.end != 0u && g_nested_settle.begin < vaddr + size && vaddr < g_nested_settle.end)
+		SettleDownloaded(g_nested_settle.begin, g_nested_settle.end);
 	const auto& pending = g_download_settle[1u - g_gpu_thread_role];
 	const auto  end     = pending.end.load(std::memory_order_acquire);
 	if (end == 0u) return;
@@ -1025,6 +1093,8 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 	for (size_t thread = 0; thread < 2u; ++thread) {
 		if (m_download_guard_begin[thread] < end && start < m_download_guard_end[thread]) return false;
 	}
+	// Nor the window of a fault's download inside which operations are being executed.
+	if (g_nested_download.active && g_nested_download.begin < end && start < g_nested_download.end) return false;
 	// Nor the window of a download whose thread handed the renderer over (either thread's).
 	for (const auto& window: g_download_windows) {
 		if (const auto window_end = window.end.load(std::memory_order_acquire);
@@ -1747,9 +1817,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		if constexpr (!async) {
 			// [diag] How many downloaded bytes the GPU actually changed (not from a thread that handed the
 			// renderer over: the counters are not its own then).
+			// Opt-in (file C:/Dev/kyty_diag_downloads): it reads and compares every downloaded byte, which was
+			// ~2% of the execution thread in Wolverine gameplay.
 			std::vector<uint8_t> old;
 			for (const auto& copy: copies) {
-				if (RendererPaused()) break;
+				if (RendererPaused() || !DiagDownloadDiffOn()) break;
 				old.resize(copy.size);
 				if (!Libs::LibKernel::Memory::TryReadBacking(buffer_address + copy.srcOffset, old.data(), copy.size)) continue;
 				const auto* fresh = download.mapped + (copy.dstOffset - download.offset);
@@ -1796,7 +1868,60 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 		const auto wait_start = std::chrono::steady_clock::now();
 		bool       handed     = false;
-		if ((t_fault_command || (t_walker_download && WalkPauseOn())) && !t_no_handover && DownloadPauseOn() &&
+		if (auto& gpu = m_scheduler.Context().GetGpu(); t_nest_allowed && t_fault_command && !t_no_handover &&
+		    !g_nested_download.active && gpu.CanExecuteWhileWaiting() && FaultNestOn()) {
+			// The copy goes to the GPU, and this thread's command buffer holds nothing. An operation at its tick
+			// says when it is done (asking the driver before every operation cost what the wait had cost).
+			const auto copy_done = std::make_shared<std::atomic<bool>>(false);
+			m_scheduler.DeferPriorityOperation([copy_done] { copy_done->store(true, std::memory_order_release); });
+			m_scheduler.Flush();
+			const std::function<void()> complete = [&] {
+				m_scheduler.Wait(tick);
+				m_scheduler.WaitPriorityOperations(tick);
+				publish();
+				g_nested_download.published = true;
+				g_nested_settle             = {vaddr, vaddr + size};
+			};
+			g_nested_download = {true, false, vaddr, vaddr + size, &complete};
+			// What runs now is not this fault's.
+			const bool  saved_walker = t_walker_download, saved_write = g_diag_download_write;
+			const char* saved_site   = g_diag_download_site;
+			auto* const saved_stack  = g_diag_download_stack;
+			t_fault_command   = false;
+			t_walker_download = false;
+			t_nest_allowed    = false;
+			DiagSetWaitKind(nullptr);
+			auto& master = m_scheduler.GetMasterSemaphore();
+			gpu.ExecuteWhile(
+			    [&] { return !g_nested_download.published && !copy_done->load(std::memory_order_acquire); },
+			    [&] {
+				    // Before a later command runs: one sent after this copy was done may publish newer bytes of
+				    // the window (a readback), and the copy's must not land on top of them.
+				    if (g_nested_download.published) return;
+				    if (!copy_done->load(std::memory_order_acquire)) {
+					    master.Refresh();
+					    if (!master.IsFree(tick)) return;
+				    }
+				    complete();
+			    });
+			t_fault_command       = true;
+			t_walker_download     = saved_walker;
+			t_nest_allowed        = true;
+			g_diag_download_write = saved_write;
+			g_diag_download_site  = saved_site;
+			g_diag_download_stack = saved_stack;
+			DiagSetWaitKind(g_diag_download_site);
+			if (!g_nested_download.published) complete();
+			g_nested_download.active = false;
+			handed                   = true;
+			t_download_handed        = true;
+			g_diag_nest_downloads.fetch_add(1, std::memory_order_relaxed);
+			g_diag_nest_ns.fetch_add(
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count()),
+			    std::memory_order_relaxed);
+		}
+		if (handed) {
+		} else if ((t_fault_command || (t_walker_download && WalkPauseOn())) && !t_no_handover && DownloadPauseOn() &&
 		    m_scheduler.SubmitForHandOver(tick)) {
 			// The copy is submitted and this thread's command buffer holds nothing: the other guest queue
 			// thread may have the renderer while the GPU copies. It keeps off the window until the bytes
@@ -1872,6 +1997,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			std::fprintf(stderr, "[diag] sync downloads 2s: side copies %llu (%.0f ms), flushed: writer submitted %llu (%.0f ms), writer in current %llu (%.0f ms), unknown %llu (%.0f ms)\n",
 			             (unsigned long long)d.side, d.side_ms, (unsigned long long)d.older, d.older_ms,
 			             (unsigned long long)d.current, d.current_ms, (unsigned long long)d.unknown, d.unknown_ms);
+			if (const auto nested = g_diag_nest_downloads.exchange(0); nested != 0u)
+				std::fprintf(stderr, "[diag] fault downloads 2s: %llu had the execution thread go on with its operations "
+				             "(%.1f ms until they were published; %llu published early because an operation asked about the window; "
+				             "%llu downloaded again because an operation wrote the faulting page; %llu waited as before, their "
+				             "page being one of those)\n",
+				             (unsigned long long)nested, static_cast<double>(g_diag_nest_ns.exchange(0)) / 1e6,
+				             (unsigned long long)g_diag_nest_early.exchange(0), (unsigned long long)g_diag_nest_again.exchange(0),
+				             (unsigned long long)g_diag_nest_kept.exchange(0));
 			if (DownloadPauseOn())
 				std::fprintf(stderr, "[diag] download hand-over 2s: %llu downloads waited with the renderer handed over (%.0f ms); the "
 				             "other thread kept off a window %llu times (%.1f ms); %llu write faults handled again because the "
@@ -2343,10 +2476,19 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 					}
 				}
 			}
-			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
+			t_nest_allowed = remote && !t_no_handover;
+			if (t_nest_allowed && is_write && NestRedoKnown(vaddr)) {
+				t_nest_allowed = false;
+				g_diag_nest_kept.fetch_add(1, std::memory_order_relaxed);
+			}
+			const bool downloaded = DownloadBufferMemory<false>(buffer, start, end - start);
+			t_nest_allowed        = false;
+			// (Operations executed inside the download are over: nothing meets its window as a pending one now.)
+			if (!g_nested_download.active) g_nested_settle = {};
+			if (downloaded) {
 				if (t_download_handed) {
-					// The other thread had the renderer during the download and may have recorded GPU writes
-					// into the window since, or settled it already.
+					// The other thread had the renderer during the download (or this thread went on with its
+					// operations) and may have recorded GPU writes into the window since, or settled it already.
 					SettleDownloaded(start, end);
 					g_download_settle[g_gpu_thread_role].end.store(0u, std::memory_order_release);
 				} else {
@@ -2392,6 +2534,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			// by the game.
 			t_no_handover = true;
 			g_diag_dl_again.fetch_add(1, std::memory_order_relaxed);
+			if (remote && !DownloadPauseOn()) {
+				NestRedoNote(vaddr);
+				g_diag_nest_again.fetch_add(1, std::memory_order_relaxed);
+			}
 			continue;
 		}
 		break;

@@ -221,6 +221,10 @@ public:
 	bool m_split_check_stall = false;
 	bool m_split_stalled     = false;
 	void RunSplitPasses(const std::function<void()>& dispatch_pass);
+
+	// GPU thread: the last dispatches of this compute shader waited for the GPU themselves (a split dispatch's
+	// census).
+	[[nodiscard]] static bool DispatchWaits(uint64_t cs_address) noexcept;
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
@@ -329,6 +333,7 @@ private:
 		uint64_t arguments = 0;
 		uint32_t groups[3] {};
 	} m_split_fp;
+	uint64_t m_dispatch_cs = 0; // the shader of the dispatch RunSplitPasses is running
 	vk::PipelineLayout      m_fp_or_layout   = nullptr;
 	vk::Pipeline            m_fp_or_pipeline = nullptr;
 	std::unique_ptr<Buffer> m_fp_summary;
