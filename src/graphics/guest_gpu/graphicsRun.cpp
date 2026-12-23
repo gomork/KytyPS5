@@ -50,6 +50,10 @@ static thread_local GuestGpu*     g_cp_gpu            = nullptr;
 static void DiagSetCurrentGuestQueue(int queue); // [diag] defined with g_diag_current_queue below
 // [diag] pipeline: the command processor thread's time in submissions, operations emitted, urgent commands run.
 static std::atomic<uint64_t> g_diag_pipe_cp_ns {0}, g_diag_pipe_emitted {0}, g_diag_pipe_urgent {0};
+// [diag] resolve stage: draw operations by kind (0 indexed, 1 auto, 2 indirect with GPU-read records, 3 indirect with
+// CPU-read records), how many got a resolution, and the draws the CPU-read packets executed.
+static std::array<std::atomic<uint64_t>, 4> g_diag_resolve_kind {}, g_diag_resolve_got {};
+static std::atomic<uint64_t>                g_diag_cpu_record_draws {0};
 
 // Cheap guest faults served while the GPU thread waits on the GPU (C:/Dev/kyty_waitfaults_off: [diag] A/B).
 static bool FastRequestsInWaitApply() {
@@ -2254,6 +2258,7 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 	}
 
 	const uint32_t max_indices = indirect.index_buffer_size != 0 ? indirect.index_buffer_size : UINT32_MAX;
+	g_diag_cpu_record_draws.fetch_add(draw_count, std::memory_order_relaxed);
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * indirect.stride;
 		if (!indexed) {
@@ -2834,6 +2839,15 @@ void GuestGpu::ExecutionThread() {
 			             static_cast<double>(diag_busy_ns) / 1e6 / seconds,
 			             static_cast<unsigned long long>(g_diag_pipe_urgent.exchange(0)));
 			diag_busy_ns = 0;
+			if (m_resolving) {
+				const auto take = [](std::atomic<uint64_t>& value) { return static_cast<unsigned long long>(value.exchange(0)); };
+				std::fprintf(stderr,
+				             "[diag] resolve by kind 2s: indexed %llu (%llu resolved), auto %llu (%llu), indirect GPU-read %llu "
+				             "(%llu), indirect CPU-read %llu packets; draws executed from CPU-read records (any mode) %llu\n",
+				             take(g_diag_resolve_kind[0]), take(g_diag_resolve_got[0]), take(g_diag_resolve_kind[1]),
+				             take(g_diag_resolve_got[1]), take(g_diag_resolve_kind[2]), take(g_diag_resolve_got[2]),
+				             take(g_diag_resolve_kind[3]), take(g_diag_cpu_record_draws));
+			}
 		}
 	};
 	uint32_t since_break = 0;
@@ -2907,9 +2921,13 @@ void GuestGpu::ResolveThread() {
 		const auto& state = operation->state;
 		switch (operation->kind) {
 			case GpuOperationKind::DrawIndex:
-			case GpuOperationKind::DrawAuto:
+			case GpuOperationKind::DrawAuto: {
 				operation->resolved = executor.ResolveDrawAhead(*state.context, *state.user_config, *state.shaders, nullptr);
+				const auto kind = operation->kind == GpuOperationKind::DrawIndex ? 0u : 1u;
+				g_diag_resolve_kind[kind].fetch_add(1, std::memory_order_relaxed);
+				if (operation->resolved != nullptr) g_diag_resolve_got[kind].fetch_add(1, std::memory_order_relaxed);
 				break;
+			}
 			case GpuOperationKind::DrawIndirect: {
 				// Resolved for the offsets the GPU-read records give the shaders; draws that read their records on
 				// the CPU patch the registers instead and walk themselves.
@@ -2919,6 +2937,10 @@ void GuestGpu::ResolveThread() {
 				    (!indirect.indexed || indirect.index_buffer_size != 0)) {
 					operation->resolved =
 					    executor.ResolveDrawAhead(*state.context, *state.user_config, *state.shaders, &offsets);
+					g_diag_resolve_kind[2].fetch_add(1, std::memory_order_relaxed);
+					if (operation->resolved != nullptr) g_diag_resolve_got[2].fetch_add(1, std::memory_order_relaxed);
+				} else {
+					g_diag_resolve_kind[3].fetch_add(1, std::memory_order_relaxed);
 				}
 				break;
 			}
