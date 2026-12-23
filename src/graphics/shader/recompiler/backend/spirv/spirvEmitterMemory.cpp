@@ -1816,6 +1816,41 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	ctx.Define(inst, value);
 }
 
+// A store to a buffer the shader accesses by address (IR::MemoryInfo::window): the address and the bounds come
+// from the V# words the shader has, as for LoadIndirectBuffer; a page no buffer backs drops the store.
+void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+	auto& state = ctx.state;
+	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+		const auto buffer       = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst));
+		const auto composite    = ctx.Arg(inst, inst.NumArgs() - 2);
+		const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
+		const auto base         = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
+		                                 ConstantU64(state, ~uint64_t {3}));
+		for (uint32_t component = 0; component < components; ++component) {
+			auto data = composite;
+			if (components != 1u) {
+				data = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), data, composite, component);
+			}
+			const auto address = component == 0u ? base
+			                                     : Binary(state, spv::OpIAdd, TypeU64(state), base,
+			                                              ConstantU64(state, component * 4u));
+			const auto in_bounds = AndCondition(
+			    state, valid_format, IndirectBufferInBounds(state, buffer, component * 4u, ConstantU32(state, 4u), false));
+			EmitIfCondition(state, in_bounds, [&]() {
+				const auto bda     = GetBdaPointer(state, address);
+				const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
+				EmitIfCondition(state, present, [&]() {
+					const auto pointer = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
+					constexpr uint32_t alignment = sizeof(uint32_t);
+					state.builder.AddFunction(spv::OpStore, pointer, data, spv::MemoryAccessAlignedMask, alignment);
+				});
+			});
+		}
+	});
+}
+
 void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op                = inst.GetOpcode();
 	const auto& mem               = ctx.Memory(inst);
@@ -1823,7 +1858,9 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
 	EmitLdsLaneSync(ctx.state, mem);
-	if (mem.kind == IR::ResourceKind::FlatLocal)
+	if (mem.kind == IR::ResourceKind::IndirectBuffer)
+		StoreIndirectBuffer(ctx, inst, std::max(buffer_components, 1u));
+	else if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
 	else if (buffer_components > 1u)
 		StoreBuffer(ctx, inst, buffer_components);

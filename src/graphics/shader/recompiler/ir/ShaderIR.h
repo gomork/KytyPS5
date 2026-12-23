@@ -78,6 +78,10 @@ struct MemoryInfo {
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
 	bool                    planning_only                                         = false;
+	// kind IndirectBuffer only: the buffer is a bound resource all the same (`resource`): the host binds the range
+	// its walker works out - which makes the memory resident and current and marks what is written - while the
+	// shader goes by the V# words it has itself (BufferResource::by_address).
+	bool                    window                                                = false;
 
 	[[nodiscard]] bool IsCoherentBufferPairLoad(ValueOpcode opcode) const {
 		return kind == ResourceKind::Buffer && opcode == ValueOpcode::LoadBufferU32x2 && coherent &&
@@ -90,6 +94,13 @@ struct MemoryInfo {
 		return data_bits == 32u && ((!formatted && opcode == ValueOpcode::ReadConstBuffer) ||
 		       opcode == ValueOpcode::LoadBufferU32 || opcode == ValueOpcode::LoadBufferU32x2 ||
 		       opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
+	}
+
+	// The stores the by-address path supports: raw DWORDs.
+	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
+		return data_bits == 32u && !formatted && !typed &&
+		       (opcode == ValueOpcode::StoreBufferU32 || opcode == ValueOpcode::StoreBufferU32x2 ||
+		        opcode == ValueOpcode::StoreBufferU32x3 || opcode == ValueOpcode::StoreBufferU32x4);
 	}
 
 	bool operator==(const MemoryInfo& other) const = default;
@@ -124,6 +135,9 @@ struct BufferResource {
 	bool                   scalar             = false;
 	bool                   live               = false;
 	bool                   track_writes       = false; // see WriteTrackCoverage
+	// The shader does not use the binding: it reads and writes by address, with the V# words it has itself
+	// (MemoryInfo::window). The V# the host binds can then be an older one without the GPU going wrong.
+	bool                   by_address         = false;
 	uint32_t               indirect_root              = NoIndirectBuffer;
 	uint32_t               indirect_mapping_offset    = 0;
 	uint32_t               indirect_search_iterations = 0;

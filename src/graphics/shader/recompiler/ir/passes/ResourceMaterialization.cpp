@@ -2434,7 +2434,7 @@ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program, co
 				continue;
 			}
 			const auto& memory = program.memory_info.at(inst.Flags<MemoryFlags>().index);
-			if (memory.planning_only || memory.kind == ResourceKind::IndirectBuffer) {
+			if (memory.planning_only || (memory.kind == ResourceKind::IndirectBuffer && !memory.window)) {
 				continue;
 			}
 			if (buffer != BufferAccess::None) {
@@ -3262,7 +3262,8 @@ bool MaterializeImpl(const ResourcePlan& program, const SrtRuntime& runtime,
 			buffer.scalar_empty       = false;
 		}
 		// Indirect groups pick their buffer at run time: they keep whole-range marking.
-		buffer.track_writes = base.written && !base.scalar && base.indirect_root == BufferResource::NoIndirectBuffer &&
+		// (Nor do stores by address record their pages: such a binding is marked whole.)
+		buffer.track_writes = base.written && !base.scalar && !base.by_address && base.indirect_root == BufferResource::NoIndirectBuffer &&
 		                      buffer.indirect_root == BufferResource::NoIndirectBuffer && i < program.info.buffers.size() &&
 		                      WriteTrackingEnabled() && descriptor.GetSize() >= WriteTrackMinBytes &&
 		                      descriptor.Base48() + descriptor.GetSize() <= WriteTrackCoverage;

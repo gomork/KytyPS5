@@ -2018,14 +2018,18 @@ void NoteDescriptorWait(uint64_t rip) {
 		if (source >= plan.descriptor_sources.size() || plan.descriptor_sources[source].indirect_descriptor.has_value()) continue;
 		for (const auto& buffer: plan.info.buffers) {
 			if (buffer.source != source) continue;
-			const bool plain = buffer.read && !buffer.written && !buffer.atomic &&
-			                   buffer.indirect_root == BufferResource::NoIndirectBuffer && buffer.indirect_resources.empty();
-			const bool asked = plain && RequestRuntimeBuffer(plan.shader_hash, buffer.first_use_pc);
+			// Written ones (they become by-address windows, see ResourceTracking.cpp) with the file
+			// C:/Dev/kyty_rtbufw_on in addition.
+			static const bool written_too = std::filesystem::exists("C:/Dev/kyty_rtbufw_on");
+			const bool simple = !buffer.atomic && buffer.indirect_root == BufferResource::NoIndirectBuffer &&
+			                    buffer.indirect_resources.empty() && !buffer.by_address;
+			const bool plain  = simple && (buffer.read || buffer.written) && (!buffer.written || written_too);
+			const bool asked  = plain && RequestRuntimeBuffer(plan.shader_hash, buffer.first_use_pc);
 			std::fprintf(stderr, "[rtbuf] shader 0x%016llx waited %u times for the GPU at one load that forms the V# of the "
 			             "buffer first used at pc %u (%s%s): %s\n",
 			             static_cast<unsigned long long>(plan.shader_hash), RuntimeBufferWaits, buffer.first_use_pc,
 			             buffer.read ? "R" : "", buffer.written ? "W" : "",
-			             asked ? "asked to be read by address" : plain ? "asked before" : "not a plain read-only buffer, stays");
+			             asked ? "asked to be accessed by address" : plain ? "asked before" : "atomic, indirect or written: stays");
 		}
 	}
 	std::fflush(stderr);
