@@ -2259,7 +2259,13 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 
 	const uint32_t max_indices = indirect.index_buffer_size != 0 ? indirect.index_buffer_size : UINT32_MAX;
 	g_diag_cpu_record_draws.fetch_add(draw_count, std::memory_order_relaxed);
+	// The resolve thread resolved the first draws of the packet one by one (Execute set the first's resolution).
+	void* resolved = operation.resolved;
 	for (uint32_t i = 0; i < draw_count; i++) {
+		if (i != 0 && operation.resolved != nullptr) {
+			resolved = RenderExecutor::NextResolvedDraw(resolved);
+			executor.UseResolvedDraw(resolved);
+		}
 		const auto addr = args_addr + static_cast<uint64_t>(i) * indirect.stride;
 		if (!indexed) {
 			const auto& args = *reinterpret_cast<const vk::DrawIndirectCommand*>(addr);
@@ -2843,10 +2849,11 @@ void GuestGpu::ExecutionThread() {
 				const auto take = [](std::atomic<uint64_t>& value) { return static_cast<unsigned long long>(value.exchange(0)); };
 				std::fprintf(stderr,
 				             "[diag] resolve by kind 2s: indexed %llu (%llu resolved), auto %llu (%llu), indirect GPU-read %llu "
-				             "(%llu), indirect CPU-read %llu packets; draws executed from CPU-read records (any mode) %llu\n",
+				             "(%llu), indirect CPU-read %llu packets (%llu draws resolved); draws executed from CPU-read records (any mode) "
+				             "%llu\n",
 				             take(g_diag_resolve_kind[0]), take(g_diag_resolve_got[0]), take(g_diag_resolve_kind[1]),
 				             take(g_diag_resolve_got[1]), take(g_diag_resolve_kind[2]), take(g_diag_resolve_got[2]),
-				             take(g_diag_resolve_kind[3]), take(g_diag_cpu_record_draws));
+				             take(g_diag_resolve_kind[3]), take(g_diag_resolve_got[3]), take(g_diag_cpu_record_draws));
 			}
 		}
 	};
@@ -2939,8 +2946,59 @@ void GuestGpu::ResolveThread() {
 					    executor.ResolveDrawAhead(*state.context, *state.user_config, *state.shaders, &offsets);
 					g_diag_resolve_kind[2].fetch_add(1, std::memory_order_relaxed);
 					if (operation->resolved != nullptr) g_diag_resolve_got[2].fetch_add(1, std::memory_order_relaxed);
-				} else {
+				} else if (indirect.args_base != 0) {
+					// The CPU reads the records and patches each draw's offsets into registers: the first draws
+					// of the packet are resolved as the execution will see them, from the records as they are
+					// now. A record that changes until then changes the user data, and its walk is not used.
 					g_diag_resolve_kind[3].fetch_add(1, std::memory_order_relaxed);
+					constexpr uint32_t MaxDraws  = 64;
+					const auto         readable  = [](uint64_t address, uint64_t size) {
+                        return !ShaderRecompiler::IR::SrtWalkerGpuDirty(address) &&
+                               !ShaderRecompiler::IR::SrtWalkerGpuDirty(address + size - 1u);
+					};
+					uint32_t count = indirect.max_count;
+					if (indirect.count_addr != nullptr) {
+						const auto address = reinterpret_cast<uint64_t>(indirect.count_addr);
+						count = readable(address, 4u) ? std::min(uint32_t {*indirect.count_addr}, count) : 0u;
+					}
+					const auto& registers = indirect.registers;
+					const auto  args_addr = indirect.args_base + indirect.data_offset;
+					void*       last      = nullptr;
+					for (uint32_t i = 0; i < std::min(count, MaxDraws); i++) {
+						const auto addr = args_addr + uint64_t {i} * indirect.stride;
+						const auto size = indirect.indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand);
+						if (!readable(addr, size)) break;
+						uint32_t vertex_offset = 0, instance_offset = 0, first_index = 0;
+						if (indirect.indexed) {
+							const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
+							vertex_offset    = static_cast<uint32_t>(args.vertexOffset);
+							instance_offset  = args.firstInstance;
+							first_index      = args.firstIndex;
+						} else {
+							const auto& args = *reinterpret_cast<const vk::DrawIndirectCommand*>(addr);
+							vertex_offset    = args.firstVertex;
+							instance_offset  = args.firstInstance;
+						}
+						// As CommandProcessor::PatchIndirectDrawOffsets patches the snapshot for the draw.
+						HW::Shader patched = *state.shaders;
+						for (const auto& [location, value]: {std::pair {registers.vertex_offset, vertex_offset},
+						                                     std::pair {registers.instance_offset, instance_offset},
+						                                     std::pair {registers.index_offset, first_index},
+						                                     std::pair {registers.draw_index, i}}) {
+							if (location != Pm4::SH_NOP) {
+								PatchUserSgpr(patched, location, value);
+							}
+						}
+						auto* const resolved = executor.ResolveDrawAhead(*state.context, *state.user_config, patched, nullptr);
+						if (resolved == nullptr) break;
+						g_diag_resolve_got[3].fetch_add(1, std::memory_order_relaxed);
+						if (last == nullptr) {
+							operation->resolved = resolved;
+						} else {
+							RenderExecutor::LinkResolvedDraw(last, resolved);
+						}
+						last = resolved;
+					}
 				}
 				break;
 			}

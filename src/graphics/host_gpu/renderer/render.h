@@ -250,6 +250,9 @@ public:
 	                                     const ShaderIndirectOffsets* indirect);
 	void                UseResolvedDraw(void* resolved);
 	static void         ReleaseResolvedDraw(void* resolved);
+	// Several draws of one operation: their resolutions in draw order.
+	static void                LinkResolvedDraw(void* resolved, void* next);
+	[[nodiscard]] static void* NextResolvedDraw(void* resolved);
 
 private:
 

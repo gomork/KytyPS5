@@ -249,7 +249,9 @@ public:
 	[[nodiscard]] ResolvedDraw* ResolveGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// GPU thread.
 	void        UseResolvedDraw(ResolvedDraw* draw) noexcept { m_use_resolved = draw; }
-	static void ReleaseResolvedDraw(ResolvedDraw* draw) noexcept;
+	static void ReleaseResolvedDraw(ResolvedDraw* draw) noexcept; // (with the draws linked behind it)
+	static void LinkResolvedDraw(ResolvedDraw* draw, ResolvedDraw* next) noexcept;
+	[[nodiscard]] static ResolvedDraw* NextResolvedDraw(ResolvedDraw* draw) noexcept;
 	// [diag] KYTY_DIAG_REPEAT=1: at each flip, how many stage lookups repeated the previous frame's
 	// program and user data, with the same walk and the same resources, on unchanged pages.
 	void DiagFrameEnd();
@@ -404,12 +406,14 @@ public:
 		};
 		std::array<Stage, 4> stages;
 		uint32_t             count = 0;
+		// The resolution of the next draw of the same operation (indirect packets whose records the CPU reads).
+		ResolvedDraw* next = nullptr;
 		// Resolve thread sets it when it hands the draw over, the GPU thread clears it after the draw.
 		std::atomic<bool> busy {false};
 	};
 
 private:
-	static constexpr size_t         ResolvedDrawRing = 512;
+	static constexpr size_t         ResolvedDrawRing = 4096;
 	std::unique_ptr<ResolvedDraw[]> m_resolved_ring;          // resolve thread
 	size_t                          m_resolved_next = 0;      // resolve thread
 	ResolvedDraw*                   m_use_resolved  = nullptr; // GPU thread

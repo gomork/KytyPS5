@@ -2388,6 +2388,7 @@ PipelineCache::ResolvedDraw* PipelineCache::ResolveGraphicsPrograms(const Comman
 		return nullptr;
 	}
 	draw.count     = 0;
+	draw.next      = nullptr;
 	t_resolve_draw = &draw;
 	GetGraphicsPrograms(command, state);
 	t_resolve_draw = nullptr;
@@ -2398,7 +2399,19 @@ PipelineCache::ResolvedDraw* PipelineCache::ResolveGraphicsPrograms(const Comman
 }
 
 void PipelineCache::ReleaseResolvedDraw(ResolvedDraw* draw) noexcept {
-	draw->busy.store(false, std::memory_order_release);
+	while (draw != nullptr) {
+		auto* const next = draw->next;
+		draw->busy.store(false, std::memory_order_release);
+		draw = next;
+	}
+}
+
+void PipelineCache::LinkResolvedDraw(ResolvedDraw* draw, ResolvedDraw* next) noexcept {
+	draw->next = next;
+}
+
+PipelineCache::ResolvedDraw* PipelineCache::NextResolvedDraw(ResolvedDraw* draw) noexcept {
+	return draw != nullptr ? draw->next : nullptr;
 }
 
 // On a worker thread.

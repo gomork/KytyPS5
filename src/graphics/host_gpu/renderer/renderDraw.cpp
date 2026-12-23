@@ -1464,6 +1464,15 @@ void RenderExecutor::ReleaseResolvedDraw(void* resolved) {
 	PipelineCache::ReleaseResolvedDraw(static_cast<PipelineCache::ResolvedDraw*>(resolved));
 }
 
+void RenderExecutor::LinkResolvedDraw(void* resolved, void* next) {
+	PipelineCache::LinkResolvedDraw(static_cast<PipelineCache::ResolvedDraw*>(resolved),
+	                                static_cast<PipelineCache::ResolvedDraw*>(next));
+}
+
+void* RenderExecutor::NextResolvedDraw(void* resolved) {
+	return PipelineCache::NextResolvedDraw(static_cast<PipelineCache::ResolvedDraw*>(resolved));
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
