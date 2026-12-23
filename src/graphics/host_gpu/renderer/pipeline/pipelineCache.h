@@ -311,7 +311,8 @@ private:
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data,
-		                         const ShaderRecompiler::IR::SrtPrewalk* prewalk = nullptr);
+		                         const ShaderRecompiler::IR::SrtPrewalk* prewalk = nullptr,
+		                         ShaderRecompiler::IR::ResourcePremat*   premat  = nullptr);
 	};
 
 	struct ProgramKey {
@@ -400,6 +401,8 @@ public:
 			uint64_t                         shader_base = 0;
 			std::vector<uint32_t>            user_data;
 			ShaderRecompiler::IR::SrtPrewalk walk;
+			// The resource sections that follow from the walk alone, evaluated ahead (taken with the walk).
+			ShaderRecompiler::IR::ResourcePremat premat;
 			std::vector<uint32_t>            read_values; // the dword each of walk.reads loaded
 			uint64_t                         epoch = 0;
 			bool                             taken = false; // GPU thread
@@ -422,7 +425,11 @@ private:
 		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 	} m_resolve_diag; // GPU thread
 	std::atomic<uint64_t> m_resolve_walked {0}, m_resolve_bailed {0}, m_resolve_dirty {0}, m_resolve_unknown {0}, m_resolve_no_slot {0};
-	const ShaderRecompiler::IR::SrtPrewalk* TakeResolvedWalk(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime);
+	// [diag] Stages whose buffers / images / samplers / image specialization the resolve thread evaluated.
+	std::array<std::atomic<uint64_t>, 4> m_resolve_sections {};
+	// premat: the sections evaluated ahead with the walk, or null.
+	const ShaderRecompiler::IR::SrtPrewalk* TakeResolvedWalk(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
+	                                                         ShaderRecompiler::IR::ResourcePremat*& premat);
 	std::set<std::pair<uint64_t, uint64_t>> m_split_ready;   // (shader, target) passes dispatched before.
 	std::unordered_map<uint64_t, std::future<Pipeline>> m_pending_compute; // By module id.
 	vk::PipelineCache             m_driver_cache = nullptr;

@@ -95,6 +95,9 @@ bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
 bool WalkedActive(const ResourcePlan& plan, uint32_t source);
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
+// While set (per thread; null to end), the four readers above read this scratch of a walk run with
+// own_scratch instead of the plan's.
+void SrtWalkerScratchOverride(const uint64_t* scratch);
 // Worker mode (split-pass pre-walks on worker threads): a load that would need the GPU thread (a
 // GPU-written page, a fault) completes as zero and marks the walk as failed instead.
 void SrtWalkerSetWorker(bool on);

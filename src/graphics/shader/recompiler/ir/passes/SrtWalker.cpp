@@ -188,7 +188,12 @@ uint32_t OutputOffset(const ResourcePlan& plan) {
 	return (ActiveOffset(plan) + static_cast<uint32_t>(active) + 7u) & ~7u;
 }
 
+// A walk's own scratch that the Walked* readers use on this thread instead of the plan's (resolve thread).
+thread_local const uint64_t* t_scratch_override = nullptr;
+
 const uint8_t* Scratch(const ResourcePlan& plan) {
+	if (const auto* const own = t_scratch_override; own != nullptr) [[unlikely]]
+		return reinterpret_cast<const uint8_t*>(own);
 	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
 }
 
@@ -1774,6 +1779,10 @@ bool WalkedActive(const ResourcePlan& plan, uint32_t source) {
 
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image) {
 	return Scratch(plan)[ActiveOffset(plan) + plan.descriptor_sources.size() + image] != 0u;
+}
+
+void SrtWalkerScratchOverride(const uint64_t* scratch) {
+	t_scratch_override = scratch;
 }
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {

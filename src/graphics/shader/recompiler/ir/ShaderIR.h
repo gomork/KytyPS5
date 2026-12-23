@@ -785,6 +785,11 @@ struct ResourcePlan {
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
+	// Buffers read only by scalar loads (their layout is canonical, see MaterializeResources).
+	std::vector<uint8_t>                  scalar_only_buffers;
+	// Resource sections whose descriptors all come straight from the walk (no descriptor tables, heaps or
+	// keys): bit 0 buffers, 1 images, 2 samplers. Those can be materialized from a walk's results alone.
+	uint8_t                               direct_sections = 0;
 	// GPU-thread scratch for walker results and material keys.
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;

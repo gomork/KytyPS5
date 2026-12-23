@@ -278,7 +278,8 @@ thread_local bool g_diag_in_split_pass = false;
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data,
-                                                 const ShaderRecompiler::IR::SrtPrewalk* prewalk) {
+                                                 const ShaderRecompiler::IR::SrtPrewalk* prewalk,
+                                                 ShaderRecompiler::IR::ResourcePremat*   premat) {
 	// A cached program whose resources no longer materialize (the game changed its tables) goes
 	// back through translation, which skips or recovers the dispatch like a first failure does.
 	uint32_t diag_caller_end = UINT32_MAX;
@@ -311,7 +312,7 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		}
 	}
 	const bool materialized =
-	    ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization, prewalk);
+	    ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources, specialization, prewalk, premat);
 	ShaderRecompiler::IR::DiagMaterializeLinked(0u);
 	if (materialized && ShaderRecompiler::IR::DiagReaderWanted(resource_plan.shader_hash)) {
 		// [diag] What this shader's resources resolved to (first uses).
@@ -794,6 +795,20 @@ void PipelineCache::DiagFrameEnd() {
 // Resolve stage: the draw the calling (resolve) thread is resolving; null on every other thread.
 static thread_local PipelineCache::ResolvedDraw* t_resolve_draw = nullptr;
 
+// Run-time switch (file C:/Dev/kyty_resolve_sections_off, checked every 2 s): the resolve thread only walks,
+// as before, and the execution thread evaluates every resource section itself.
+static bool ResolveSectionsEnabled() {
+	static std::atomic<int64_t> checked {0};
+	static std::atomic<bool>    off {false};
+	const auto now = Common::CoarseNowNs();
+	if (auto last = checked.load(std::memory_order_relaxed);
+	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		std::error_code ec;
+		off.store(std::filesystem::exists("C:/Dev/kyty_resolve_sections_off", ec), std::memory_order_relaxed);
+	}
+	return !off.load(std::memory_order_relaxed);
+}
+
 struct PipelineCache::PlanWriteScope {
 	explicit PlanWriteScope(PipelineCache& cache): m_cache(cache) {
 		if (m_cache.m_plan_write_depth++ == 0) {
@@ -882,6 +897,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				};
 				ok = ShaderRecompiler::IR::PrewalkSrt(found->second.resource_plan, walk_runtime, stage.walk, true);
 				if (!ok) m_resolve_bailed.fetch_add(1, std::memory_order_relaxed);
+				// The resource sections that follow from the walk's results alone (no tables, heaps or keys).
+				stage.premat.buffers = stage.premat.images = stage.premat.samplers = stage.premat.built = false;
+				if (ok && ResolveSectionsEnabled()) {
+					ShaderRecompiler::IR::PrematerializeResources(found->second.resource_plan, walk_runtime, stage.walk,
+					                                              stage.premat);
+					if (stage.premat.buffers) m_resolve_sections[0].fetch_add(1, std::memory_order_relaxed);
+					if (stage.premat.images) m_resolve_sections[1].fetch_add(1, std::memory_order_relaxed);
+					if (stage.premat.samplers) m_resolve_sections[2].fetch_add(1, std::memory_order_relaxed);
+					if (stage.premat.built) m_resolve_sections[3].fetch_add(1, std::memory_order_relaxed);
+				}
 			}
 			if (ok) {
 				// What the walk loaded, for the check when the draw executes. Outside the lock: should a read fault
@@ -1004,8 +1029,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		} else {
 			const auto* prewalk = m_draw_job_cursor < m_draw_job_count && options.stage != ShaderType::Compute
 			                          ? TakeDrawWalk(cached, runtime) : nullptr;
+			ShaderRecompiler::IR::ResourcePremat* premat = nullptr;
 			if (prewalk == nullptr && m_use_resolved != nullptr && options.stage != ShaderType::Compute)
-				prewalk = TakeResolvedWalk(cached, runtime);
+				prewalk = TakeResolvedWalk(cached, runtime, premat);
 			if (DiagRepeatOn()) {
 				std::vector<uint64_t> loads;
 				ShaderRecompiler::IR::SrtWalkerDiagLoads(&loads);
@@ -1017,7 +1043,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				const bool may_yield = options.stage == ShaderType::Compute && Rec().split_pass == 0u && !Rec().split_prewalk &&
 				                       ShaderRecompiler::IR::SrtWalkerYieldArmed();
 				if (may_yield) ShaderRecompiler::IR::SrtWalkerAllowYield(true);
-				module = cached.FindModule<false>(runtime, push_data, prewalk);
+				module = cached.FindModule<false>(runtime, push_data, prewalk, premat);
 				if (may_yield) {
 					ShaderRecompiler::IR::SrtWalkerAllowYield(false);
 					// The walk was abandoned: no module, and nothing to translate.
@@ -2328,7 +2354,9 @@ DrawWalkPool& GetDrawWalkPool(std::function<void(size_t)> run) {
 // ---- Staged pipeline, resolve stage (pipelineCache.h) ----
 
 const ShaderRecompiler::IR::SrtPrewalk* PipelineCache::TakeResolvedWalk(Program& program,
-                                                                        const ShaderRecompiler::IR::SrtRuntime& runtime) {
+                                                                        const ShaderRecompiler::IR::SrtRuntime& runtime,
+                                                                        ShaderRecompiler::IR::ResourcePremat*& premat) {
+	premat  = nullptr;
 	auto& d = m_resolve_diag;
 	d.lookups++;
 	if (const auto now = std::chrono::steady_clock::now(); now - d.last > std::chrono::seconds(2)) {
@@ -2342,6 +2370,10 @@ const ShaderRecompiler::IR::SrtPrewalk* PipelineCache::TakeResolvedWalk(Program&
 		             (unsigned long long)d.lookups, (unsigned long long)d.used, (unsigned long long)d.unmatched,
 		             (unsigned long long)d.stale, (unsigned long long)d.dirty, (unsigned long long)d.changed,
 		             (unsigned long long)m_plan_epoch.load(std::memory_order_relaxed));
+		std::fprintf(stderr, "[diag] resolve sections 2s: stages with the section evaluated ahead: buffers %llu, images %llu, "
+		             "samplers %llu, image specialization built %llu\n",
+		             (unsigned long long)m_resolve_sections[0].exchange(0), (unsigned long long)m_resolve_sections[1].exchange(0),
+		             (unsigned long long)m_resolve_sections[2].exchange(0), (unsigned long long)m_resolve_sections[3].exchange(0));
 		d      = {};
 		d.last = now;
 	}
@@ -2373,6 +2405,7 @@ const ShaderRecompiler::IR::SrtPrewalk* PipelineCache::TakeResolvedWalk(Program&
 			}
 		}
 		d.used++;
+		premat = &stage.premat;
 		return &stage.walk;
 	}
 	d.unmatched++;

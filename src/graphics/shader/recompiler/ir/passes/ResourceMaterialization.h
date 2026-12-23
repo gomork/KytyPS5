@@ -99,9 +99,25 @@ uint32_t DiagMaterializeKind();
 // [diag] KYTY_DIAG_READER=<hex hash>[,<hex hash>...]: shaders whose resource materialization and
 // synchronized walker loads are logged in detail (first uses only).
 bool DiagReaderWanted(uint64_t hash);
+// Resource sections evaluated ahead of a draw, on the resolve thread, from a pre-walk's own results
+// (PrematerializeResources): the sections of the plan whose descriptors all come straight from the walk
+// (ResourcePlan::direct_sections). They hold while the walk does; MaterializeResources then takes them
+// (by swap) instead of evaluating them, and applies what depends on the program's previous specialization.
+struct ResourcePremat {
+	ResourceSnapshot       snapshot;       // buffers, images and samplers of the sections done
+	ResourceSpecialization specialization; // likewise
+	std::vector<uint8_t>   buffer_flags;   // per buffer: what its layout takes from the previous specialization
+	bool                   buffers  = false;
+	bool                   images   = false;
+	bool                   samplers = false;
+	bool                   built    = false; // images and samplers, and the image specialization was built from them
+};
+// Any thread; reads the plan only (the caller keeps it from changing) and the walk's scratch.
+void PrematerializeResources(const ResourcePlan& plan, const SrtRuntime& runtime, const SrtPrewalk& walk, ResourcePremat& out);
+// premat: sections evaluated ahead from this prewalk (only used with it).
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
-                          const SrtPrewalk* prewalk = nullptr);
+                          const SrtPrewalk* prewalk = nullptr, ResourcePremat* premat = nullptr);
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);

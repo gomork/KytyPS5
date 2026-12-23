@@ -2599,6 +2599,36 @@ static bool DerivePlanState(ResourcePlan& plan) {
 		if (group != UINT32_MAX && group >= plan.selector_keys.size()) return false;
 	}
 	if (plan.srt_plan_complete && plan.resource_tracking_complete) CompileSrtWalker(plan);
+	// Buffers read only by scalar loads: those address by byte offset, so stride, format, swizzle and
+	// bounds mode do not change the code, and with null bindings reading 0 neither does emptiness.
+	// Their layout is canonical then; empty and real tables share one module.
+	plan.scalar_only_buffers.assign(plan.info.buffers.size(), 0u);
+	std::vector<uint8_t> other(plan.info.buffers.size(), 0u);
+	for (const auto& memory: plan.memory_info) {
+		if (memory.resource >= plan.scalar_only_buffers.size()) continue;
+		if (memory.kind == ResourceKind::ScalarBuffer) plan.scalar_only_buffers[memory.resource] = 1u;
+		else if (memory.kind == ResourceKind::Buffer || memory.kind == ResourceKind::IndirectBuffer)
+			other[memory.resource] = 1u;
+	}
+	for (size_t k = 0; k < plan.scalar_only_buffers.size(); ++k) {
+		const auto& resource = plan.info.buffers[k];
+		plan.scalar_only_buffers[k] = plan.scalar_only_buffers[k] != 0u && other[k] == 0u && resource.scalar &&
+		                              resource.indirect_root == BufferResource::NoIndirectBuffer &&
+		                              resource.indirect_resources.empty();
+	}
+	// Sections with direct descriptors only (see ResourcePlan::direct_sections).
+	const auto direct = [&](uint32_t source) {
+		return source < plan.descriptor_sources.size() && !plan.descriptor_sources[source].indirect_descriptor.has_value();
+	};
+	plan.direct_sections = 0;
+	if (std::ranges::all_of(plan.info.buffers, [&](const auto& r) { return direct(r.source); })) plan.direct_sections |= 1u;
+	if (std::ranges::all_of(plan.info.images, [&](const auto& r) { return direct(r.source); })) plan.direct_sections |= 2u;
+	if (std::ranges::all_of(plan.info.samplers, [&](const auto& r) {
+		    // (A sampler chosen among sources evaluates its first source.)
+		    if (r.source >= plan.descriptor_sources.size()) return false;
+		    const auto& indirect = plan.descriptor_sources[r.source].indirect_descriptor;
+		    return !indirect.has_value() || !indirect->sources.empty();
+	    })) plan.direct_sections |= 4u;
 	return true;
 }
 
@@ -2977,29 +3007,98 @@ bool PrewalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, SrtPrewalk&
 	return out.ok;
 }
 
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
-                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
-                          const SrtPrewalk* prewalk) {
-	DiagMatScope diag_scope(Common::DiagTimingOn() ? g_diag_materialize_linked : 0u);
-	++g_materialize_pass; // Buffered pointer tables record their reads once per pass.
-	for (auto& keys: program.selector_keys) keys.resolved = false;
+namespace {
+// What a buffer's layout takes from the specialization the program had before and from the layout memory.
+enum : uint8_t { BufferEmptyKeeps = 1u, BufferRemembered = 2u, BufferHasSize = 4u };
+
+void ApplyBufferHistory(const ResourcePlan& program, uint32_t i, const BufferResource& base, uint8_t flags,
+                        ResourceSpecialization::Buffer&                      buffer,
+                        const std::vector<ResourceSpecialization::Buffer>& previous_buffers) {
+	const bool empty_keeps     = (flags & BufferEmptyKeeps) != 0u;
+	const bool remembered_kind = (flags & BufferRemembered) != 0u;
+	if (empty_keeps && i >= previous_buffers.size() && remembered_kind) {
+		// This module's first binding of the buffer, and it is empty: take the layout the buffer
+		// had in any other module of the shader (or in an earlier run).
+		auto&           memory = Layouts();
+		std::scoped_lock lock(memory.mutex);
+		if (const auto found = memory.records.find({program.shader_hash, base.first_use_pc});
+		    found != memory.records.end()) {
+			const auto& record        = found->second;
+			buffer.packed_stride      = record.packed_stride;
+			buffer.descriptor_format  = static_cast<Prospero::BufferFormat>(record.format);
+			buffer.descriptor_swizzle = record.swizzle;
+			buffer.zero_stride_oob    = (record.flags & 1u) != 0u;
+			buffer.scalar_empty       = (record.flags & 2u) != 0u;
+			memory.applied.fetch_add(1, std::memory_order_relaxed);
+		}
+	} else if ((flags & BufferHasSize) != 0u && remembered_kind &&
+	           (i >= previous_buffers.size() || previous_buffers[i] != buffer)) {
+		// A real binding whose layout this module did not have before: remember it.
+		const BufferLayoutRecord record {program.shader_hash, base.first_use_pc, buffer.packed_stride,
+		                                 static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle,
+		                                 (buffer.zero_stride_oob ? 1u : 0u) | (buffer.scalar_empty ? 2u : 0u)};
+		auto&           memory = Layouts();
+		std::scoped_lock lock(memory.mutex);
+		auto&            slot = memory.records[{program.shader_hash, base.first_use_pc}];
+		if (slot.shader_hash == 0u || slot.packed_stride != record.packed_stride || slot.format != record.format ||
+		    slot.swizzle != record.swizzle || slot.flags != record.flags) {
+			slot         = record;
+			memory.dirty = true;
+			memory.learned.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (empty_keeps && i < previous_buffers.size() && previous_buffers[i].indirect_root == buffer.indirect_root) {
+		// Every access to an empty buffer is out of bounds whatever its stride or format, so it
+		// keeps the layout it was last bound with: dispatches that bind a null descriptor in
+		// place of a real buffer then share one module instead of compiling a second one.
+		// Scalar buffers too when null bindings read 0: their reads then stay instead of folding
+		// to 0 (Wolverine's material passes bind an empty or a 16-byte-stride table at B3 and
+		// B20, which compiled each material function 3-4 times, ~7 s each).
+		const auto& previous      = previous_buffers[i];
+		buffer.packed_stride      = previous.packed_stride;
+		buffer.descriptor_format  = previous.descriptor_format;
+		buffer.descriptor_swizzle = previous.descriptor_swizzle;
+		buffer.zero_stride_oob    = previous.zero_stride_oob;
+		buffer.scalar_empty       = previous.scalar_empty;
+		static std::atomic<uint32_t> diag_kept {0};
+		if (const auto count = diag_kept.fetch_add(1) + 1u; count <= 3u || (count & (count - 1u)) == 0u) {
+			std::fprintf(stderr, "[diag] empty buffer %u keeps its layout (stride word 0x%x), #%u\n", i,
+			             previous.packed_stride, count);
+			std::fflush(stderr);
+		}
+	}
+}
+
+// take: sections materialized ahead (PrematerializeResources) are taken instead of evaluated.
+// make: on the resolve thread - only the plan's direct sections are evaluated, from the scratch the caller
+// set (SrtWalkerScratchOverride), into make's snapshot and specialization; nothing of the plan is written.
+bool MaterializeImpl(const ResourcePlan& program, const SrtRuntime& runtime,
+                     ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                     const SrtPrewalk* prewalk, ResourcePremat* take, ResourcePremat* make) {
+	const bool making = make != nullptr;
+	DiagMatScope diag_scope(!making && Common::DiagTimingOn() ? g_diag_materialize_linked : 0u);
+	if (!making) {
+		++g_materialize_pass; // Buffered pointer tables record their reads once per pass.
+		for (auto& keys: program.selector_keys) keys.resolved = false;
+	}
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
-	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty() ||
+	const bool capture_reads = !making && (program.capture_specialization_reads || !program.source_reads.empty() ||
 	    (runtime.indirect_args_address != 0u &&
-	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
+	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count)));
 	auto& reads = snapshot.specialization_reads;
-	reads = program.source_reads;
+	if (!making) reads = program.source_reads;
 	diag_scope.Mark(0); // [diag] read-list copy
 	struct CaptureScope {
 		std::vector<std::pair<uint64_t, uint64_t>>* saved;
 		~CaptureScope() { t_capture_ranges = saved; }
 	} capture_scope {t_capture_ranges};
 	t_capture_ranges = capture_reads ? &reads : nullptr;
-	bool walked = false;
-	if (prewalk != nullptr && prewalk->ok) {
+	bool walked = making; // (making: the caller's walk, in the scratch it set)
+	if (making) {
+	} else if (prewalk != nullptr && prewalk->ok) {
 		// Walked ahead on a worker thread: same plan, same runtime, no GPU-written loads.
 		if (prewalk->scratch.size() == program.srt_scratch.size() && !prewalk->scratch.empty())
 			std::copy(prewalk->scratch.begin(), prewalk->scratch.end(), program.srt_scratch.begin());
@@ -3079,32 +3178,33 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	diag_scope.Section(0);
 	if (diag_scope.on) diag_scope.g_diag_mat.buffers += program.info.buffers.size();
 	bool validate_buffer_keys = false;
-	snapshot.buffers.resize(program.info.buffers.size());
-	// The layouts of the previous refresh, for buffers bound empty this time (see below).
-	const auto previous_buffers = specialization.buffers;
-	specialization.buffers.assign(program.info.buffers.size(), {});
-	const bool layout_memory = LayoutMemoryEnabled();
-	// Buffers read only by scalar loads: those address by byte offset, so stride, format, swizzle and
-	// bounds mode do not change the code, and with null bindings reading 0 neither does emptiness.
-	// Their layout is canonical then; empty and real tables share one module.
-	std::vector<bool> scalar_only;
-	if (EmptyScalarBufferKeepsLayout()) {
-		scalar_only.assign(program.info.buffers.size(), false);
-		std::vector<bool> other(program.info.buffers.size(), false);
-		for (const auto& memory: program.memory_info) {
-			if (memory.resource >= scalar_only.size()) continue;
-			if (memory.kind == ResourceKind::ScalarBuffer) scalar_only[memory.resource] = true;
-			else if (memory.kind == ResourceKind::Buffer || memory.kind == ResourceKind::IndirectBuffer)
-				other[memory.resource] = true;
-		}
-		for (size_t k = 0; k < scalar_only.size(); ++k) {
-			const auto& resource = program.info.buffers[k];
-			scalar_only[k] = scalar_only[k] && !other[k] && resource.scalar &&
-			                 resource.indirect_root == BufferResource::NoIndirectBuffer &&
-			                 resource.indirect_resources.empty();
-		}
+	// The layouts of the previous refresh, for buffers bound empty this time (see ApplyBufferHistory).
+	thread_local std::vector<ResourceSpecialization::Buffer> t_previous_buffers;
+	const bool take_buffers = take != nullptr && take->buffers &&
+	                          take->snapshot.buffers.size() == program.info.buffers.size() &&
+	                          take->buffer_flags.size() == program.info.buffers.size() &&
+	                          specialization.buffers.size() == program.info.buffers.size();
+	const bool eval_buffers = !take_buffers && (!making || (program.direct_sections & 1u) != 0u);
+	if (take_buffers) {
+		// Evaluated ahead from the same walk; what depends on the previous specialization follows here.
+		snapshot.buffers.swap(take->snapshot.buffers);
+		specialization.buffers.swap(take->specialization.buffers);
+		const auto& before = take->specialization.buffers;
+		for (uint32_t i = 0; i < specialization.buffers.size(); ++i)
+			if (const auto flags = take->buffer_flags[i]; flags != 0u)
+				ApplyBufferHistory(program, i, program.info.buffers[i], flags, specialization.buffers[i], before);
 	}
-	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
+	auto& previous_buffers = t_previous_buffers;
+	if (eval_buffers) {
+		snapshot.buffers.resize(program.info.buffers.size());
+		if (making) make->buffer_flags.assign(program.info.buffers.size(), 0u);
+		else previous_buffers.swap(specialization.buffers);
+		specialization.buffers.assign(program.info.buffers.size(), {});
+	}
+	const bool  layout_memory = LayoutMemoryEnabled();
+	const bool  scalar_layout = EmptyScalarBufferKeepsLayout();
+	const auto& scalar_only   = program.scalar_only_buffers;
+	for (uint32_t i = 0; eval_buffers && i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
 		if (base_index >= program.info.buffers.size()) return false;
@@ -3153,7 +3253,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		buffer.descriptor_swizzle = base.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7);
 		buffer.zero_stride_oob    = descriptor.OutOfBounds() == 0u && stride == 0u;
 		buffer.scalar_empty       = base.scalar && descriptor.GetSize() == 0u;
-		if (i < scalar_only.size() && scalar_only[i] && buffer.indirect_root == BufferResource::NoIndirectBuffer) {
+		if (scalar_layout && i < scalar_only.size() && scalar_only[i] != 0u &&
+		    buffer.indirect_root == BufferResource::NoIndirectBuffer) {
 			buffer.packed_stride      = 0;
 			buffer.descriptor_format  = Prospero::BufferFormat::kInvalid;
 			buffer.descriptor_swizzle = DstSel(4, 5, 6, 7);
@@ -3170,59 +3271,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		                             base.first_use_pc < runtime.caller_end_pc &&
 		                             buffer.indirect_root == BufferResource::NoIndirectBuffer &&
 		                             base.indirect_root == BufferResource::NoIndirectBuffer;
-		if (descriptor.GetSize() == 0u && (!base.scalar || EmptyScalarBufferKeepsLayout()) &&
-		    i >= previous_buffers.size() && remembered_kind) {
-			// This module's first binding of the buffer, and it is empty: take the layout the buffer
-			// had in any other module of the shader (or in an earlier run).
-			auto&           memory = Layouts();
-			std::scoped_lock lock(memory.mutex);
-			if (const auto found = memory.records.find({program.shader_hash, base.first_use_pc});
-			    found != memory.records.end()) {
-				const auto& record        = found->second;
-				buffer.packed_stride      = record.packed_stride;
-				buffer.descriptor_format  = static_cast<Prospero::BufferFormat>(record.format);
-				buffer.descriptor_swizzle = record.swizzle;
-				buffer.zero_stride_oob    = (record.flags & 1u) != 0u;
-				buffer.scalar_empty       = (record.flags & 2u) != 0u;
-				memory.applied.fetch_add(1, std::memory_order_relaxed);
-			}
-		} else if (descriptor.GetSize() != 0u && remembered_kind &&
-		           (i >= previous_buffers.size() || previous_buffers[i] != buffer)) {
-			// A real binding whose layout this module did not have before: remember it.
-			const BufferLayoutRecord record {program.shader_hash, base.first_use_pc, buffer.packed_stride,
-			                                 static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle,
-			                                 (buffer.zero_stride_oob ? 1u : 0u) | (buffer.scalar_empty ? 2u : 0u)};
-			auto&           memory = Layouts();
-			std::scoped_lock lock(memory.mutex);
-			auto&            slot = memory.records[{program.shader_hash, base.first_use_pc}];
-			if (slot.shader_hash == 0u || slot.packed_stride != record.packed_stride || slot.format != record.format ||
-			    slot.swizzle != record.swizzle || slot.flags != record.flags) {
-				slot         = record;
-				memory.dirty = true;
-				memory.learned.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
-		if (descriptor.GetSize() == 0u && (!base.scalar || EmptyScalarBufferKeepsLayout()) &&
-		    i < previous_buffers.size() && previous_buffers[i].indirect_root == buffer.indirect_root) {
-			// Every access to an empty buffer is out of bounds whatever its stride or format, so it
-			// keeps the layout it was last bound with: dispatches that bind a null descriptor in
-			// place of a real buffer then share one module instead of compiling a second one.
-			// Scalar buffers too when null bindings read 0: their reads then stay instead of folding
-			// to 0 (Wolverine's material passes bind an empty or a 16-byte-stride table at B3 and
-			// B20, which compiled each material function 3-4 times, ~7 s each).
-			const auto& previous      = previous_buffers[i];
-			buffer.packed_stride      = previous.packed_stride;
-			buffer.descriptor_format  = previous.descriptor_format;
-			buffer.descriptor_swizzle = previous.descriptor_swizzle;
-			buffer.zero_stride_oob    = previous.zero_stride_oob;
-			buffer.scalar_empty       = previous.scalar_empty;
-			static std::atomic<uint32_t> diag_kept {0};
-			if (const auto count = diag_kept.fetch_add(1) + 1u; count <= 3u || (count & (count - 1u)) == 0u) {
-				std::fprintf(stderr, "[diag] empty buffer %u keeps its layout (stride word 0x%x), #%u\n", i,
-				             previous.packed_stride, count);
-				std::fflush(stderr);
-			}
-		}
+		const uint8_t history = (descriptor.GetSize() == 0u && (!base.scalar || scalar_layout) ? BufferEmptyKeeps : 0u) |
+		                        (remembered_kind ? BufferRemembered : 0u) | (descriptor.GetSize() != 0u ? BufferHasSize : 0u);
+		// (Ahead of the draw the previous specialization is not known yet: the taker applies it.)
+		if (making) make->buffer_flags[i] = history;
+		else ApplyBufferHistory(program, i, base, history, buffer, previous_buffers);
 	}
 	if (validate_buffer_keys) {
 		// Only the resolved destinations can write. Check after all indirect children exist.
@@ -3233,11 +3286,21 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				return SpecializationFail("buffer write overlaps its descriptor selection");
 		}
 	}
+	if (making) make->buffers = eval_buffers;
 	diag_scope.Section(1);
 	if (diag_scope.on) diag_scope.g_diag_mat.images += program.info.images.size();
-	snapshot.images.resize(program.info.images.size());
-	specialization.images.resize(program.info.images.size());
-	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+	const bool take_images = take != nullptr && take->images &&
+	                         take->specialization.images.size() == program.info.images.size();
+	const bool eval_images = !take_images && (!making || (program.direct_sections & 2u) != 0u);
+	if (take_images) {
+		snapshot.images.swap(take->snapshot.images);
+		specialization.images.swap(take->specialization.images);
+	}
+	if (eval_images) {
+		snapshot.images.resize(program.info.images.size());
+		specialization.images.resize(program.info.images.size());
+	}
+	for (uint32_t i = 0; eval_images && i < program.info.images.size(); ++i) {
 		const auto& image = program.info.images[i];
 		specialization.images[i] = {
 		    .numeric_class = image.numeric_class,
@@ -3288,11 +3351,21 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 		}
 	}
+	if (making) make->images = eval_images;
 	diag_scope.Section(2);
 	if (diag_scope.on) diag_scope.g_diag_mat.samplers += program.info.samplers.size();
-	snapshot.samplers.resize(program.info.samplers.size());
-	specialization.samplers.assign(program.info.samplers.size(), {});
-	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
+	const bool take_samplers = take != nullptr && take->samplers &&
+	                           take->snapshot.samplers.size() == program.info.samplers.size();
+	const bool eval_samplers = !take_samplers && (!making || (program.direct_sections & 4u) != 0u);
+	if (take_samplers) {
+		snapshot.samplers.swap(take->snapshot.samplers);
+		specialization.samplers.swap(take->specialization.samplers);
+	}
+	if (eval_samplers) {
+		snapshot.samplers.resize(program.info.samplers.size());
+		specialization.samplers.assign(program.info.samplers.size(), {});
+	}
+	for (uint32_t i = 0; eval_samplers && i < snapshot.samplers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.samplers.size() ? i : specialization.samplers[i].indirect_root;
 		if (base_index >= program.info.samplers.size()) return false;
@@ -3328,10 +3401,38 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 	diag_scope.Section(3);
+	if (making) {
+		make->samplers = eval_samplers;
+		// The image specialization is complete once it saw the samplers: only with both sections.
+		if (make->images && make->samplers) {
+			make->built = BuildResourceSpecialization(program, snapshot, specialization);
+			if (!make->built) make->images = false; // (left half built: the taker evaluates the images itself)
+		}
+		return true;
+	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	const bool built = BuildResourceSpecialization(program, snapshot, specialization);
+	const bool built = (take_images && take_samplers && take->built) || BuildResourceSpecialization(program, snapshot, specialization);
 	diag_scope.Section(4);
 	return built;
+}
+} // namespace
+
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                          const SrtPrewalk* prewalk, ResourcePremat* premat) {
+	return MaterializeImpl(program, runtime, snapshot, specialization, prewalk, prewalk != nullptr && prewalk->ok ? premat : nullptr,
+	                       nullptr);
+}
+
+void PrematerializeResources(const ResourcePlan& plan, const SrtRuntime& runtime, const SrtPrewalk& walk, ResourcePremat& out) {
+	out.buffers = out.images = out.samplers = out.built = false;
+	if (!walk.ok || plan.direct_sections == 0u || walk.scratch.empty() || walk.scratch.size() != plan.srt_scratch.size()) return;
+	SrtWalkerScratchOverride(walk.scratch.data());
+	if (!MaterializeImpl(plan, runtime, out.snapshot, out.specialization, nullptr, nullptr, &out)) {
+		// A section failed: the ones completed before it stand, the image specialization does not.
+		if (!out.built) out.images = false;
+	}
+	SrtWalkerScratchOverride(nullptr);
 }
 
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
@@ -3682,7 +3783,8 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, scalar_only_buffers, direct_sections, srt_scratch, material_keys,
+	       selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,
