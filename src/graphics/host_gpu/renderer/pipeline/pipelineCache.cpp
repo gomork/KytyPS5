@@ -881,7 +881,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		                               input_info.threads_num[2]};
 	}
 	Rec().lookup_key.stage           = options.stage;
-	Rec().lookup_key.hash            = params.hash;
+	// (A compute shader with buffers left to the shader is another program: see RequestRuntimeBuffer.)
+	Rec().lookup_key.hash            = options.stage == ShaderType::Compute
+	                                       ? params.hash ^ ShaderRecompiler::IR::RuntimeBufferKey(params.hash)
+	                                       : params.hash;
 	Rec().lookup_key.user_data_count = params.user_data_count;
 	// (The resolve thread works with a set of its own, on the GPU thread's programs.)
 	Rec().lookup_key.recorder        = t_resolve_draw != nullptr ? 0u : g_gpu_recorder;

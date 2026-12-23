@@ -26,6 +26,18 @@ private:
 	bool m_previous = false;
 };
 
+// Run-time buffers. A buffer's V# is normally evaluated on the CPU (the SRT walker) and the buffer bound. When
+// the V# is formed from memory a shader writes, that evaluation waits for the GPU at every dispatch (Wolverine:
+// one compute shader, 460 waits a second, for an offset that hardly ever changes). On request such a buffer is
+// left to the shader instead: its loads read by address with the V# as shader values (ResourceKind::
+// IndirectBuffer, the path GPU-selected descriptors already take), and the walker no longer needs the V#.
+// Only read-only buffers whose loads that path supports. Requests are made at run time (SrtWalker.cpp); a
+// shader with requests is another program to the pipeline cache (RuntimeBufferKey goes into its key).
+// True if the request is new.
+bool RequestRuntimeBuffer(uint64_t shader_hash, uint32_t first_use_pc);
+// 0 without requests for the shader, else a value that changes with every new request.
+[[nodiscard]] uint64_t RuntimeBufferKey(uint64_t shader_hash);
+
 // Resolves native descriptor sources, plans their scalar reads, and assigns dense resource bindings.
 void TrackResources(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
                     ShaderStageInputInfo input);

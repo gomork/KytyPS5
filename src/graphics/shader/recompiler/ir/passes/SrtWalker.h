@@ -101,6 +101,9 @@ void SrtWalkerScratchOverride(const uint64_t* scratch);
 // Worker mode (split-pass pre-walks on worker threads): a load that would need the GPU thread (a
 // GPU-written page, a fault) completes as zero and marks the walk as failed instead.
 void SrtWalkerSetWorker(bool on);
+// Run-time buffer requests (ResourceTracking.h) are made only once this was called with true (the staged
+// pipeline turns them on: without the census wait these loads are what the walk waits for).
+void SrtWalkerEnableRuntimeBuffers(bool on);
 [[nodiscard]] bool SrtWalkerIsWorker();
 void SrtWalkerBail();
 [[nodiscard]] bool SrtWalkerBailed();

@@ -2,6 +2,7 @@
 #include <intrin.h>
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "common/diagSwitch.h"
 
 #include "common/abi.h"
@@ -209,6 +210,7 @@ struct LoadSite {
 	uint32_t              offset = 0; // code offset of the load instruction
 	uint8_t               uses   = 0;
 	std::vector<uint32_t> flat;       // flat DWORDs that take the loaded value unchanged
+	std::vector<uint32_t> sources;    // 4-dword descriptor sources the loaded value goes into
 	bool operator<(const LoadSite& other) const { return offset < other.offset; }
 };
 std::mutex                                                             g_load_sites_mutex;
@@ -1637,6 +1639,27 @@ void WalkerCompiler::ClassifyLoads(const std::vector<Operand>& conditions, const
 		const auto kind = m_plan.descriptor_sources[source].dword_count > 4u ? UseDescriptor8 : UseDescriptor4;
 		for (const auto& operand: descriptors[source]) visit(visit, operand, kind);
 	}
+	// Per load: the buffer descriptors (4 dwords) its value goes into, for run-time buffer requests.
+	std::vector<std::vector<uint32_t>> node_sources(m_nodes.size());
+	{
+		std::vector<uint32_t> stamp(m_nodes.size(), UINT32_MAX);
+		const auto reach = [&](auto& self, const Operand& operand, uint32_t source) -> void {
+			if (operand.kind != Kind::Node || operand.value >= m_nodes.size()) return;
+			const auto index = static_cast<size_t>(operand.value);
+			if (stamp[index] == source) return;
+			stamp[index]     = source;
+			const auto& node = m_nodes[index];
+			if (node.inst != nullptr && is_read(*node.inst)) {
+				node_sources[index].push_back(source);
+				return;
+			}
+			for (const auto& arg: node.args) self(self, arg, source);
+		};
+		for (size_t source = 0; source < descriptors.size(); ++source) {
+			if (m_plan.descriptor_sources[source].dword_count > 4u) continue;
+			for (const auto& operand: descriptors[source]) reach(reach, operand, static_cast<uint32_t>(source));
+		}
+	}
 	std::unordered_map<const Node*, size_t> indices;
 	for (size_t index = 0; index < m_nodes.size(); ++index) indices.emplace(&m_nodes[index], index);
 	std::vector<LoadSite> sites;
@@ -1645,7 +1668,8 @@ void WalkerCompiler::ClassifyLoads(const std::vector<Operand>& conditions, const
 		auto&      site  = sites.emplace_back();
 		site.offset      = offset;
 		if (found == indices.end()) continue;
-		site.uses = use[found->second];
+		site.uses    = use[found->second];
+		site.sources = node_sources[found->second];
 		if (site.uses == UseFlat) site.flat = identity[found->second];
 	}
 	std::sort(sites.begin(), sites.end());
@@ -1953,6 +1977,60 @@ static int64_t  window = 0;
 }
 
 namespace {
+// Run-time buffer requests (ResourceTracking.h). A compute program (plain, or linked but no split pass) whose walk keeps waiting for the GPU at
+// one load that forms a buffer's V#: after RuntimeBufferWaits such waits its read-only buffers with that V# are
+// asked to be read by address. GPU thread only. On: the file C:/Dev/kyty_rtbuf_on (requests made stay).
+std::atomic<bool> g_runtime_buffers_enabled {false};
+
+void NoteDescriptorWait(uint64_t rip) {
+	constexpr uint32_t RuntimeBufferWaits = 32;
+	if (!g_runtime_buffers_enabled.load(std::memory_order_relaxed)) return;
+	if ((t_last_site_uses & UseDescriptor4) == 0u || t_walk_plan == nullptr || t_running_walker == nullptr ||
+	    t_walk_plan->stage != ShaderType::Compute || (DiagMaterializeKind() != 4u && DiagMaterializeKind() != 2u)) return;
+	// OPT-IN for now (file C:/Dev/kyty_rtbuf_on): alone it gains nothing in Wolverine - the wait moves to the next
+	// shader of the chain, whose buffer with such a V# is a written one (see the notes of 2026-12-23).
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_rtbuf_on");
+	}
+	if (!on) return;
+	const auto offset = static_cast<uint32_t>(rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()));
+	const auto key    = t_walk_plan->shader_hash * 0x9E3779B97F4A7C15ull + offset;
+	static std::unordered_map<uint64_t, uint32_t> waits;
+	auto& count = waits[key];
+	if (count == UINT32_MAX || ++count < RuntimeBufferWaits) return;
+	count = UINT32_MAX; // asked
+	std::vector<uint32_t> sources;
+	{
+		std::scoped_lock lock(g_load_sites_mutex);
+		const auto found = g_load_sites.find(t_running_walker);
+		if (found == g_load_sites.end()) return;
+		LoadSite probe;
+		probe.offset    = offset;
+		const auto site = std::lower_bound(found->second.begin(), found->second.end(), probe);
+		if (site == found->second.end() || site->offset != offset) return;
+		sources = site->sources;
+	}
+	const auto& plan = *t_walk_plan;
+	for (const auto source: sources) {
+		if (source >= plan.descriptor_sources.size() || plan.descriptor_sources[source].indirect_descriptor.has_value()) continue;
+		for (const auto& buffer: plan.info.buffers) {
+			if (buffer.source != source) continue;
+			const bool plain = buffer.read && !buffer.written && !buffer.atomic &&
+			                   buffer.indirect_root == BufferResource::NoIndirectBuffer && buffer.indirect_resources.empty();
+			const bool asked = plain && RequestRuntimeBuffer(plan.shader_hash, buffer.first_use_pc);
+			std::fprintf(stderr, "[rtbuf] shader 0x%016llx waited %u times for the GPU at one load that forms the V# of the "
+			             "buffer first used at pc %u (%s%s): %s\n",
+			             static_cast<unsigned long long>(plan.shader_hash), RuntimeBufferWaits, buffer.first_use_pc,
+			             buffer.read ? "R" : "", buffer.written ? "W" : "",
+			             asked ? "asked to be read by address" : plain ? "asked before" : "not a plain read-only buffer, stays");
+		}
+	}
+	std::fflush(stderr);
+}
+
 uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
 	// As KytyExceptionHandler does for a faulting walker load.
 	if (Libs::LibKernel::Memory::SrtGpuCopyCandidate(address, sizeof(uint32_t)) && SrtWalkerDeferToGpu(rip, address)) {
@@ -1983,6 +2061,7 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
 		t_sync_pending = pending;
 		t_sync_stale   = stale;
 		if (pending) {
+			NoteDescriptorWait(rip);
 			g_diag_walker_check.pending++;
 			if (stale == value) {
 				g_diag_walker_check.same++;
@@ -1997,6 +2076,10 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
 	return *reinterpret_cast<const volatile uint32_t*>(address);
 }
 } // namespace
+
+void SrtWalkerEnableRuntimeBuffers(bool on) {
+	g_runtime_buffers_enabled.store(on, std::memory_order_relaxed);
+}
 
 void SrtWalkerDiagReport() {
 	static auto last = std::chrono::steady_clock::now();

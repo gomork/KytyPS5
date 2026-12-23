@@ -113,6 +113,8 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 			m_pending_writes = std::make_unique<GuestWrite[]>(PendingWriteCapacity);
 			m_neutral_state  = {&m_neutral_context, &m_neutral_user_config, &m_neutral_shaders};
 			m_gfx_cp->AttachPipeline(this);
+			// (Buffers whose descriptors keep waiting for the GPU are left to the shader: ResourceTracking.h.)
+			ShaderRecompiler::IR::SrtWalkerEnableRuntimeBuffers(true);
 			std::fprintf(stderr, "[pipeline] command processor thread + execution thread ON: command buffers are parsed on "
 			                     "one thread and their operations executed on another (registers %zu + %zu + %zu bytes per "
 			                     "snapshot, operation %zu bytes)\n",

@@ -774,14 +774,17 @@ static uint64_t SplitPredictWindow() {
 // census read on. Measures what the census wait costs and how often a function would be missed.
 static constexpr uint64_t SplitNoWaitWindow = 512;
 static constexpr uint32_t SplitRingSlots    = 64;
-static bool SplitNoWaitOn() {
+// With the staged pipeline it is the default (user decision 2026-12-23, to be revisited: it is not exact);
+// the file C:/Dev/kyty_splitnowait_off goes back to waiting.
+static bool SplitNoWaitOn(bool pipelined) {
 	static int64_t checked = 0;
-	static bool    on      = false;
+	static bool    on = false, off = false;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
 		on      = std::filesystem::exists("C:/Dev/kyty_splitnowait_on");
+		off     = std::filesystem::exists("C:/Dev/kyty_splitnowait_off");
 	}
-	return on;
+	return on || (pipelined && !off);
 }
 namespace {
 // [diag] "[diag] split census no-wait 2s", per thread.
@@ -1117,7 +1120,7 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 		// Without waiting: only for a program whose memory holds enough censuses, and while a ring slot
 		// is free (a slot is free once its census was read).
 		SplitCensusPending pending {.hash = cache.SplitHash()};
-		if (SplitNoWaitOn() && m_fp_pending.size() < SplitRingSlots) {
+		if (SplitNoWaitOn(m_context.GetGpu().Pipelined()) && m_fp_pending.size() < SplitRingSlots) {
 			if (const auto found = m_split_memory.find(pending.hash);
 			    found != m_split_memory.end() && found->second.count >= 16u && found->second.count > found->second.wait_until) {
 				const auto& memory  = found->second;

@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <fmt/format.h>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -24,6 +26,49 @@
 #include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+namespace {
+// Run-time buffer requests (ResourceTracking.h): shader hash -> first-use pcs, sorted.
+struct RuntimeBufferRequests {
+	std::mutex                                          mutex;
+	std::unordered_map<uint64_t, std::vector<uint32_t>> pcs;
+};
+RuntimeBufferRequests& RuntimeRequests() {
+	static RuntimeBufferRequests requests;
+	return requests;
+}
+std::atomic<uint32_t> g_runtime_buffer_shaders {0};
+
+std::vector<uint32_t> RuntimeBufferPcs(uint64_t shader_hash) {
+	if (g_runtime_buffer_shaders.load(std::memory_order_acquire) == 0u) return {};
+	auto&           requests = RuntimeRequests();
+	std::scoped_lock lock(requests.mutex);
+	const auto       found = requests.pcs.find(shader_hash);
+	return found != requests.pcs.end() ? found->second : std::vector<uint32_t> {};
+}
+} // namespace
+
+bool RequestRuntimeBuffer(uint64_t shader_hash, uint32_t first_use_pc) {
+	auto&           requests = RuntimeRequests();
+	std::scoped_lock lock(requests.mutex);
+	auto&            pcs = requests.pcs[shader_hash];
+	if (std::ranges::find(pcs, first_use_pc) != pcs.end()) return false;
+	pcs.push_back(first_use_pc);
+	std::ranges::sort(pcs);
+	g_runtime_buffer_shaders.store(static_cast<uint32_t>(requests.pcs.size()), std::memory_order_release);
+	return true;
+}
+
+uint64_t RuntimeBufferKey(uint64_t shader_hash) {
+	if (g_runtime_buffer_shaders.load(std::memory_order_acquire) == 0u) return 0;
+	auto&           requests = RuntimeRequests();
+	std::scoped_lock lock(requests.mutex);
+	const auto       found = requests.pcs.find(shader_hash);
+	if (found == requests.pcs.end()) return 0;
+	uint64_t key = 0xcbf29ce484222325ull;
+	for (const auto pc: found->second) key = (key ^ pc) * 0x100000001b3ull;
+	return key | 1u;
+}
+
 namespace {
 
 constexpr uint32_t SamplerBorderClampMask    = (1u << 2u) | (1u << 5u) | (1u << 8u);
@@ -450,6 +495,7 @@ public:
 		PlanScalarReads();
 		EliminateDeadCode(m_program.blocks);
 		PlanIndirectDescriptors();
+		PlanRuntimeBuffers();
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				Collect(inst);
@@ -4691,6 +4737,81 @@ private:
 		m_memory_patches.push_back({index, resource, sampler, has_sampler});
 	}
 
+	// Run-time buffers (ResourceTracking.h): the handles of the requested buffers. A handle qualifies when all
+	// its accesses are loads the by-address path supports; handles with the same four words go together, as
+	// they are one buffer (one descriptor source) to the walker.
+	void PlanRuntimeBuffers() {
+		const auto pcs = RuntimeBufferPcs(m_program.shader_hash);
+		if (pcs.empty()) return;
+		struct Seen {
+			bool     loads_only = true;
+			bool     wanted     = false;
+			uint32_t first_pc   = UINT32_MAX;
+			uint32_t loads      = 0;
+		};
+		std::vector<std::pair<Inst*, Seen>> handles;
+		const auto entry = [&](Inst* handle) -> Seen& {
+			for (auto& [known, seen]: handles)
+				if (known == handle) return seen;
+			return handles.emplace_back(handle, Seen {}).second;
+		};
+		for (auto* block: m_program.blocks) {
+			for (auto& inst: *block) {
+				const auto op     = inst.GetOpcode();
+				const auto access = BufferAccessOf(op);
+				if (access == BufferAccess::None || inst.NumArgs() == 0) continue;
+				const auto flags = inst.Flags<MemoryFlags>();
+				if (flags.index >= m_program.memory_info.size()) continue;
+				const auto& memory = m_program.memory_info[flags.index];
+				if (memory.planning_only) continue;
+				auto* handle = inst.Arg(0).Resolve().TryInstruction();
+				if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetBufferResource || handle->NumArgs() != 4u)
+					continue;
+				auto& seen = entry(handle);
+				seen.loads_only = seen.loads_only && access == BufferAccess::Read && FindIndirectDescriptor(*handle) == nullptr &&
+				                  memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
+				                                                                    : ResourceKind::Buffer) &&
+				                  memory.SupportsIndirectBufferLoad(op);
+				seen.first_pc = std::min(seen.first_pc, flags.pc);
+				seen.loads++;
+			}
+		}
+		const auto same_words = [](const Inst& a, const Inst& b) {
+			for (uint32_t word = 0; word < 4u; ++word)
+				if (a.Arg(word).Resolve() != b.Arg(word).Resolve()) return false;
+			return true;
+		};
+		for (const auto pc: pcs) {
+			// The buffer first used at pc: the handle used there and the handles with its words.
+			const Inst* first = nullptr;
+			for (const auto& [handle, seen]: handles)
+				if (seen.first_pc == pc) first = handle;
+			if (first == nullptr) {
+				std::fprintf(stderr, "[rtbuf] shader 0x%016llx: no buffer handle is first used at pc %u\n",
+				             static_cast<unsigned long long>(m_program.shader_hash), pc);
+				continue;
+			}
+			bool     all_loads = true;
+			uint32_t loads     = 0, count = 0;
+			for (auto& [handle, seen]: handles) {
+				if (handle != first && !same_words(*handle, *first)) continue;
+				seen.wanted = true;
+				all_loads   = all_loads && seen.loads_only;
+				loads += seen.loads;
+				count++;
+			}
+			for (auto& [handle, seen]: handles) {
+				if (!seen.wanted) continue;
+				if (all_loads) m_runtime_handles.insert(handle);
+				seen.wanted = false;
+			}
+			std::fprintf(stderr, "[rtbuf] shader 0x%016llx: the buffer first used at pc %u (%u handle%s, %u loads) %s\n",
+			             static_cast<unsigned long long>(m_program.shader_hash), pc, count, count == 1u ? "" : "s", loads,
+			             all_loads ? "is read by address in the shader" : "stays bound: an access of it is not a supported load");
+			std::fflush(stderr);
+		}
+	}
+
 	void Collect(Inst& inst) {
 		const auto op           = inst.GetOpcode();
 		const auto buffer       = BufferAccessOf(op);
@@ -4720,6 +4841,9 @@ private:
 			const auto* indirect = handle == nullptr ? nullptr : FindIndirectDescriptor(*handle);
 			if (indirect != nullptr) {
 				source = indirect->source;
+			} else if (handle != nullptr && m_runtime_handles.contains(handle)) {
+				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+				return;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
 			               memory.resource * 4u, handle, source)) {
 				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
@@ -4738,6 +4862,18 @@ private:
 			resource = AddBuffer(source, memory, op, flags.pc);
 			if (resource == UINT32_MAX) {
 				Fail(flags.pc, "buffer resource limit exceeded");
+			}
+			if (buffer != BufferAccess::Read && DiagReaderWanted(m_program.shader_hash)) {
+				// [diag] KYTY_DIAG_READER: every store of the shader - which bytes of its bound range it can write.
+				const auto text = [&](uint32_t arg) {
+					const auto value = inst.NumArgs() > arg ? inst.Arg(arg).Resolve() : Value(0u);
+					return value.IsImmediate() ? fmt::format("{}", value.U32()) : std::string("variable");
+				};
+				std::fprintf(stderr, "[diag] store 0x%016llx pc %u %s: buffer %u, displacement %u, index %s, offset %s, soffset %s, "
+				             "%u bits x %u, idxen %d offen %d\n",
+				             static_cast<unsigned long long>(m_program.shader_hash), flags.pc,
+				             std::string(ValueOpcodeName(op)).c_str(), resource, memory.offset, text(1).c_str(), text(2).c_str(),
+				             text(3).c_str(), memory.data_bits, memory.data_dwords, memory.idxen ? 1 : 0, memory.offen ? 1 : 0);
 			}
 			AddHandlePatch(handle, resource, flags.pc);
 			AddMemoryPatch(flags.index, resource, 0, false, flags.pc);
@@ -4839,6 +4975,7 @@ private:
 	}
 
 	Program&                                   m_program;
+	std::unordered_set<const Inst*>            m_runtime_handles; // see PlanRuntimeBuffers
 	const Decoder::Program&                    m_decoded;
 	const CFG::Graph&                          m_native_cfg;
 	ShaderStageInputInfo                       m_input;
