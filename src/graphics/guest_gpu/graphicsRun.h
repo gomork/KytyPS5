@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/spscQueue.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -16,6 +17,7 @@
 #include <semaphore>
 #include <span>
 #include <thread>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -46,7 +48,29 @@ public:
 	void              WaitForIdle();
 	[[nodiscard]] int GetFrameNum() const;
 
+	// The thread that owns the renderer: the execution thread of a pipelined GPU.
 	[[nodiscard]] static bool IsGpuThread() noexcept;
+	// The command processor thread of a pipelined GPU.
+	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;
+
+	// Staged pipeline, first stage (start-up switch: file C:/Dev/kyty_pipeline_on; ported from the KytyPS5-GTA
+	// fork). A pipelined GPU parses command buffers on its command processor thread and executes the operations
+	// they produce, in order, on its execution thread, which owns the renderer.
+	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
+	// Command processor thread.
+	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
+	// Returns the sequence of the operation.
+	uint64_t EmitOperation(GpuOperation&& operation);
+	// The guest memory an emitted operation writes, and the value it writes when that is known when the
+	// operation is emitted (`value` null otherwise, or larger than 8 bytes).
+	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value);
+	// Guest memory the command processor decides on: true with the value of a write that has not executed yet
+	// when it is known; false (after waiting for the write when its value is not known) when memory has it.
+	bool PendingWriteValue(uint64_t address, void* value, size_t size);
+	void WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
+	// Waits until every operation emitted so far executed.
+	void                                  WaitForExecution() { m_executed.WaitFor(m_emitted); }
+	[[nodiscard]] const GpuRegisterState& NeutralState() const noexcept { return m_neutral_state; }
 
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
@@ -78,6 +102,14 @@ private:
 	static bool       ProcessGraphicsQueue(GuestGpu* gpu, Submission& submission);
 	static bool       ProcessComputeQueue(GuestGpu* gpu, Submission& submission);
 	static void       ThreadRun(void* data);
+	// Pipelined GPU: the command processor thread's loop, the execution thread, and the commands other threads
+	// send to the GPU thread (they run on the execution thread before its next operation).
+	void PipelineLoop();
+	void ExecutionThread();
+	void StopExecution();
+	void RunUrgentCommands();
+	// Command processor thread: runs a command on the execution thread, in operation order, and waits for it.
+	void ExecuteSync(Common::UniqueFunction<void>&& command);
 	// Thread split by guest queue (start-up switch: file C:/Dev/kyty_threadsplit_on). Role 0 works on
 	// the graphics queue and on commands sent to the GPU thread, role 1 on the compute queues. Stage 1:
 	// the two take strict turns at the renderer (m_turn), so nothing runs side by side yet.
@@ -137,6 +169,34 @@ private:
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
 
 	std::atomic_int m_done_num = 0;
+
+	// Pipelined execution. m_emitted is only used by the command processor thread.
+	struct GuestWrite {
+		uint64_t sequence = 0;
+		uint64_t address  = 0;
+		uint64_t size     = 0;
+		bool     known    = false;
+		uint8_t  value[8] = {};
+	};
+	static constexpr size_t OperationQueueSize   = 256;
+	static constexpr size_t PendingWriteCapacity = 16384;
+	bool                            m_pipelined = false;
+	Common::SpscQueue<GpuOperation> m_operations {OperationQueueSize};
+	Common::ProgressCounter         m_executed;
+	uint64_t                        m_emitted = 0;
+	// Command processor thread: a ring of the writes of operations that may not have executed yet, oldest first.
+	std::unique_ptr<GuestWrite[]> m_pending_writes;
+	size_t                        m_pending_first = 0;
+	size_t                        m_pending_count = 0;
+	void                          ForgetExecutedWrites();
+	std::mutex                                m_urgent_mutex;
+	std::vector<Common::UniqueFunction<void>> m_urgent_commands;
+	std::atomic_uint32_t                      m_urgent_pending {0};
+	HW::Context                               m_neutral_context;
+	HW::UserConfig                            m_neutral_user_config;
+	HW::Shader                                m_neutral_shaders;
+	GpuRegisterState                          m_neutral_state;
+	std::jthread                              m_executor;
 	std::jthread    m_thread;
 	std::jthread    m_compute_thread;
 

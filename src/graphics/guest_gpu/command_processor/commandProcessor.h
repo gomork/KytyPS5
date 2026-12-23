@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "graphics/guest_gpu/command_processor/gpuOperation.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -16,6 +17,8 @@
 
 namespace Libs::Graphics {
 
+class GuestGpu;
+
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
 enum class Pm4ProcessResult { Complete, Blocked };
@@ -25,13 +28,6 @@ enum class ContextStateOperation : uint32_t {
 	Push      = 1,
 	Pop       = 2,
 	PushClear = 3,
-};
-
-struct IndirectDrawRegisters {
-	uint32_t vertex_offset;
-	uint32_t instance_offset;
-	uint32_t index_offset;
-	uint32_t draw_index;
 };
 
 class Pm4Execution {
@@ -60,6 +56,10 @@ private:
 	uint64_t                  m_wake_tick     = 0;
 };
 
+// The handlers of the PM4 packets are the DECODE side: they keep the register state and the command
+// processor's own state, decide (waits, predication, branches) and emit operations (gpuOperation.h). The
+// Execute* functions are the EXECUTION side: the only ones that touch the renderer. Without a pipeline an
+// operation executes when it is emitted; a pipelined GPU (GuestGpu) runs the two sides on two threads.
 class CommandProcessor {
 public:
 	CommandProcessor(RenderContext& renderer, int interrupt_event_id);
@@ -71,12 +71,25 @@ public:
 	void ResetQueue(uint32_t op);
 	void ApplyContextStateOperation(ContextStateOperation operation);
 
-	void            BufferInit();
-	void            BufferFlush();
-	void            BufferWait();
-	HW::Context&    GetCtx() { return m_ctx; }
-	HW::UserConfig& GetUcfg() { return m_ucfg; }
-	HW::Shader&     GetShCtx() { return m_sh_ctx; }
+	// Operations of a pipelined GPU go to its execution thread.
+	void AttachPipeline(GuestGpu* gpu) { m_pipeline = gpu; }
+
+	void BufferInit();
+	void BufferFlush();
+	void BufferWait();
+	// Register writes go through these: queued operations keep snapshots of the old values.
+	HW::Context& GetCtx() {
+		m_ctx_dirty = true;
+		return m_ctx;
+	}
+	HW::UserConfig& GetUcfg() {
+		m_ucfg_dirty = true;
+		return m_ucfg;
+	}
+	HW::Shader& GetShCtx() {
+		m_sh_ctx_dirty = true;
+		return m_sh_ctx;
+	}
 
 	void SetIndexType(uint32_t index_type_and_size);
 	void SetIndexBaseAddress(uint64_t index_base_addr);
@@ -104,6 +117,9 @@ public:
 	void WaitFlipDone(const uint64_t* label);
 	void ProcessPssr(const Pssr::Request& request);
 	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
+	void RunGarbageCollector();
+	// Runs a host command in operation order.
+	void EmitHostCommand(GpuCallback&& callback) { EmitCallback(std::move(callback)); }
 
 	void WaitForRewind(bool valid);
 
@@ -118,9 +134,16 @@ public:
 	void SetPredication(uint32_t condition, uint32_t op, uint32_t wait_op,
 	                    const volatile void* address);
 	[[nodiscard]] bool ShouldSkipPredicatedPackets() const { return m_predicate_skip; }
+	// Guest memory the command processor decides on (conditional execution, branches) as a serial GPU would
+	// read it at this point of the stream: after the earlier operations that write it.
+	template <typename T>
+	[[nodiscard]] T ReadDecisionValue(uint64_t address);
 
 	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands);
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
+
+	// Executes an operation this command processor produced.
+	void Execute(GpuOperation& operation);
 
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
@@ -132,12 +155,66 @@ private:
 	void ScanDrawWindow(std::span<const uint32_t> commands, uint32_t offset_dw);
 	void SuspendPm4();
 	void                CountDraw();
-	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;
+	static const void*  IndexAddress(uint64_t base, uint32_t type_and_size, uint32_t first_index);
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
 	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }
+	// The guest queue of this processor as GuestGpu numbers them: 0 graphics, 1.. compute.
+	[[nodiscard]] uint32_t QueueIndex() const {
+		return m_interrupt_event_id == 0 ? 0u : static_cast<uint32_t>(m_interrupt_event_id - 0x20 + 1);
+	}
+
+	// Decode side: operations carry the register state and the command processor state they need.
+	[[nodiscard]] GpuOperation     MakeOperation(GpuOperationKind kind);
+	[[nodiscard]] GpuRegisterState SnapshotState(uint64_t sequence);
+	// Both return the sequence of a pipelined operation, 0 once it executed.
+	uint64_t Emit(GpuOperation&& operation);
+	uint64_t EmitCallback(GpuCallback&& callback);
+	// Emits the callback and returns once it executed.
+	void RunOnExecution(GpuCallback&& callback);
+	// The guest memory an emitted operation writes, with the value when the command processor knows it.
+	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value = nullptr);
+	template <typename T>
+	T ReadDecision(const T* addr);
+
+	// Execution side, in operation order. Only these touch the renderer.
+	[[nodiscard]] uint32_t ResolveNumInstances(const GpuOperation& operation);
+	void ExecuteDrawIndex(const GpuOperation& operation);
+	void ExecuteDrawAuto(const GpuOperation& operation);
+	void ExecuteDrawIndirect(const GpuOperation& operation);
+	void PatchIndirectDrawOffsets(const GpuOperation& operation, uint32_t vertex_offset, uint32_t instance_offset,
+	                              uint32_t first_index, uint32_t draw_index);
+	void ExecuteDispatch(const GpuOperation& operation, uint32_t thread_group_x, uint32_t thread_group_y,
+	                     uint32_t thread_group_z, uint32_t mode);
+	void ExecuteDispatchIndirect(const GpuOperation& operation);
+	void ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address, uint64_t data,
+	                       uint32_t interrupt_context_id, bool gl2_writeback);
+	void ExecuteWriteBackImages();
+	void ExecuteTriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address);
+	void ExecuteWriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num, uint32_t write_control);
+	void ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offset, uint8_t src_sel, bool src_gds,
+	                    uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes);
+
+	// Copies of the register state for operations a pipelined GPU has not executed yet. A slot is overwritten
+	// only after the last operation that uses it executed. Slots start on cache lines of their own.
+	template <typename T>
+	struct SnapshotRing {
+		static constexpr size_t Size = 512;
+		struct alignas(64) Slot {
+			T value;
+		};
+		std::unique_ptr<Slot[]>     slots;
+		std::unique_ptr<uint64_t[]> last_use;
+		size_t                      current = Size;
+		size_t                      next    = 0;
+	};
+	template <typename T>
+	T* Snapshot(SnapshotRing<T>& ring, const T& live, bool& dirty, uint64_t sequence);
 
 	RenderContext& m_renderer;
+	GuestGpu*      m_pipeline = nullptr;
+
+	// Command processor state, written by the decode side only.
 	HW::Context    m_ctx;
 	std::optional<HW::Context> m_saved_ctx;
 	HW::UserConfig m_ucfg;
@@ -147,22 +224,36 @@ private:
 	uint64_t       m_index_base_addr                  = 0;
 	uint64_t       m_draw_indirect_args_base_addr     = 0;
 	uint64_t       m_dispatch_indirect_args_base_addr = 0;
-	// Persistent draw state. Indirect draws leave the address of their last instance count,
-	// read only when a later draw inherits it.
-	uint32_t m_num_instances      = 1;
-	uint64_t m_num_instances_addr = 0;
+	GpuNumInstances m_num_instances;
+	bool            m_ctx_dirty       = true;
+	bool            m_ucfg_dirty      = true;
+	bool            m_sh_ctx_dirty    = true;
+	bool            m_end_draw_window = false;
+	SnapshotRing<HW::Context>    m_ctx_snapshots;
+	SnapshotRing<HW::UserConfig> m_ucfg_snapshots;
+	SnapshotRing<HW::Shader>     m_sh_ctx_snapshots;
 
 	const int      m_interrupt_event_id;
-	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
-	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
-	uint64_t       m_synthetic_occlusion_counter = 0;
-	bool           m_predicate_skip              = false;
+	const uint32_t m_flush_draws    = Config::GetFlushDraws();
+	bool           m_predicate_skip = false;
 	// Draw look-ahead: set while scanning, and the packets the last scan covered.
 	bool            m_scan       = false;
 	const uint32_t* m_scan_begin = nullptr;
 	const uint32_t* m_scan_end   = nullptr;
 	struct ScanState;
 	std::unique_ptr<ScanState> m_scan_state;
+
+	// Execution side state.
+	uint32_t m_draws                       = 0; // Since the buffer start or CountDraw's flush
+	uint64_t m_synthetic_occlusion_counter = 0;
+	// The instance count an indirect draw left: the address of its last record's count, read only when a
+	// later draw inherits it, and the NUM_INSTANCES sequence it was executed under.
+	bool     m_exec_instances_valid    = false;
+	uint64_t m_exec_instances_sequence = 0;
+	uint64_t m_exec_instances_addr     = 0;
+	uint32_t m_exec_instances          = 1;
+	// Pipelined indirect draws whose offsets go to user registers: the patched copy of the snapshot.
+	std::unique_ptr<HW::Shader> m_indirect_shaders;
 };
 
 } // namespace Libs::Graphics
