@@ -767,7 +767,72 @@ static uint64_t SplitPredictWindow() {
 	return window != 0u ? window : on ? 16u : 0u;
 }
 
-bool RenderExecutor::SplitCensusRecord() {
+// Experiment, run-time switch (file C:/Dev/kyty_splitnowait_on): the census is not waited for. The passes
+// of the functions that one of the program's last SplitNoWaitWindow censuses used are recorded at once
+// (a pass whose function is not used after all exits at its first instruction on every workgroup); a
+// function that newly appears is NOT shaded in that dispatch - its pass is recorded from the next
+// census read on. Measures what the census wait costs and how often a function would be missed.
+static constexpr uint64_t SplitNoWaitWindow = 512;
+static constexpr uint32_t SplitRingSlots    = 64;
+static bool SplitNoWaitOn() {
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_splitnowait_on");
+	}
+	return on;
+}
+namespace {
+// [diag] "[diag] split census no-wait 2s", per thread.
+struct DiagNoWait {
+	uint64_t nowait = 0, waited = 0, harvested = 0, missed_censuses = 0, missed_functions = 0, used = 0, recorded = 0;
+	uint64_t overflow = 0;
+	double   record_ms = 0.0; // CPU time recording the predicted passes
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+thread_local DiagNoWait t_diag_nowait;
+} // namespace
+
+// Reads the summaries of the censuses nobody waited for whose command buffers have finished.
+void RenderExecutor::SplitCensusHarvest() {
+	if (m_fp_pending.empty() || m_fp_ring == nullptr) return;
+	auto& scheduler = m_context.GetCommandScheduler();
+	auto& d         = t_diag_nowait;
+	const auto* ring = reinterpret_cast<const volatile uint32_t*>(m_fp_ring->Mapped().data());
+	size_t kept = 0;
+	for (size_t i = 0; i < m_fp_pending.size(); ++i) {
+		const auto pending = m_fp_pending[i];
+		if (!scheduler.IsFree(pending.tick)) {
+			m_fp_pending[kept++] = pending;
+			continue;
+		}
+		const auto* words  = ring + pending.slot * 16u;
+		auto&       memory = m_split_memory[pending.hash];
+		++memory.count;
+		++d.harvested;
+		if (words[8] != 0u) {
+			// More workgroups than fingerprints: nothing known about this one. Wait for the next ones.
+			memory.wait_until = memory.count + 16u;
+			++d.overflow;
+			continue;
+		}
+		uint32_t missing = 0;
+		for (uint32_t w = 0; w < 8u; ++w) {
+			const uint32_t used = w == 0u ? words[w] & ~1u : words[w]; // bit 0 is no function's
+			missing += static_cast<uint32_t>(std::popcount(used & ~pending.recorded[w]));
+			d.used += static_cast<uint32_t>(std::popcount(used));
+		}
+		d.missed_functions += missing;
+		d.missed_censuses += missing != 0u ? 1u : 0u;
+		for (uint32_t bit = 1; bit < 256u; ++bit) {
+			if (((words[bit >> 5u] >> (bit & 31u)) & 1u) != 0u) memory.seen[bit] = memory.count;
+		}
+	}
+	m_fp_pending.resize(kept);
+}
+
+bool RenderExecutor::SplitCensusRecord(int ring_slot) {
 	auto* fingerprints = m_context.GetSplitFingerprints();
 	if (fingerprints == nullptr) return false;
 	auto& graphics = m_context.GetGraphics();
@@ -786,8 +851,18 @@ bool RenderExecutor::SplitCensusRecord() {
 		                                            vk::BufferUsageFlagBits::eTransferDst,
 		                                        64u);
 	}
-	auto* words = reinterpret_cast<volatile uint32_t*>(m_fp_summary->Mapped().data());
-	for (uint32_t i = 0; i < 16u; ++i) words[i] = 0u; // the last census has completed (it was waited for)
+	if (ring_slot >= 0 && m_fp_ring == nullptr) {
+		m_fp_ring = std::make_unique<Buffer>(graphics, m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
+		                                     vk::BufferUsageFlagBits::eStorageBuffer |
+		                                         vk::BufferUsageFlagBits::eShaderDeviceAddress |
+		                                         vk::BufferUsageFlagBits::eTransferDst,
+		                                     64u * SplitRingSlots);
+	}
+	auto* words = ring_slot >= 0
+	                  ? reinterpret_cast<volatile uint32_t*>(m_fp_ring->Mapped().data()) + static_cast<uint32_t>(ring_slot) * 16u
+	                  : reinterpret_cast<volatile uint32_t*>(m_fp_summary->Mapped().data());
+	// The summary's last census has completed: it was waited for, or its ring slot was read (harvested).
+	for (uint32_t i = 0; i < 16u; ++i) words[i] = 0u;
 	auto& scheduler = m_context.GetCommandScheduler();
 	auto& buffer    = scheduler.Current();
 	buffer.EndRendering();
@@ -806,7 +881,8 @@ bool RenderExecutor::SplitCensusRecord() {
 	} parameters {};
 	static_assert(sizeof(parameters) == 48u);
 	parameters.fingerprints = fingerprints->BufferDeviceAddress();
-	parameters.summary      = m_fp_summary->BufferDeviceAddress();
+	parameters.summary      = ring_slot >= 0 ? m_fp_ring->BufferDeviceAddress() + static_cast<uint64_t>(ring_slot) * 64u
+	                                         : m_fp_summary->BufferDeviceAddress();
 	parameters.arguments    = m_split_fp.arguments;
 	parameters.direct[0]    = m_split_fp.groups[0];
 	parameters.direct[1]    = m_split_fp.groups[1];
@@ -972,6 +1048,11 @@ void NoteDispatchWaits(uint64_t cs_address) {
 	}
 	g_waiting_dispatches[cs_address % g_waiting_dispatches.size()] = cs_address;
 }
+// (1 is no shader's address and keeps the list's end where it is.)
+void ForgetDispatchWaits(uint64_t cs_address) {
+	for (auto& entry: g_waiting_dispatches)
+		if (entry == cs_address && cs_address != 0u) entry = 1u;
+}
 } // namespace
 
 bool RenderExecutor::DispatchWaits(uint64_t cs_address) noexcept {
@@ -1029,11 +1110,68 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 	std::vector<uint8_t> done(count, 0u);
 	uint64_t             census_tick = 0;
 	bool                 census      = false;
-	if (count > 3u && m_split_fp.recorded && SplitSkipEnabled() && SplitCensusRecord()) {
-		NoteDispatchWaits(m_dispatch_cs);
-		census      = true;
-		census_tick = scheduler.CurrentTick();
-		scheduler.Flush();
+	bool                 nowait      = false;
+	std::vector<uint8_t> nowait_want;
+	if (count > 3u && m_split_fp.recorded && SplitSkipEnabled()) {
+		SplitCensusHarvest();
+		// Without waiting: only for a program whose memory holds enough censuses, and while a ring slot
+		// is free (a slot is free once its census was read).
+		SplitCensusPending pending {.hash = cache.SplitHash()};
+		if (SplitNoWaitOn() && m_fp_pending.size() < SplitRingSlots) {
+			if (const auto found = m_split_memory.find(pending.hash);
+			    found != m_split_memory.end() && found->second.count >= 16u && found->second.count > found->second.wait_until) {
+				const auto& memory  = found->second;
+				const auto& targets = cache.SplitTargets();
+				nowait_want.assign(count, 0u);
+				nowait = targets.size() + 1u == count;
+				for (size_t i = 0; nowait && i < targets.size(); ++i) {
+					const int bit = SplitFingerprintBit(targets[i]);
+					if (bit <= 0) {
+						nowait_want[i + 1u] = 1u; // no bit of its own: always recorded
+						continue;
+					}
+					if (memory.seen[bit] != 0u && memory.count - memory.seen[bit] < SplitNoWaitWindow) {
+						nowait_want[i + 1u] = 1u;
+						pending.recorded[static_cast<uint32_t>(bit) >> 5u] |= 1u << (static_cast<uint32_t>(bit) & 31u);
+					}
+				}
+			}
+		}
+		if (nowait) {
+			// A slot no pending census uses.
+			std::array<bool, SplitRingSlots> busy {};
+			for (const auto& p: m_fp_pending) busy[p.slot] = true;
+			while (busy[m_fp_ring_next % SplitRingSlots]) ++m_fp_ring_next;
+			pending.slot = m_fp_ring_next++ % SplitRingSlots;
+		}
+		if (SplitCensusRecord(nowait ? static_cast<int>(pending.slot) : -1)) {
+			if (nowait) ForgetDispatchWaits(m_dispatch_cs);
+			else NoteDispatchWaits(m_dispatch_cs);
+			census      = true;
+			census_tick = scheduler.CurrentTick();
+			if (nowait) {
+				pending.tick = census_tick;
+				m_fp_pending.push_back(pending);
+			} else {
+				scheduler.Flush();
+			}
+		} else {
+			nowait = false;
+		}
+		auto& d = t_diag_nowait;
+		(nowait ? d.nowait : d.waited)++;
+		if (nowait) for (uint32_t pass = 1; pass < count; ++pass) d.recorded += nowait_want[pass];
+		if (const auto now = std::chrono::steady_clock::now(); now - d.last > std::chrono::seconds(2)) {
+			if (d.nowait != 0u || d.harvested != 0u)
+				std::fprintf(stderr, "[diag] split census no-wait 2s: %llu dispatches without waiting (%llu passes recorded in %.1f ms), %llu "
+				             "waited for; %llu censuses read later: %llu functions used, %llu censuses with a function that "
+				             "was not recorded (%llu functions), %llu without fingerprints for every workgroup\n",
+				             (unsigned long long)d.nowait, (unsigned long long)d.recorded, d.record_ms, (unsigned long long)d.waited,
+				             (unsigned long long)d.harvested, (unsigned long long)d.used, (unsigned long long)d.missed_censuses,
+				             (unsigned long long)d.missed_functions, (unsigned long long)d.overflow);
+			d      = {};
+			d.last = now;
+		}
 	}
 	m_split_fp = {};
 	// Records the passes of `want` that are not recorded yet.
@@ -1080,6 +1218,14 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 			done[pass] = 1u;
 		}
 	};
+	if (nowait) {
+		// The predicted passes and no wait: the census only feeds the memory (SplitCensusHarvest).
+		const auto record_start = std::chrono::steady_clock::now();
+		record(nowait_want);
+		t_diag_nowait.record_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - record_start).count();
+		cache.BeginSplitDispatch();
+		return;
+	}
 	std::vector<uint8_t> want(count, 1u);
 	std::vector<uint8_t> predicted;
 	uint32_t             predicted_count = 0;

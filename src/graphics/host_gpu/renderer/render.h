@@ -339,13 +339,26 @@ private:
 	std::unique_ptr<Buffer> m_fp_summary;
 	// The census of a split dispatch: SplitCensusRecord records it after pass 0; SplitCensusRead waits
 	// for the command buffer it was submitted in (tick) and gives the passes whose function is used.
-	bool SplitCensusRecord();
+	bool SplitCensusRecord(int ring_slot = -1);
 	bool SplitCensusRead(uint64_t tick, std::vector<uint8_t>& run);
+	// Experiment (file C:/Dev/kyty_splitnowait_on): a census nobody waits for. Its summary goes to a
+	// slot of a ring; the passes recorded are the ones the program's memory predicts; the summary is
+	// read when its command buffer has finished and only feeds the memory.
+	struct SplitCensusPending {
+		uint64_t                hash = 0, tick = 0;
+		uint32_t                slot = 0;
+		std::array<uint32_t, 8> recorded {}; // fingerprint bits of the passes that were recorded
+	};
+	std::unique_ptr<Buffer>         m_fp_ring;
+	std::vector<SplitCensusPending> m_fp_pending;
+	uint32_t                        m_fp_ring_next = 0;
+	void SplitCensusHarvest();
 	// Functions the last censuses of each split program used (census number + 1 per fingerprint
 	// bit): their passes are recorded while the GPU still works towards the census.
 	struct SplitCensusMemory {
 		std::array<uint64_t, 256> seen {};
 		uint64_t                  count = 0;
+		uint64_t                  wait_until = 0; // censuses up to this count are waited for (no-wait experiment)
 	};
 	std::unordered_map<uint64_t, SplitCensusMemory> m_split_memory;
 	// Submits the command buffer every few draws and dispatches, so the GPU works while the rest of a
