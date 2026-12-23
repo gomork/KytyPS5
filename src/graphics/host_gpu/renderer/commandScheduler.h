@@ -146,6 +146,12 @@ public:
 	void                   NoteSideBySide();
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
+	// Staged pipeline, resolve thread (thread role 1): the command buffer object it binds the registers of the draw
+	// it resolves to. Nothing is recorded into it there. (The second recorder's buffer: not with the thread split.)
+	[[nodiscard]] CommandBuffer&   BindResolveBuffer(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept {
+		m_command1.Bind(registers, user_config, shaders); // (the calling thread's role has a binding of its own)
+		return m_command1;
+	}
 	// The tick the caller's open command buffer will be submitted with. With reserved ticks (below) the
 	// first question reserves it for the caller's recorder.
 	[[nodiscard]] uint64_t         CurrentTick();

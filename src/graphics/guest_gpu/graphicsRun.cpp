@@ -113,6 +113,11 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 			                     "one thread and their operations executed on another (registers %zu + %zu + %zu bytes per "
 			                     "snapshot, operation %zu bytes)\n",
 			             sizeof(HW::Context), sizeof(HW::UserConfig), sizeof(HW::Shader), sizeof(GpuOperation));
+			if (std::filesystem::exists("C:/Dev/kyty_resolve_on")) {
+				m_resolving = true;
+				std::fprintf(stderr, "[pipeline] resolve thread ON: the resources of draws are walked ahead of their execution\n");
+				m_resolver = std::jthread([this] { ResolveThread(); });
+			}
 			m_executor = std::jthread([this] { ExecutionThread(); });
 		}
 	}
@@ -338,7 +343,7 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 			m_urgent_commands.push_back(std::move(command));
 			m_urgent_pending.fetch_add(1, std::memory_order_release);
 		}
-		m_operations.Interrupt();
+		(m_resolving ? m_resolved : m_operations).Interrupt();
 		return;
 	}
 	Common::LockGuard lock(m_queue_mutex);
@@ -635,9 +640,25 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		GetScheduler().Begin(*operation.state.context, *operation.state.user_config, *operation.state.shaders);
 	}
 	switch (operation.kind) {
-		case GpuOperationKind::DrawIndex: ExecuteDrawIndex(operation); break;
-		case GpuOperationKind::DrawAuto: ExecuteDrawAuto(operation); break;
-		case GpuOperationKind::DrawIndirect: ExecuteDrawIndirect(operation); break;
+		case GpuOperationKind::DrawIndex:
+		case GpuOperationKind::DrawAuto:
+		case GpuOperationKind::DrawIndirect: {
+			// What the resolve thread walked ahead serves the draw's lookups (of an indirect packet: its first draw's).
+			auto& executor = m_renderer.GetRenderExecutor();
+			if (operation.resolved != nullptr) executor.UseResolvedDraw(operation.resolved);
+			if (operation.kind == GpuOperationKind::DrawIndex) {
+				ExecuteDrawIndex(operation);
+			} else if (operation.kind == GpuOperationKind::DrawAuto) {
+				ExecuteDrawAuto(operation);
+			} else {
+				ExecuteDrawIndirect(operation);
+			}
+			if (operation.resolved != nullptr) {
+				executor.UseResolvedDraw(nullptr);
+				RenderExecutor::ReleaseResolvedDraw(operation.resolved);
+			}
+			break;
+		}
 		case GpuOperationKind::DispatchDirect: {
 			const auto& dispatch = operation.dispatch;
 			ExecuteDispatch(operation, dispatch.thread_group_x, dispatch.thread_group_y, dispatch.thread_group_z,
@@ -2816,21 +2837,22 @@ void GuestGpu::ExecutionThread() {
 		}
 	};
 	uint32_t since_break = 0;
+	auto&    operations  = m_resolving ? m_resolved : m_operations;
 	for (;;) {
 		if (m_urgent_pending.load(std::memory_order_acquire) != 0) {
 			begin_busy();
 			RunUrgentCommands();
 		}
 		if (m_pending_fast.load(std::memory_order_relaxed) != 0) ServeFastRequests(); // (with its run-time switch)
-		auto operation = m_operations.TryPop();
+		auto operation = operations.TryPop();
 		if (!operation) {
 			m_executed.Notify();
 			unnotified = 0;
 			end_busy();
 			since_break = 0;
-			operation   = m_operations.Pop();
+			operation   = operations.Pop();
 			if (!operation) {
-				if (m_operations.IsStopped()) {
+				if (operations.IsStopped()) {
 					break;
 				}
 				// Interrupted for commands from other threads.
@@ -2858,8 +2880,60 @@ void GuestGpu::ExecutionThread() {
 	g_gpu_state = nullptr;
 }
 
+// Between the command processor thread and the execution thread: resolves what the draws that come up will need
+// (RenderExecutor::ResolveDrawAhead) from their register snapshots, which stay valid until the draws executed,
+// and forwards every operation in order.
+void GuestGpu::ResolveThread() {
+	KYTY_PROFILER_THREAD("Thread_GpuResolve");
+	// A role and a recorder of its own: its register bindings and per-lookup state are apart from the GPU thread's.
+	g_gpu_thread_role = 1;
+	g_gpu_recorder    = 1;
+	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("GPU: resolve thread assigned to the core of logical processor {}.\n", processor));
+	}
+	auto& executor = m_renderer.GetRenderExecutor();
+	for (;;) {
+		auto operation = m_operations.TryPop();
+		if (!operation) {
+			operation = m_operations.Pop();
+			if (!operation) {
+				if (m_operations.IsStopped()) {
+					break;
+				}
+				continue;
+			}
+		}
+		const auto& state = operation->state;
+		switch (operation->kind) {
+			case GpuOperationKind::DrawIndex:
+			case GpuOperationKind::DrawAuto:
+				operation->resolved = executor.ResolveDrawAhead(*state.context, *state.user_config, *state.shaders, nullptr);
+				break;
+			case GpuOperationKind::DrawIndirect: {
+				// Resolved for the offsets the GPU-read records give the shaders; draws that read their records on
+				// the CPU patch the registers instead and walk themselves.
+				const auto&           indirect = operation->draw_indirect;
+				ShaderIndirectOffsets offsets;
+				if (indirect.args_base != 0 && IndirectDrawOffsets(indirect.registers, offsets) &&
+				    (!indirect.indexed || indirect.index_buffer_size != 0)) {
+					operation->resolved =
+					    executor.ResolveDrawAhead(*state.context, *state.user_config, *state.shaders, &offsets);
+				}
+				break;
+			}
+			default: break;
+		}
+		m_resolved.Push(std::move(*operation));
+	}
+	m_resolved.Stop();
+}
+
 void GuestGpu::StopExecution() {
 	m_operations.Stop();
+	if (m_resolver.joinable()) {
+		m_resolver.join();
+	}
 	if (m_executor.joinable()) {
 		m_executor.join();
 	}

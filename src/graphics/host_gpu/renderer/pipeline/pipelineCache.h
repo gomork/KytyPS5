@@ -26,6 +26,7 @@
 #include <queue>
 #include <semaphore>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <thread>
 #include <type_traits>
@@ -238,6 +239,17 @@ public:
 	[[nodiscard]] bool DrawScanActive() const { return m_draw_scan; }
 	[[nodiscard]] bool DrawScanFull() const { return m_draw_job_count >= DrawWalkJobsMax; }
 	[[nodiscard]] static bool DrawPrewalkEnabled();
+	// Staged pipeline, resolve stage (design of the KytyPS5-GTA fork; built on the draw look-ahead above). The
+	// resolve thread looks a draw's programs up ahead of its execution and walks their resources with a scratch of
+	// its own, keeping the value of every dword the walks loaded. When the draw executes, the GPU thread uses a
+	// walk if the program's plan has not changed since and every load still reads the same from a page the GPU has
+	// not written meanwhile; otherwise it walks itself, as without the stage.
+	struct ResolvedDraw;
+	// Resolve thread. Null: nothing resolved.
+	[[nodiscard]] ResolvedDraw* ResolveGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// GPU thread.
+	void        UseResolvedDraw(ResolvedDraw* draw) noexcept { m_use_resolved = draw; }
+	static void ReleaseResolvedDraw(ResolvedDraw* draw) noexcept;
 	// [diag] KYTY_DIAG_REPEAT=1: at each flip, how many stage lookups repeated the previous frame's
 	// program and user data, with the same walk and the same resources, on unchanged pages.
 	void DiagFrameEnd();
@@ -373,6 +385,40 @@ private:
 	} m_draw_walk_diag;
 	void RunDrawWalk(size_t index);
 	const ShaderRecompiler::IR::SrtPrewalk* TakeDrawWalk(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime);
+	// Resolve stage. The program cache is read by the resolve thread (shared) while the GPU thread, its only
+	// writer, adds programs or changes their plans (exclusive, PlanWriteScope); m_plan_epoch counts those changes.
+	std::shared_mutex     m_program_mutex;
+	std::atomic<uint64_t> m_plan_epoch {1};
+	uint32_t              m_plan_write_depth = 0; // GPU thread
+	struct PlanWriteScope;
+public:
+	struct ResolvedDraw {
+		struct Stage {
+			Program*                         program     = nullptr;
+			uint64_t                         shader_base = 0;
+			std::vector<uint32_t>            user_data;
+			ShaderRecompiler::IR::SrtPrewalk walk;
+			std::vector<uint32_t>            read_values; // the dword each of walk.reads loaded
+			uint64_t                         epoch = 0;
+			bool                             taken = false; // GPU thread
+		};
+		std::array<Stage, 4> stages;
+		uint32_t             count = 0;
+		// Resolve thread sets it when it hands the draw over, the GPU thread clears it after the draw.
+		std::atomic<bool> busy {false};
+	};
+
+private:
+	static constexpr size_t         ResolvedDrawRing = 512;
+	std::unique_ptr<ResolvedDraw[]> m_resolved_ring;          // resolve thread
+	size_t                          m_resolved_next = 0;      // resolve thread
+	ResolvedDraw*                   m_use_resolved  = nullptr; // GPU thread
+	struct ResolveDiag {
+		uint64_t used = 0, stale = 0, dirty = 0, changed = 0, unmatched = 0, lookups = 0;
+		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	} m_resolve_diag; // GPU thread
+	std::atomic<uint64_t> m_resolve_walked {0}, m_resolve_bailed {0}, m_resolve_dirty {0}, m_resolve_unknown {0}, m_resolve_no_slot {0};
+	const ShaderRecompiler::IR::SrtPrewalk* TakeResolvedWalk(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime);
 	std::set<std::pair<uint64_t, uint64_t>> m_split_ready;   // (shader, target) passes dispatched before.
 	std::unordered_map<uint64_t, std::future<Pipeline>> m_pending_compute; // By module id.
 	vk::PipelineCache             m_driver_cache = nullptr;

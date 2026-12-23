@@ -111,6 +111,8 @@ void        SrtWalkerNoteFault(uint64_t rip);
 // The walker tests the buffer cache's GPU-dirty bits before each guest load and synchronizes
 // GPU-written pages in SrtWalkerSlowLoad (rip: the load's code address) instead of faulting.
 void        SrtWalkerSetDirtyTable(const void* regions, size_t words_offset);
+// The same test for one address: the GPU wrote its page and the bytes are not in guest memory yet.
+bool        SrtWalkerGpuDirty(uint64_t address);
 uint32_t    SrtWalkerSlowLoad(uint64_t address, uint64_t rip);
 // Queue yield. The console runs its command queues side by side; here one thread processes them in
 // turn. A compute dispatch whose walk needs bytes the GPU has not written yet used to wait for the

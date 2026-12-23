@@ -241,6 +241,18 @@ private:
 	// describe. It changes nothing else; what the draw really does is decided when it executes.
 	void ScanDraw(CommandBuffer& buffer, const DrawIndirectArgs& indirect);
 
+public:
+	// Staged pipeline, resolve stage. Resolve thread: finds the programs of the draw the registers describe and
+	// walks their resources ahead (PipelineCache::ResolveGraphicsPrograms); `indirect`: the draw's records are read
+	// by the GPU, with these offsets. Null when nothing was resolved. GPU thread: the resolution the next draw may
+	// use (it checks what was read), and its release after the draw.
+	[[nodiscard]] void* ResolveDrawAhead(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders,
+	                                     const ShaderIndirectOffsets* indirect);
+	void                UseResolvedDraw(void* resolved);
+	static void         ReleaseResolvedDraw(void* resolved);
+
+private:
+
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
 		PreparedBindings                pixel;

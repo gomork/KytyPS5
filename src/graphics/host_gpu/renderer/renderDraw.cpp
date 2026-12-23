@@ -1446,6 +1446,24 @@ void RenderExecutor::ScanDraw(CommandBuffer& buffer, const DrawIndirectArgs& ind
 	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
 }
 
+void* RenderExecutor::ResolveDrawAhead(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders,
+                                       const ShaderIndirectOffsets* indirect) {
+	auto& buffer = m_context.GetCommandScheduler().BindResolveBuffer(registers, user_config, shaders);
+	if (!DrawHasValidVertexShader(shaders)) return nullptr;
+	DrawRenderState state {.indirect_offsets = indirect != nullptr ? *indirect : ShaderIndirectOffsets {},
+	                       .indirect_draw    = indirect != nullptr};
+	if (!GetDrawTopology(user_config, state.topology)) return nullptr;
+	return m_context.GetPipelineCache().ResolveGraphicsPrograms(buffer, state);
+}
+
+void RenderExecutor::UseResolvedDraw(void* resolved) {
+	m_context.GetPipelineCache().UseResolvedDraw(static_cast<PipelineCache::ResolvedDraw*>(resolved));
+}
+
+void RenderExecutor::ReleaseResolvedDraw(void* resolved) {
+	PipelineCache::ReleaseResolvedDraw(static_cast<PipelineCache::ResolvedDraw*>(resolved));
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();

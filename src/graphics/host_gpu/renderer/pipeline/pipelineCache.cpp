@@ -791,6 +791,24 @@ void PipelineCache::DiagFrameEnd() {
 	}
 }
 
+// Resolve stage: the draw the calling (resolve) thread is resolving; null on every other thread.
+static thread_local PipelineCache::ResolvedDraw* t_resolve_draw = nullptr;
+
+struct PipelineCache::PlanWriteScope {
+	explicit PlanWriteScope(PipelineCache& cache): m_cache(cache) {
+		if (m_cache.m_plan_write_depth++ == 0) {
+			m_cache.m_program_mutex.lock();
+			m_cache.m_plan_epoch.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	~PlanWriteScope() {
+		if (--m_cache.m_plan_write_depth == 0) m_cache.m_program_mutex.unlock();
+	}
+	PlanWriteScope(const PlanWriteScope&)            = delete;
+	PlanWriteScope& operator=(const PlanWriteScope&) = delete;
+	PipelineCache& m_cache;
+};
+
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
@@ -831,11 +849,62 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	Rec().lookup_key.stage           = options.stage;
 	Rec().lookup_key.hash            = params.hash;
 	Rec().lookup_key.user_data_count = params.user_data_count;
-	Rec().lookup_key.recorder        = g_gpu_recorder;
+	// (The resolve thread works with a set of its own, on the GPU thread's programs.)
+	Rec().lookup_key.recorder        = t_resolve_draw != nullptr ? 0u : g_gpu_recorder;
 	Rec().lookup_key.split_target    = options.stage == ShaderType::Compute && Rec().split_pass != 0u
 	                                   ? Rec().split_targets[Rec().split_pass - 1u]
 	                                   : UINT64_MAX;
 	BuildStageStaticKey(input_info, Rec().lookup_key.static_state);
+	if (auto* const resolve = t_resolve_draw; resolve != nullptr) {
+		// Resolve stage, on the resolve thread: walk this program's resources ahead. Programs with call tables
+		// refresh their source first, and unknown programs translate: both happen when the draw executes.
+		if (options.stage != ShaderType::Compute && resolve->count < resolve->stages.size()) {
+			auto& stage = resolve->stages[resolve->count];
+			bool  ok    = false;
+			{
+				const std::shared_lock lock(m_program_mutex);
+				const auto             found = m_program_cache.find(Rec().lookup_key);
+				if (found == m_program_cache.end() || found->second.call_source || found->second.skip_dispatch ||
+				    !found->second.resource_plan.resource_tracking_complete) {
+					m_resolve_unknown.fetch_add(1, std::memory_order_relaxed);
+					return nullptr;
+				}
+				stage.program     = &found->second;
+				stage.shader_base = runtime.shader_base;
+				stage.user_data.assign(user_data.begin(), user_data.end());
+				stage.epoch = m_plan_epoch.load(std::memory_order_relaxed);
+				stage.taken = false;
+				const ShaderRecompiler::IR::SrtRuntime walk_runtime {
+				    .user_data                  = stage.user_data,
+				    .shader_base                = runtime.shader_base,
+				    .read_specialization_memory = ReadShaderGuestMemory,
+				    .image_heap                 = m_image_heap,
+				};
+				ok = ShaderRecompiler::IR::PrewalkSrt(found->second.resource_plan, walk_runtime, stage.walk, true);
+				if (!ok) m_resolve_bailed.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (ok) {
+				// What the walk loaded, for the check when the draw executes. Outside the lock: should a read fault
+				// after all, it waits for the GPU thread, which may be waiting for that lock.
+				const auto& reads = stage.walk.reads;
+				stage.read_values.resize(reads.size());
+				for (size_t i = 0; i < reads.size(); ++i) {
+					if (ShaderRecompiler::IR::SrtWalkerGpuDirty(reads[i].first)) {
+						ok = false;
+						break;
+					}
+					stage.read_values[i] = *reinterpret_cast<const volatile uint32_t*>(reads[i].first);
+				}
+				if (ok) {
+					resolve->count++;
+					m_resolve_walked.fetch_add(1, std::memory_order_relaxed);
+				} else {
+					m_resolve_dirty.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		}
+		return nullptr;
+	}
 	auto entry = m_program_cache.find(Rec().lookup_key);
 	if (m_draw_scan) {
 		// Draw look-ahead: queue this program's walk. Programs with call tables refresh their source
@@ -935,6 +1004,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		} else {
 			const auto* prewalk = m_draw_job_cursor < m_draw_job_count && options.stage != ShaderType::Compute
 			                          ? TakeDrawWalk(cached, runtime) : nullptr;
+			if (prewalk == nullptr && m_use_resolved != nullptr && options.stage != ShaderType::Compute)
+				prewalk = TakeResolvedWalk(cached, runtime);
 			if (DiagRepeatOn()) {
 				std::vector<uint64_t> loads;
 				ShaderRecompiler::IR::SrtWalkerDiagLoads(&loads);
@@ -958,6 +1029,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	if (Rec().split_prewalk) return nullptr; // nothing is translated while collecting pre-walks
 	CancelDrawWalks(); // translation replaces plans the queued walks may be using
+	const PlanWriteScope plan_write(*this); // (and the resolve thread stays out of the program cache)
 
 	options.shader_hash     = params.hash;
 	options.user_data       = user_data;
@@ -1396,6 +1468,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
 	if (tess_active) {
+		if (t_resolve_draw != nullptr) return; // (its layout cache belongs to the GPU thread)
 		// Guest geometry shaders run as host mesh shaders, which cannot follow tessellation.
 		if ((context.GetShaderStages() & 0x20u) != 0) {
 			static std::atomic_bool warned = false;
@@ -1673,7 +1746,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
-	if (m_draw_scan) {
+	if (m_draw_scan || t_resolve_draw != nullptr) {
 		// Draw look-ahead: the lookups queue the stages' walks, in the order execution takes them.
 		if (pixel_active) GetProgram(pixel_params, pixel_info, push_data);
 		for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) GetProgram(vertex_params[i], vertex_info[i], push_data);
@@ -2251,6 +2324,82 @@ DrawWalkPool& GetDrawWalkPool(std::function<void(size_t)> run) {
 	return pool;
 }
 } // namespace
+
+// ---- Staged pipeline, resolve stage (pipelineCache.h) ----
+
+const ShaderRecompiler::IR::SrtPrewalk* PipelineCache::TakeResolvedWalk(Program& program,
+                                                                        const ShaderRecompiler::IR::SrtRuntime& runtime) {
+	auto& d = m_resolve_diag;
+	d.lookups++;
+	if (const auto now = std::chrono::steady_clock::now(); now - d.last > std::chrono::seconds(2)) {
+		std::fprintf(stderr,
+		             "[diag] resolve 2s: resolve thread walked %llu stages (%llu bailed, %llu on a GPU-written page, %llu unknown or "
+		             "call-table programs, %llu without a free slot); execution: %llu lookups, %llu used, %llu no match, %llu plan changed, "
+		             "%llu on a GPU-written page, %llu read differently; plan epoch %llu\n",
+		             (unsigned long long)m_resolve_walked.exchange(0), (unsigned long long)m_resolve_bailed.exchange(0),
+		             (unsigned long long)m_resolve_dirty.exchange(0),
+		             (unsigned long long)m_resolve_unknown.exchange(0), (unsigned long long)m_resolve_no_slot.exchange(0),
+		             (unsigned long long)d.lookups, (unsigned long long)d.used, (unsigned long long)d.unmatched,
+		             (unsigned long long)d.stale, (unsigned long long)d.dirty, (unsigned long long)d.changed,
+		             (unsigned long long)m_plan_epoch.load(std::memory_order_relaxed));
+		d      = {};
+		d.last = now;
+	}
+	auto& draw = *m_use_resolved;
+	for (uint32_t i = 0; i < draw.count; ++i) {
+		auto& stage = draw.stages[i];
+		if (stage.taken || stage.program != &program || stage.shader_base != runtime.shader_base ||
+		    !std::ranges::equal(stage.user_data, runtime.user_data)) {
+			continue;
+		}
+		stage.taken = true;
+		if (stage.epoch != m_plan_epoch.load(std::memory_order_relaxed) || !stage.walk.ok ||
+		    stage.walk.scratch.size() != program.resource_plan.srt_scratch.size()) {
+			d.stale++;
+			return nullptr;
+		}
+		// Every load still reads the same, from a page the GPU has not written since (an operation between the
+		// walk and this draw may have written what the walk read).
+		const auto& reads = stage.walk.reads;
+		for (size_t r = 0; r < reads.size(); ++r) {
+			const auto address = reads[r].first;
+			if (ShaderRecompiler::IR::SrtWalkerGpuDirty(address)) {
+				d.dirty++;
+				return nullptr;
+			}
+			if (*reinterpret_cast<const volatile uint32_t*>(address) != stage.read_values[r]) {
+				d.changed++;
+				return nullptr;
+			}
+		}
+		d.used++;
+		return &stage.walk;
+	}
+	d.unmatched++;
+	return nullptr;
+}
+
+PipelineCache::ResolvedDraw* PipelineCache::ResolveGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
+	if (!m_resolved_ring) m_resolved_ring = std::make_unique<ResolvedDraw[]>(ResolvedDrawRing);
+	auto& draw = m_resolved_ring[m_resolved_next % ResolvedDrawRing];
+	// Still with a draw that has not executed (the ring is larger than what is queued between the threads).
+	if (draw.busy.load(std::memory_order_acquire)) {
+		m_resolve_no_slot.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+	draw.count     = 0;
+	t_resolve_draw = &draw;
+	GetGraphicsPrograms(command, state);
+	t_resolve_draw = nullptr;
+	if (draw.count == 0) return nullptr;
+	draw.busy.store(true, std::memory_order_release);
+	m_resolved_next++;
+	return &draw;
+}
+
+void PipelineCache::ReleaseResolvedDraw(ResolvedDraw* draw) noexcept {
+	draw->busy.store(false, std::memory_order_release);
+}
 
 // On a worker thread.
 void PipelineCache::RunDrawWalk(size_t index) {

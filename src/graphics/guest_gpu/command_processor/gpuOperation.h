@@ -92,6 +92,8 @@ struct GpuOperation {
 	GpuNumInstances  num_instances;
 	// A packet that ends the buffer cache's draw window was processed since the operation before.
 	bool end_draw_window = false;
+	// Draws: what the resolve thread resolved ahead, if anything (RenderExecutor::ResolveDrawAhead).
+	void* resolved = nullptr;
 	union {
 		DrawIndexArgs       draw_index;
 		DrawAutoArgs        draw_auto;

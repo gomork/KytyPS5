@@ -1818,6 +1818,16 @@ bool SrtWalkerTakeYield(uint64_t& tick) {
 	return true;
 }
 
+bool SrtWalkerGpuDirty(uint64_t address) {
+	// As the walker's own test before a load (WalkerCompiler): region table by 4 MiB, a bit per 4 KiB page.
+	if (g_dirty_regions == nullptr || (address >> 44u) != 0u) return false;
+	const auto* region = static_cast<const uint8_t* const*>(g_dirty_regions)[address >> 22u];
+	if (region == nullptr) return false;
+	const auto* words = reinterpret_cast<const uint64_t*>(region + g_dirty_words_offset);
+	const auto  page  = (address >> 12u) & 1023u;
+	return ((words[page >> 6u] >> (page & 63u)) & 1u) != 0u;
+}
+
 void SrtWalkerSetWorker(bool on) {
 	t_walk_worker = on;
 	t_walk_bail   = false;

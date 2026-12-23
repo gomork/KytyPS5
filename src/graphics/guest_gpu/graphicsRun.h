@@ -106,6 +106,9 @@ private:
 	// send to the GPU thread (they run on the execution thread before its next operation).
 	void PipelineLoop();
 	void ExecutionThread();
+	// Resolve stage (start-up switch: file C:/Dev/kyty_resolve_on, with the pipeline): a thread between the two that
+	// resolves the programs and resources of the draws ahead of their execution.
+	void ResolveThread();
 	void StopExecution();
 	void RunUrgentCommands();
 	// Command processor thread: runs a command on the execution thread, in operation order, and waits for it.
@@ -182,6 +185,10 @@ private:
 	static constexpr size_t PendingWriteCapacity = 16384;
 	bool                            m_pipelined = false;
 	Common::SpscQueue<GpuOperation> m_operations {OperationQueueSize};
+	// With a resolve stage the command processor's operations go to the resolve thread, which forwards them.
+	static constexpr size_t         ResolvedQueueSize = 64;
+	bool                            m_resolving = false;
+	Common::SpscQueue<GpuOperation> m_resolved {ResolvedQueueSize};
 	Common::ProgressCounter         m_executed;
 	uint64_t                        m_emitted = 0;
 	// Command processor thread: a ring of the writes of operations that may not have executed yet, oldest first.
@@ -197,6 +204,7 @@ private:
 	HW::Shader                                m_neutral_shaders;
 	GpuRegisterState                          m_neutral_state;
 	std::jthread                              m_executor;
+	std::jthread                              m_resolver;
 	std::jthread    m_thread;
 	std::jthread    m_compute_thread;
 
