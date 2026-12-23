@@ -53,6 +53,8 @@
 
 namespace Libs::Graphics {
 
+void DiagSetWaitKind(const char* kind); // [diag] commandScheduler.cpp: what this thread's next GPU waits are for
+
 extern BufferCache* g_known_dword_cache; // defined with KnownGpuDword below
 
 // [diag] Buffer synchronizations by bound size (< 64 KB, 1 MB, 16 MB, 256 MB, 1 GB, larger) and whether
@@ -1778,6 +1780,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		m_scheduler.DeferPriorityOperation(std::move(publish));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
+		struct DiagWaitKindScope { // [diag] sync trace: this download's waits by cause
+			explicit DiagWaitKindScope(const char* kind) { DiagSetWaitKind(kind); }
+			~DiagWaitKindScope() { DiagSetWaitKind(nullptr); }
+		} diag_wait_kind {g_diag_download_site};
 		uint64_t   newest = 0;
 		bool       known  = false;
 		uint64_t   newest_page = 0;

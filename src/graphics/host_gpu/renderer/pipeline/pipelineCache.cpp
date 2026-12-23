@@ -696,7 +696,26 @@ void DiagRepeatRecord(uint32_t kind, const void* program, const ShaderRecompiler
 }
 } // namespace
 
+#ifdef KYTY_PGO_DUMP
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 void PipelineCache::DiagFrameEnd() {
+#ifdef KYTY_PGO_DUMP
+	{
+		// Profile-guided optimization, instrumented build (/DKYTY_PGO_DUMP with -fprofile-generate): the test
+		// scripts end the emulator by killing it, which writes no profile, so the file C:/Dev/kyty_pgo_dump
+		// (checked every 64 flips) writes it and removes the file. See kyty_tools/pgo_train.ps1.
+		static uint32_t flips = 0;
+		if ((++flips & 63u) == 0u && std::filesystem::exists("C:/Dev/kyty_pgo_dump")) {
+			const int       result = __llvm_profile_write_file();
+			std::error_code ec;
+			std::filesystem::remove("C:/Dev/kyty_pgo_dump", ec);
+			std::fprintf(stderr, "[pgo] profile written: %d\n", result);
+			std::fflush(stderr);
+		}
+	}
+#endif
 	if (!DiagRepeatOn()) return;
 	auto& d = g_diag_repeat;
 	// The pages this frame's walks read, hashed now and compared with the previous frame's end.

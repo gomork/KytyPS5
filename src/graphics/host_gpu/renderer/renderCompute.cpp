@@ -821,12 +821,16 @@ bool RenderExecutor::SplitCensusRecord() {
 	return true;
 }
 
+void DiagSetWaitKind(const char* kind); // [diag] commandScheduler.cpp
+
 bool RenderExecutor::SplitCensusRead(uint64_t tick, std::vector<uint8_t>& run) {
 	auto& scheduler = m_context.GetCommandScheduler();
 	// The census is submitted and this dispatch has nothing bound: the other guest queue thread may have
 	// the renderer while the GPU works (thread split).
+	DiagSetWaitKind("census");
 	scheduler.WaitPaused(tick);
 	scheduler.WaitPriorityOperations(tick);
+	DiagSetWaitKind(nullptr);
 	auto* words = reinterpret_cast<volatile uint32_t*>(m_fp_summary->Mapped().data());
 	if (words[8] != 0u) return false; // more workgroups than fingerprints: run them all
 	{

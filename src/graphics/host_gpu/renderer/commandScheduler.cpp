@@ -115,8 +115,14 @@ struct DiagFrame {
 	std::array<std::map<const char*, std::pair<double, uint64_t>>, 2> lost_by_category;
 	std::array<uint64_t, 2> lane_lost_count {};
 	uint64_t              diag_ticks_noted = 0, diag_stamps_placed = 0;
+	// [diag] Sync trace (file C:/Dev/kyty_trace_sync_on -> C:/Dev/kyty_trace_sync.txt), for an offline replay
+	// of "what if this kind of wait were not there": "G tick submit begin end queue" per command buffer and
+	// "W tick begin end kind" per wait of the GPU thread, all on the host clock in 10 ns units.
+	std::FILE* trace = nullptr;
 };
 std::mutex            g_frame_mutex;
+// [diag] What the calling thread's next GPU waits are for (a literal; null = other).
+thread_local const char* t_diag_wait_kind = nullptr;
 DiagFrame*            g_frame         = nullptr;
 thread_local bool     g_is_gpu_thread = false;
 std::atomic<uint64_t> g_gpu_thread_work_ns {0};
@@ -183,6 +189,12 @@ void DiagFrameCollect(DiagFrame& f, bool all) {
 			    f.tick[slot], f.submit_host[slot],
 			    static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>(data[0]) * ticks) + offset),
 			    static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>(data[2]) * ticks) + offset)};
+			if (f.trace != nullptr) {
+				const auto& placed = f.tick_times[f.tick[slot] % f.tick_times.size()];
+				std::fprintf(f.trace, "G %llu %llu %llu %llu %u\n", static_cast<unsigned long long>(placed.tick),
+				             static_cast<unsigned long long>(placed.submit), static_cast<unsigned long long>(placed.begin),
+				             static_cast<unsigned long long>(placed.end), static_cast<unsigned>(owner));
+			}
 			f.tick[slot] = 0;
 			f.diag_stamps_placed++;
 			// [diag] What the single line costs: how much earlier this buffer could have begun if it had
@@ -431,6 +443,19 @@ void DiagFrameEnd(const void* key, CommandRecorder buffer) {
 	if (now - f.last < std::chrono::seconds(2)) return;
 	const double seconds = std::chrono::duration<double>(now - f.last).count();
 	const auto   frames  = PresentedFramesTotal();
+	{
+		std::error_code ec;
+		const bool      want = std::filesystem::exists("C:/Dev/kyty_trace_sync_on", ec);
+		if (want && f.trace == nullptr) f.trace = std::fopen("C:/Dev/kyty_trace_sync.txt", "ab");
+		if (f.trace != nullptr) {
+			std::fprintf(f.trace, "F %llu %llu\n", static_cast<unsigned long long>(Sync::ReadHostReferenceClock()),
+			             static_cast<unsigned long long>(frames));
+			if (!want) {
+				std::fclose(f.trace);
+				f.trace = nullptr;
+			}
+		}
+	}
 	const double work    = static_cast<double>(g_gpu_thread_work_ns.exchange(0)) / 1e6;
 	const double wait    = static_cast<double>(g_gpu_thread_wait_ns.exchange(0)) / 1e6;
 	std::fprintf(stderr,
@@ -1664,8 +1689,16 @@ uint64_t DiagHostClock() {
 void DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end) {
 	if (!g_is_gpu_thread || !DiagFrameOn()) return;
 	std::lock_guard lock(g_frame_mutex);
-	if (g_frame == nullptr || g_frame->waits.size() > 8192u) return;
+	if (g_frame == nullptr) return;
+	if (g_frame->trace != nullptr)
+		std::fprintf(g_frame->trace, "W %llu %llu %llu %s\n", static_cast<unsigned long long>(tick),
+		             static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end),
+		             t_diag_wait_kind != nullptr && t_diag_wait_kind[0] != 0 ? t_diag_wait_kind : "other");
+	if (g_frame->waits.size() > 8192u) return;
 	g_frame->waits.push_back({tick, begin, end});
+}
+void DiagSetWaitKind(const char* kind) {
+	t_diag_wait_kind = kind;
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
