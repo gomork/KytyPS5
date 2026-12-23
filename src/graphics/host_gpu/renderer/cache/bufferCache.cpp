@@ -362,6 +362,10 @@ void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq);
 uint64_t NewestWriteSeq(uint64_t begin, uint64_t end);
 std::vector<LargeMark> g_large_marks;
 uint64_t               g_large_evicted_tick = 0; // newest tick of a dropped mark: applies anywhere
+// The same for the write sequence of a dropped mark: without it a background readback recorded before a write
+// whose mark was dropped since could publish over that write (NewestWriteSeq did not see it). Latent while
+// only a handful of ranges are over 1 MB; many of them push each other out of the list.
+uint64_t               g_large_evicted_seq = 0;
 
 void NoteLargeMark(uint64_t begin, uint64_t end, uint64_t tick) {
 	for (auto& mark: g_large_marks) {
@@ -373,6 +377,7 @@ void NoteLargeMark(uint64_t begin, uint64_t end, uint64_t tick) {
 	if (g_large_marks.size() >= 256u) {
 		auto oldest = std::ranges::min_element(g_large_marks, {}, &LargeMark::tick);
 		g_large_evicted_tick = std::max(g_large_evicted_tick, oldest->tick);
+		g_large_evicted_seq  = std::max(g_large_evicted_seq, oldest->seq);
 		*oldest = g_large_marks.back();
 		g_large_marks.pop_back();
 	}
@@ -532,7 +537,7 @@ void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq) {
 
 // Newest write sequence over [begin, end): page stamps, large marks, or the floors of dropped ones.
 uint64_t NewestWriteSeq(uint64_t begin, uint64_t end) {
-	uint64_t newest = g_page_seq_floor;
+	uint64_t newest = std::max(g_page_seq_floor, g_large_evicted_seq);
 	for (uint64_t page = begin >> 12u; page <= (end - 1u) >> 12u; ++page)
 		if (const auto found = g_page_seq.find(page); found != g_page_seq.end()) newest = std::max(newest, found->second);
 	for (const auto& mark: g_large_marks)
