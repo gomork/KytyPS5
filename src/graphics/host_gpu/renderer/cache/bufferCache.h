@@ -99,6 +99,18 @@ public:
 	[[nodiscard]] static bool HonestLabelsEnabled(); // KYTY_HONEST_LABELS (on unless 0)
 	[[nodiscard]] uint64_t    RecordReadback();
 	void                      PublishReadback(uint64_t batch);
+	// Lazy readback (off: file C:/Dev/kyty_lazyreadback_off, polled, or KYTY_LAZY_READBACK=0). The label readback
+	// copies every untracked GPU-written range back at every label (Wolverine gameplay 2026-12-24: 1.6-2.9 GB per
+	// 2 s, its publish ~7% of the execution thread plus the page protection it flips), read by the CPU or not.
+	// With this on, only the parts in 64 KB chunks of guest memory that a CPU access (a game read or write fault,
+	// an emulator read) met GPU-written are copied; the rest stays GPU-written and protected, and an access to it
+	// faults and downloads as it did before the readback existed - which makes its chunk wanted. A chunk stays
+	// wanted for 30 s after such an access, twice as long each time it is met again after it lapsed (up to 16 min).
+	// The download of a window follows the same rule (ReadMemory / DownloadBufferMemory): untracked GPU-written
+	// ranges in chunks nothing asked for, off the pages of the access, stay as they are.
+	// Exact either way: leaving a range out only moves its copy to the access. Measured in one gameplay boot
+	// (2026-12-24): readback 2.0 GB -> 0.17 GB per 2 s, game faults unchanged, thread CPU per operation -16%, fps +7%.
+	void                      NoteReadbackWanted(uint64_t vaddr, uint64_t size);
 	// Phase 3b: a read fault on tracked GPU-written memory makes the faulting pages "hot": tracked
 	// bindings leave hot pages readable (write-protected only), and at each label a compute pass
 	// copies the hot pages their shaders wrote (bitmap) to staging, published at completion. Hot
@@ -265,6 +277,11 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>>        m_readback_pending;   // stamped, since the last label
 	std::unordered_map<uint64_t, ReadbackBatch>       m_readback_batches;
 	std::unique_ptr<Buffer>                           m_readback_staging;
+	struct WantedChunk {
+		int64_t until = 0; // Common::CoarseNowNs
+		uint8_t level = 0; // 30 s << level
+	};
+	std::unordered_map<uint64_t, WantedChunk>         m_readback_wanted; // 64 KB chunk of guest memory
 	uint64_t                                          m_readback_head = 0, m_readback_tail = 0; // ring positions
 	uint64_t                                          m_readback_next = 0;
 	uint64_t                                          m_write_seq     = 0;

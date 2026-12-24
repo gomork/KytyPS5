@@ -460,7 +460,44 @@ struct DiagCollect {
 
 struct DiagReadback {
 	uint64_t batches = 0, recorded_bytes = 0, published_bytes = 0, skipped_newer = 0, released_pages = 0;
+	uint64_t lazy_skipped_bytes = 0, lazy_learned = 0, lazy_again = 0; // lazy readback: left out; chunks new / met again
+	uint64_t lazy_window_left_bytes = 0, lazy_windows_left = 0;        // downloads: left in their windows
 } g_diag_readback;
+
+constexpr uint32_t ReadbackChunkBits = 16;
+
+// [diag] The window part of lazy readback alone can be switched off: file C:/Dev/kyty_lazywindows_off (polled).
+bool LazyWindowsOn() {
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = std::filesystem::exists("C:/Dev/kyty_lazywindows_off");
+	}
+	return !off;
+}
+
+// Lazy readback, the download of a window (ReadMemory -> DownloadBufferMemory): the pages the access needs, and
+// whether untracked GPU-written ranges outside them and outside every wanted chunk were left as they are.
+struct LazyDownload {
+	bool     active = false, left = false;
+	uint64_t need_begin = 0, need_end = 0;
+};
+thread_local LazyDownload t_lazy_download;
+
+bool LazyReadbackOn() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LAZY_READBACK");
+		return value == nullptr || value[0] != '0';
+	}();
+	static int64_t checked = 0;
+	static bool    off     = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		off     = std::filesystem::exists("C:/Dev/kyty_lazyreadback_off"); // (safe to change at run time)
+	}
+	return enabled && !off;
+}
 
 struct DiagWriteTrack {
 	uint64_t filtered_pages = 0, kept_pages = 0, windows = 0, skipped_windows = 0, not_settled = 0;
@@ -680,6 +717,29 @@ uint64_t BufferCache::RecordReadback() {
 			if (at < last) ranges.emplace_back(at, last);
 		});
 	});
+	if (LazyReadbackOn()) {
+		// Only what lies in chunks a CPU access met GPU-written (NoteReadbackWanted).
+		const auto                                 now = Common::CoarseNowNs();
+		std::vector<std::pair<uint64_t, uint64_t>> kept;
+		for (const auto& [b, e]: ranges) {
+			bool open = false; // the last kept piece belongs to this range and ends where the next chunk begins
+			for (uint64_t at = b; at < e;) {
+				const auto chunk = at >> ReadbackChunkBits;
+				const auto next  = std::min(e, (chunk + 1u) << ReadbackChunkBits);
+				const auto found = m_readback_wanted.find(chunk);
+				if (found != m_readback_wanted.end() && found->second.until > now) {
+					if (open) kept.back().second = next;
+					else kept.emplace_back(at, next);
+					open = true;
+				} else {
+					g_diag_readback.lazy_skipped_bytes += next - at;
+					open = false;
+				}
+				at = next;
+			}
+		}
+		ranges = std::move(kept);
+	}
 	for (const auto& [b, e]: ranges) total += Common::AlignUp(e - b, 16);
 	if (ranges.empty() || total > StagingSize) return 0;
 	if (m_readback_staging == nullptr) {
@@ -1641,6 +1701,26 @@ void BufferCache::PublishReadback(uint64_t id) {
 	}
 }
 
+void BufferCache::NoteReadbackWanted(uint64_t vaddr, uint64_t size) {
+	constexpr int64_t Base     = 30'000'000'000ll;
+	constexpr uint8_t MaxLevel = 5;
+	if (size == 0u) return;
+	if (m_readback_wanted.size() > (size_t {1} << 20u)) m_readback_wanted.clear();
+	const auto now = Common::CoarseNowNs();
+	for (uint64_t chunk = vaddr >> ReadbackChunkBits; chunk <= (vaddr + size - 1u) >> ReadbackChunkBits; ++chunk) {
+		const auto [found, fresh] = m_readback_wanted.try_emplace(chunk);
+		auto&      wanted         = found->second;
+		if (fresh) {
+			g_diag_readback.lazy_learned++;
+		} else if (wanted.until <= now) {
+			// It lapsed and is met again: it is read at longer intervals than its time was, so the time doubles.
+			wanted.level = static_cast<uint8_t>(std::min<uint32_t>(wanted.level + 1u, MaxLevel));
+			g_diag_readback.lazy_again++;
+		}
+		wanted.until = std::max(wanted.until, now + (Base << wanted.level));
+	}
+}
+
 void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
 	m_unstamped_writes.emplace_back(vaddr, size);
 	if (m_unstamped_writes.size() > (1u << 16u)) {
@@ -1685,6 +1765,10 @@ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick)
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	// (Lazy readback: this download's request; taken here, so that nothing that runs inside its waits or that it
+	// calls meets it. What was left is reported through t_lazy_download.left before any wait.)
+	const LazyDownload lazy = t_lazy_download;
+	t_lazy_download.active  = false;
 	WaitOtherDownload(vaddr, size);
 	SettleOtherDownload(vaddr, size);
 	const CommandBufferPlainScope overlap_scope; // a copy of a known range, then a wait
@@ -1798,7 +1882,18 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
 		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
 		                                           "buffer download");
-		    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
+		    // Lazy readback: untracked GPU-written bytes in chunks no CPU access asked for, off the pages this access
+		    // needs, stay GPU-written (and their pages protected): nothing reads them.
+		    std::vector<std::pair<uint64_t, uint64_t>> left;
+		    const auto                                 lazy_now = lazy.active ? Common::CoarseNowNs() : 0;
+		    const auto leave = [&](uint64_t at, uint64_t next) {
+			    if (!lazy.active || (at < lazy.need_end && lazy.need_begin < next)) return false;
+			    if (m_tracked_ranges.Intersects(at, next - at)) return false;
+			    const auto found = m_readback_wanted.find(at >> ReadbackChunkBits);
+			    return found == m_readback_wanted.end() || found->second.until <= lazy_now;
+		    };
+		    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t range_start, uint64_t range_end) {
+			  const auto process = [&](uint64_t start, uint64_t end) {
 			    if (bits == nullptr) {
 				    emit(start, end);
 				    return;
@@ -1823,7 +1918,58 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				    at = page_end;
 			    }
 			    if (run < end) emit(run, end);
+			  };
+			  if (!lazy.active) {
+				  process(range_start, range_end);
+				  return;
+			  }
+			  // Chunk by chunk; what is not left goes on as one piece, as without the switch.
+			  uint64_t run_start = range_start;
+			  for (uint64_t at = range_start; at < range_end;) {
+				  const auto next = std::min(range_end, ((at >> ReadbackChunkBits) + 1u) << ReadbackChunkBits);
+				  if (leave(at, next)) {
+					  if (run_start < at) process(run_start, at);
+					  run_start = next;
+					  if (!left.empty() && left.back().second == at) left.back().second = next;
+					  else left.emplace_back(at, next);
+					  g_diag_readback.lazy_window_left_bytes += next - at;
+				  }
+				  at = next;
+			  }
+			  if (run_start < range_end) process(run_start, range_end);
 		    });
+		    if (!left.empty()) {
+			    // The rest of the run is settled as always; the bits of its pages are cleared below (they tell of
+			    // tracked writes only, and those were all handled).
+			    t_lazy_download.left = true;
+			    g_diag_readback.lazy_windows_left++;
+			    if (bits != nullptr) {
+				    for (uint64_t page = address >> 12u; page <= (address + bytes - 1u) >> 12u; ++page) {
+					    const auto local = page - bits_first_page;
+					    bits[local >> 5u] &= ~(1u << (local & 31u));
+				    }
+				    bits_changed = true;
+			    }
+			    const auto settle = [&](uint64_t begin, uint64_t stop) {
+				    if (begin >= stop) return;
+				    DiagEventNote('S', begin, stop, m_scheduler.CurrentTick(), 3u);
+				    m_gpu_modified_ranges.Subtract(begin, stop - begin);
+				    ForgetKnownDwords(begin, stop - begin);
+				    m_tracked_ranges.Subtract(begin, stop - begin);
+				    ForgetColorMetadataChecks(begin, stop - begin);
+			    };
+			    uint64_t at = address;
+			    for (const auto& [begin, stop]: left) {
+				    settle(at, begin);
+				    at = stop;
+			    }
+			    settle(at, address + bytes);
+			    if (!m_force_download.empty())
+				    for (uint64_t page = address >> 12u; page <= (address + bytes - 1u) >> 12u; ++page)
+					    m_force_download.erase(page);
+			    filtered = true; // (the caller settles the window's pages that hold nothing GPU-written any more)
+			    return;
+		    }
 		    if (bits != nullptr) {
 			    // Every writer of these pages has finished (newest above), so no shader sets
 			    // these bits now; later dispatches are recorded after this returns.
@@ -2280,6 +2426,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			             "%llu pages released\n",
 			             (unsigned long long)r.batches, r.recorded_bytes / 1048576.0, r.published_bytes / 1048576.0,
 			             (unsigned long long)r.skipped_newer, (unsigned long long)r.released_pages);
+			std::fprintf(stderr, "[diag] lazy readback 2s: %s; %.1f MB left out; downloads left %.1f MB in %llu windows; chunks: "
+			             "%llu known, %llu new, %llu met again after their time\n", LazyReadbackOn() ? "ON" : "off",
+			             r.lazy_skipped_bytes / 1048576.0, r.lazy_window_left_bytes / 1048576.0,
+			             (unsigned long long)r.lazy_windows_left,
+			             (unsigned long long)m_readback_wanted.size(), (unsigned long long)r.lazy_learned,
+			             (unsigned long long)r.lazy_again);
 			r = {};
 			auto& c = g_diag_collect;
 			std::fprintf(stderr, "[diag] tracked collect 2s: hot %llu pages (+%llu marked, %llu expired, %llu over limit); "
@@ -2637,6 +2789,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		t_download_handed = false;
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 		if (IsRegionGpuModified(vaddr, size)) {
+			// A CPU access met GPU-written memory: the label readback takes its chunks from now on.
+			NoteReadbackWanted(vaddr, size);
 			// Tracked memory whose writers have all finished settles in one wide window: the
 			// bitmap says which few pages to download, the rest only needs unprotecting.
 			constexpr uint64_t TrackedWindowSize = uint64_t {32} << 20u;
@@ -2684,12 +2838,19 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 					}
 				}
 			}
+			// Lazy readback: the window's other untracked GPU-written ranges are only brought where a CPU access
+			// asked for their chunk; the pages of this access always are.
+			const auto lazy_outer = t_lazy_download; // (of a download this one runs inside of)
+			t_lazy_download       = {LazyReadbackOn() && LazyWindowsOn(), false, Common::AlignDown(vaddr, uint64_t {4096}),
+			                         Common::AlignUp(vaddr + size, uint64_t {4096})};
 			t_nest_allowed = remote && !t_no_handover;
 			if (t_nest_allowed && is_write && NestRedoKnown(vaddr)) {
 				t_nest_allowed = false;
 				g_diag_nest_kept.fetch_add(1, std::memory_order_relaxed);
 			}
 			const bool downloaded = DownloadBufferMemory<false>(buffer, start, end - start);
+			const bool lazy_left  = t_lazy_download.left;
+			t_lazy_download       = lazy_outer;
 			t_nest_allowed        = false;
 			// (Operations executed inside the download are over: nothing meets its window as a pending one now.)
 			if (!g_nested_download.active) g_nested_settle = {};
@@ -2699,6 +2860,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 					// operations) and may have recorded GPU writes into the window since, or settled it already.
 					SettleDownloaded(start, end);
 					g_download_settle[g_gpu_thread_role].end.store(0u, std::memory_order_release);
+				} else if (lazy_left) {
+					// Ranges were left GPU-written in the window: only the pages between them are settled.
+					SettleDownloaded(start, end);
 				} else {
 					DiagNoteUnmark(start, end - start, 6u, m_scheduler.CurrentTick());
 					m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
