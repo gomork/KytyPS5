@@ -47,6 +47,13 @@ static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static thread_local bool          t_pipeline_execution = false; // the execution thread of a pipelined GPU
 static thread_local uint64_t      t_operation_sequence = 0;     // of the operation it is executing
+static std::atomic<bool>          g_gpu_pipelined {false};      // a pipelined GPU was started (GpuPipelined)
+
+// A stage of the staged pipeline is on unless its file exists or its environment variable is 0.
+static bool StageOn(const char* off_file, const char* variable) {
+	if (const char* value = std::getenv(variable); value != nullptr && value[0] == '0') return false;
+	return !std::filesystem::exists(off_file);
+}
 // Staged pipeline: set on the command processor thread of a pipelined GPU (it does not own the renderer).
 static thread_local GuestGpu*     g_cp_gpu            = nullptr;
 static void DiagSetCurrentGuestQueue(int queue); // [diag] defined with g_diag_current_queue below
@@ -94,9 +101,10 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 			renderer.GetCommandScheduler().EnableReservedTicks();
 		}
 	}
-	// Staged pipeline, last stage: Vulkan recording and submission on a thread of their own (start-up
-	// switch; first version: not with the thread split, and not with the compute-only queue lane).
-	if (std::filesystem::exists("C:/Dev/kyty_recordthread_on")) {
+	// Staged pipeline, last stage: Vulkan recording and submission on a thread of their own (on unless the
+	// file C:/Dev/kyty_recordthread_off exists or KYTY_RECORD_THREAD=0; not with the thread split, and not
+	// with the compute-only queue lane).
+	if (StageOn("C:/Dev/kyty_recordthread_off", "KYTY_RECORD_THREAD")) {
 		if (m_split || std::filesystem::exists("C:/Dev/kyty_asyncqueue_on")) {
 			std::fprintf(stderr, "[record] recording thread NOT started: the thread split or the compute-only queue lane is on\n");
 		} else {
@@ -105,13 +113,15 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 			renderer.GetCommandScheduler().EnableRecordingThread();
 		}
 	}
-	// Staged pipeline, first stage (start-up switch): this object's thread only parses the command buffers and hands
-	// operations to an execution thread, which owns the renderer. Not with the thread split by guest queue.
-	if (std::filesystem::exists("C:/Dev/kyty_pipeline_on")) {
+	// Staged pipeline, first stage: this object's thread only parses the command buffers and hands operations to
+	// an execution thread, which owns the renderer (on unless the file C:/Dev/kyty_pipeline_off exists or
+	// KYTY_PIPELINE=0). Not with the thread split by guest queue.
+	if (StageOn("C:/Dev/kyty_pipeline_off", "KYTY_PIPELINE")) {
 		if (m_split) {
 			std::fprintf(stderr, "[pipeline] NOT started: the thread split by guest queue is on\n");
 		} else {
 			m_pipelined      = true;
+			g_gpu_pipelined.store(true, std::memory_order_relaxed);
 			m_pending_writes = std::make_unique<GuestWrite[]>(PendingWriteCapacity);
 			m_neutral_state  = {&m_neutral_context, &m_neutral_user_config, &m_neutral_shaders};
 			m_gfx_cp->AttachPipeline(this);
@@ -121,7 +131,7 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 			                     "one thread and their operations executed on another (registers %zu + %zu + %zu bytes per "
 			                     "snapshot, operation %zu bytes)\n",
 			             sizeof(HW::Context), sizeof(HW::UserConfig), sizeof(HW::Shader), sizeof(GpuOperation));
-			if (std::filesystem::exists("C:/Dev/kyty_resolve_on")) {
+			if (StageOn("C:/Dev/kyty_resolve_off", "KYTY_RESOLVE")) {
 				m_resolving = true;
 				std::fprintf(stderr, "[pipeline] resolve thread ON: the resources of draws are walked ahead of their execution\n");
 				m_resolver = std::jthread([this] { ResolveThread(); });
@@ -2990,6 +3000,10 @@ bool GpuPeekOperation(uint32_t n, UpcomingOperation& out) {
 
 uint64_t GpuOperationSequence() {
 	return t_pipeline_execution ? t_operation_sequence : 0u;
+}
+
+bool GpuPipelined() {
+	return g_gpu_pipelined.load(std::memory_order_relaxed);
 }
 
 void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::function<void()>& before_commands) {

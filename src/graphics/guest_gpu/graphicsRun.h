@@ -55,8 +55,8 @@ public:
 	// The command processor thread of a pipelined GPU.
 	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;
 
-	// Staged pipeline, first stage (start-up switch: file C:/Dev/kyty_pipeline_on; ported from the KytyPS5-GTA
-	// fork). A pipelined GPU parses command buffers on its command processor thread and executes the operations
+	// Staged pipeline, first stage (on at start-up unless the file C:/Dev/kyty_pipeline_off exists or
+	// KYTY_PIPELINE=0; ported from the KytyPS5-GTA fork). A pipelined GPU parses command buffers on its command processor thread and executes the operations
 	// they produce, in order, on its execution thread, which owns the renderer.
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
 	// Command processor thread.
@@ -108,7 +108,8 @@ private:
 	// send to the GPU thread (they run on the execution thread before its next operation).
 	void PipelineLoop();
 	void ExecutionThread();
-	// Resolve stage (start-up switch: file C:/Dev/kyty_resolve_on, with the pipeline): a thread between the two that
+	// Resolve stage (with the pipeline, unless the file C:/Dev/kyty_resolve_off exists or KYTY_RESOLVE=0): a thread
+	// between the two that
 	// resolves the programs and resources of the draws ahead of their execution.
 	void ResolveThread();
 	void StopExecution();

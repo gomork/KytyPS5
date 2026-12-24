@@ -130,8 +130,9 @@ public:
 	// shaderResourceBarrier.cpp say so) submits that buffer; the caller's own buffer is not submitted
 	// for it: if its tick is the older one it takes a newer tick as well (Bump) and keeps the old one
 	// unfinished until it is submitted, so its tick is again newer than everything it can meet.
-	// Recording thread, the last stage of the staged GPU pipeline (start-up switch: file
-	// C:/Dev/kyty_recordthread_on; not with the thread split or the compute-only queue lane). The open
+	// Recording thread, the last stage of the staged GPU pipeline (on at start-up unless the file
+	// C:/Dev/kyty_recordthread_off exists or KYTY_RECORD_THREAD=0; not with the thread split or the
+	// compute-only queue lane). The open
 	// command buffer is a stream of recorded commands instead of a Vulkan buffer: a thread of its own
 	// replays the stream into Vulkan buffers and submits them in order, so the driver's work for every
 	// command and vkQueueSubmit leave the GPU thread. A tick still completes when the GPU finished its

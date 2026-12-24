@@ -136,6 +136,8 @@ struct UpcomingOperation {
 [[nodiscard]] bool GpuPeekOperation(uint32_t n, UpcomingOperation& out);
 // The sequence of the operation being executed (0: none, or no pipelined GPU).
 [[nodiscard]] uint64_t GpuOperationSequence();
+// A pipelined GPU (command processor thread + execution thread) was started.
+[[nodiscard]] bool GpuPipelined();
 
 // The caller's place in the thread split by guest queue: 1 on the thread of the compute queues, 0 on
 // every other thread (commandScheduler.cpp).

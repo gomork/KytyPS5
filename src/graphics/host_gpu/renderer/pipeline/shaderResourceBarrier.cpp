@@ -940,7 +940,9 @@ uint32_t ChainParallel() {
 	static std::atomic<uint32_t> on {0};
 	if (const auto now = Common::CoarseNowNs(); now - checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
 		checked.store(now, std::memory_order_relaxed);
-		on.store(std::filesystem::exists("C:/Dev/kyty_chainpar_on") ? mask : 0u, std::memory_order_relaxed);
+		// (Only with the staged pipeline: that is the combination that was measured and soaked.)
+		on.store(GpuPipelined() && !std::filesystem::exists("C:/Dev/kyty_chainpar_off") ? mask : 0u,
+		         std::memory_order_relaxed);
 	}
 	return on.load(std::memory_order_relaxed);
 }

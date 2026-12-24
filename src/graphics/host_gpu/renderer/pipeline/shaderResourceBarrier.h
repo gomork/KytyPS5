@@ -46,7 +46,9 @@ struct ComputeAccess {
 // count conversions, barriers) stand between two dispatches.
 [[nodiscard]] bool DiagSeqOn();
 void               DiagSeq(const char* format, ...);
-// Chain dispatches side by side (OPT-IN: the file C:/Dev/kyty_chainpar_on, polled). Wolverine issues each
+// Chain dispatches side by side (with the staged pipeline; off while the file C:/Dev/kyty_chainpar_off exists,
+// polled, or with KYTY_CHAINPAR=0; measured 2026-12-24 in one boot: +21..30% fps, GPU time per operation
+// -29..35%). Wolverine issues each
 // shader of its per-object chain for all objects in a row, with its own sync only between the runs (trace of
 // 2026-12-24), so a run could execute side by side; what kept every dispatch apart was ours. The parts (bits;
 // [diag] KYTY_CHAINPAR=<mask> takes a subset):
