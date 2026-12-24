@@ -129,6 +129,10 @@ private:
 	bool m_urgent_running   = false; // execution thread: inside RunUrgentCommands
 	uint32_t m_urgent_batch = 0;     // execution thread: commands RunUrgentCommands took and has not counted off yet
 	bool m_executing_nested = false; // execution thread: inside ExecuteWhile
+	// Execution thread: the batch of commands RunUrgentCommands is running and the next one of it. A command that
+	// waits (ExecuteWhile) runs the rest of its batch before anything that arrived later.
+	std::vector<Common::UniqueFunction<void>> m_urgent_now;
+	size_t                                    m_urgent_next = 0;
 	// Command processor thread: runs a command on the execution thread, in operation order, and waits for it.
 	void ExecuteSync(Common::UniqueFunction<void>&& command);
 	// Thread split by guest queue (start-up switch: file C:/Dev/kyty_threadsplit_on). Role 0 works on

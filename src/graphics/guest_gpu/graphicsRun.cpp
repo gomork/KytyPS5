@@ -849,7 +849,42 @@ struct DiagLabelEvent {
 	uint64_t address = 0, value = 0, serial = 0;
 	int64_t  ns = 0;
 };
-std::array<DiagLabelEvent, 512> g_diag_label_events {};
+std::array<DiagLabelEvent, 8192> g_diag_label_events {};
+// [diag] Per label address: the value the last label wrote there (under g_queued_labels_mutex). At the next landing
+// and at a stall, guest memory is compared with it: something else changed the label in between, or a queued label
+// landed after a later one.
+struct DiagLabelLast {
+	uint64_t value = 0, serial = 0;
+	uint32_t size = 0;
+};
+std::unordered_map<uint64_t, DiagLabelLast> g_diag_label_last;
+void DiagLabelCheck(uint64_t vaddr, uint64_t value, uint32_t size, uint64_t serial, const char* how) {
+	static uint32_t  logged = 0;
+	std::scoped_lock lock {g_queued_labels_mutex};
+	auto&            last = g_diag_label_last[vaddr];
+	if (last.size == size && size != 0u) {
+		uint64_t now = 0;
+		// (0: the game cleared the label itself before it issued the next one.)
+		if (logged < 60u && LibKernel::Memory::TryReadBacking(vaddr, &now, size) && now != last.value && now != 0u) {
+			++logged;
+			std::fprintf(stderr, "[label] 0x%llx holds 0x%llx before label %llu (%s) writes 0x%llx, but the last label (%llu) wrote "
+			             "0x%llx: something else wrote it\n", static_cast<unsigned long long>(vaddr),
+			             static_cast<unsigned long long>(now), static_cast<unsigned long long>(serial), how,
+			             static_cast<unsigned long long>(value), static_cast<unsigned long long>(last.serial),
+			             static_cast<unsigned long long>(last.value));
+		}
+		// A queued label that lands after a later-issued one to its address (serials count the queued labels in the
+		// order the game issued them).
+		static uint32_t out_of_order = 0;
+		if (serial != 0u && last.serial != 0u && serial < last.serial && out_of_order++ < 40u) {
+			std::fprintf(stderr, "[label] 0x%llx OUT OF ORDER: label %llu (%s) writes 0x%llx after label %llu wrote 0x%llx\n",
+			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(serial), how,
+			             static_cast<unsigned long long>(value), static_cast<unsigned long long>(last.serial),
+			             static_cast<unsigned long long>(last.value));
+		}
+	}
+	last = {value, serial, size};
+}
 std::atomic<uint32_t>           g_diag_label_next {0};
 void DiagLabelEventNote(char kind, uint64_t address, uint64_t value, uint32_t size, uint64_t serial) {
 	auto& e = g_diag_label_events[g_diag_label_next.fetch_add(1, std::memory_order_relaxed) % g_diag_label_events.size()];
@@ -861,7 +896,25 @@ void DiagLabelEventsDump() {
 	const auto now  = Common::CoarseNowNs();
 	std::fprintf(stderr, "[label] the last label events (newest last; Q queued, L landed, S skipped, I at once, B at once to the "
 	             "backing store, N none):\n");
-	const auto count = std::min<uint32_t>(next, 160u);
+	{
+		// What guest memory holds now where labels were written: differences from the last label.
+		std::scoped_lock lock {g_queued_labels_mutex};
+		uint32_t         shown = 0;
+		for (const auto& [vaddr, last]: g_diag_label_last) {
+			uint64_t held = 0;
+			if (last.size == 0u || !LibKernel::Memory::TryReadBacking(vaddr, &held, last.size) || held == last.value) continue;
+			if (shown++ < 40u)
+				std::fprintf(stderr, "[label]   0x%llx holds 0x%llx now, the last label (%llu) wrote 0x%llx\n",
+				             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(held),
+				             static_cast<unsigned long long>(last.serial), static_cast<unsigned long long>(last.value));
+		}
+		std::fprintf(stderr, "[label]   %u of %zu label addresses do not hold their last label's value; %zu labels are still queued\n",
+		             shown, g_diag_label_last.size(), g_queued_labels.size());
+		for (const auto& [vaddr, queued]: g_queued_labels)
+			std::fprintf(stderr, "[label]   still queued: 0x%llx <- 0x%llx (label %llu)\n", static_cast<unsigned long long>(vaddr),
+			             static_cast<unsigned long long>(queued.value), static_cast<unsigned long long>(queued.serial));
+	}
+	const auto count = std::min<uint32_t>(next, 1500u);
 	for (uint32_t i = next - count; i != next; ++i) {
 		const auto& e = g_diag_label_events[i % g_diag_label_events.size()];
 		std::fprintf(stderr, "[label]   %c q%d 0x%llx <- 0x%llx (%u bytes) label %llu, %.1f ms ago\n", e.kind, e.queue,
@@ -870,6 +923,8 @@ void DiagLabelEventsDump() {
 	}
 }
 std::atomic<uint64_t>                  g_diag_labels_overtaken {0}, g_diag_labels_skipped {0};
+// [diag] Commands a waiting command ran in front of later arrivals (GuestGpu::ExecuteWhile).
+std::atomic<uint64_t>                  g_diag_urgent_kept_order {0};
 
 // A label is written to guest memory at once: queued labels to the address issued before it are void.
 void QueuedLabelOvertaken(uint64_t vaddr, uint64_t value) {
@@ -887,14 +942,14 @@ void QueuedLabelOvertaken(uint64_t vaddr, uint64_t value) {
 }
 // A queued label is about to land: false if a later label was written at once since (it must not be written).
 // Otherwise the caller writes it now.
-bool QueuedLabelLands(uint64_t vaddr, uint64_t serial) {
+bool QueuedLabelLands(uint64_t vaddr, uint64_t serial, uint64_t value, uint32_t size) {
 	std::scoped_lock lock {g_queued_labels_mutex};
 	if (const auto overtaken = g_label_overtaken.find(vaddr); overtaken != g_label_overtaken.end() && serial <= overtaken->second) {
 		g_diag_labels_skipped.fetch_add(1, std::memory_order_relaxed);
-		DiagLabelEventNote('S', vaddr, 0, 0, serial);
+		DiagLabelEventNote('S', vaddr, value, size, serial);
 		return false;
 	}
-	DiagLabelEventNote('L', vaddr, 0, 0, serial);
+	DiagLabelEventNote('L', vaddr, value, size, serial);
 	if (const auto found = g_queued_labels.find(vaddr); found != g_queued_labels.end() && found->second.serial == serial) {
 		g_queued_labels.erase(found);
 	}
@@ -1282,6 +1337,9 @@ void GuestGpu::ThreadRun(void* data) {
 				idle_tick                  = tick;
 				if (idle_beats == 3u && tick > 10000u) DiagLabelEventsDump();
 			}
+			if (const auto kept = g_diag_urgent_kept_order.load(); kept != 0u)
+				std::fprintf(stderr, "[diag] commands so far: %llu ran inside a waiting command of their batch, before later arrivals\n",
+				             static_cast<unsigned long long>(kept));
 			if (const auto overtaken = g_diag_labels_overtaken.load(); overtaken != 0u)
 				std::fprintf(stderr, "[diag] labels so far: %llu written at once while an earlier label to the address was queued; "
 				             "%llu queued labels did not land on top of them\n", static_cast<unsigned long long>(overtaken),
@@ -2604,7 +2662,8 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 					    renderer.GetBufferCache().PublishLazyScan(lazy);
 					    const uint64_t written = data_sel == 3 ? Sync::ReadReferenceClock() : value;
 					    // (Not on top of a later label that was written at once: QueuedLabelOvertaken.)
-					    if (QueuedLabelLands(vaddr, serial)) std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
+					    DiagLabelCheck(vaddr, written, size, serial, "queued");
+					    if (QueuedLabelLands(vaddr, serial, written, size)) std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
 					    if (TraceOn()) TraceLine(fmt::format("W {:x} {}", vaddr, TraceNs()));
 					    if (interrupt) renderer.TriggerInterrupt(event_id, interrupt_context_id);
 				    });
@@ -2630,6 +2689,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 		}
 		uint64_t noted = 0;
 		std::memcpy(&noted, value, std::min<uint64_t>(size, sizeof(noted)));
+		DiagLabelCheck(vaddr, noted, static_cast<uint32_t>(size), 0, "at once");
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
@@ -2885,15 +2945,21 @@ void GuestGpu::RunUrgentCommands() {
 	}
 	if (commands.empty()) return;
 	DiagSetCurrentGuestQueue(-1);
+	const auto count = commands.size();
 	m_urgent_running = true;
-	m_urgent_batch   = static_cast<uint32_t>(commands.size());
-	for (auto& command: commands) {
+	m_urgent_batch   = static_cast<uint32_t>(count);
+	m_urgent_now     = std::move(commands);
+	// (A command that waits may run the ones behind it itself: ExecuteWhile.)
+	for (m_urgent_next = 0; m_urgent_next < m_urgent_now.size();) {
+		auto command = std::move(m_urgent_now[m_urgent_next++]);
 		command();
 	}
+	m_urgent_now.clear();
+	m_urgent_next    = 0;
 	m_urgent_running = false;
 	m_urgent_batch   = 0;
-	g_diag_pipe_urgent.fetch_add(commands.size(), std::memory_order_relaxed);
-	m_urgent_pending.fetch_sub(static_cast<uint32_t>(commands.size()), std::memory_order_release);
+	g_diag_pipe_urgent.fetch_add(count, std::memory_order_relaxed);
+	m_urgent_pending.fetch_sub(static_cast<uint32_t>(count), std::memory_order_release);
 	// A label may have reached the guest: queues blocked on a wait retry, and whoever waits for an idle GPU looks.
 	Common::LockGuard lock(m_queue_mutex);
 	m_work_available.SignalAll();
@@ -2932,6 +2998,27 @@ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::fun
 	auto&    operations = m_resolving ? m_resolved : m_operations;
 	uint32_t count      = 0;
 	while (waiting()) {
+		// The commands behind the caller's in its batch come first, in their order. They used to run after
+		// everything below - after commands that arrived LATER - and commands are not all independent: the labels of
+		// the GPU's finished work land as commands, and a label that lands after a newer one to the same address
+		// leaves the older value there. Wolverine polls such a label (a 64-bit sync counter) while it loads: the
+		// counter went backwards and the game waited for ever, GPU idle, no error (2026-12-24: 89 older labels
+		// landed after 35 newer ones behind a game fault that waited here).
+		if (m_urgent_next < m_urgent_now.size()) {
+			before_commands();
+			DiagSetCurrentGuestQueue(-1);
+			uint64_t ran = 0;
+			while (m_urgent_next < m_urgent_now.size()) {
+				auto command = std::move(m_urgent_now[m_urgent_next++]);
+				command();
+				++ran;
+			}
+			g_diag_urgent_kept_order.fetch_add(ran, std::memory_order_relaxed);
+			Common::LockGuard lock(m_queue_mutex);
+			m_work_available.SignalAll();
+			m_idle.SignalAll();
+			continue;
+		}
 		// Commands other threads sent since: they must not stand behind the caller's (other game faults would
 		// wait for as long as these operations take).
 		if (m_urgent_pending.load(std::memory_order_acquire) != m_urgent_batch) {
