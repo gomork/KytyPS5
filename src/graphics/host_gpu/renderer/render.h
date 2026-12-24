@@ -121,6 +121,22 @@ extern uint32_t    g_diag_cb_opcode;
 extern const char* g_diag_cb_op;
 void               CommandBufferNotePacket(uint32_t opcode); // [diag] a guest packet is processed
 
+// Pipelined GPU, execution thread: the operations that follow the one being executed, as far as the command
+// processor has produced them (graphicsRun.cpp). A dispatch's thread counts can be converted for the whole run of
+// dispatches it starts (RenderExecutor::RecordThreadDimsConversion).
+struct UpcomingOperation {
+	uint64_t sequence      = 0; // GpuOperation::sequence
+	bool     dispatch      = false;
+	bool     indirect      = false;
+	uint32_t mode          = 0;
+	uint64_t args_addr     = 0;
+	uint32_t group_size[3] = {};
+};
+// False: no operation n places behind the one being executed is known (yet, or the caller is not that thread).
+[[nodiscard]] bool GpuPeekOperation(uint32_t n, UpcomingOperation& out);
+// The sequence of the operation being executed (0: none, or no pipelined GPU).
+[[nodiscard]] uint64_t GpuOperationSequence();
+
 // The caller's place in the thread split by guest queue: 1 on the thread of the compute queues, 0 on
 // every other thread (commandScheduler.cpp).
 extern thread_local uint32_t g_gpu_thread_role;
@@ -371,7 +387,14 @@ private:
 	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in
 	// m_thread_dims_ring.
 	uint64_t RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
-	                                    const uint32_t (&group_size)[3]);
+	                                    const uint32_t (&group_size)[3], uint64_t args_addr = 0);
+	// Chain dispatches side by side (ChainParallel): the counts converted ahead by the first dispatch of a run,
+	// for the operations that follow it (by GpuOperation::sequence).
+	struct CountsAhead {
+		uint64_t sequence = 0, args_addr = 0, offset = 0;
+		uint32_t group_size[3] = {};
+	};
+	std::vector<CountsAhead>              m_counts_ahead;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 

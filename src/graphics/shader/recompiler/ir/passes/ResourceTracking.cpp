@@ -73,6 +73,12 @@ bool RequestRuntimeBuffer(uint64_t shader_hash, uint32_t first_use_pc) {
 	return true;
 }
 
+// (Kept with the buffer requests as a first-use pc no buffer has: it goes into RuntimeBufferKey with them.)
+constexpr uint32_t FlatByAddressPc = UINT32_MAX;
+bool RequestFlatByAddress(uint64_t shader_hash) {
+	return RequestRuntimeBuffer(shader_hash, FlatByAddressPc);
+}
+
 uint64_t RuntimeBufferKey(uint64_t shader_hash) {
 	if (g_runtime_buffer_shaders.load(std::memory_order_acquire) == 0u || RuntimeBuffersPaused()) return 0;
 	auto&           requests = RuntimeRequests();
@@ -4766,6 +4772,8 @@ private:
 	void PlanRuntimeBuffers() {
 		const auto pcs = RuntimeBufferPcs(m_program.shader_hash);
 		if (pcs.empty()) return;
+		m_info.flat_by_address = m_program.stage == ShaderType::Compute && !m_program.srt_reads.empty() &&
+		                         std::ranges::find(pcs, FlatByAddressPc) != pcs.end();
 		struct Seen {
 			bool     loads_only = true;
 			bool     supported  = true; // loads and stores of the by-address path only
@@ -4813,6 +4821,7 @@ private:
 			return true;
 		};
 		for (const auto pc: pcs) {
+			if (pc == FlatByAddressPc) continue; // (not a buffer: RequestFlatByAddress)
 			// The buffer first used at pc: the handle used there and the handles with its words.
 			const Inst* first = nullptr;
 			for (const auto& [handle, seen]: handles)

@@ -309,6 +309,12 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 	const auto& user = stage.resources->user_data;
 	for (const auto [low, high]: info.address_bases) back(flat[low], flat[high]);
 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
+	// Flat DWORDs the shader reads by address (ShaderInfo::flat_by_address): their buffers exist before the page
+	// table is prepared.
+	if (stage.module->info.bindings.flat_fill_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		for (const auto& [index, address]: stage.resources->gpu_fills)
+			if (context.IsMapped(address, sizeof(uint32_t))) (void)context.GetBufferCache().FindBuffer(address, sizeof(uint32_t));
+	}
 }
 
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
@@ -383,7 +389,9 @@ bool ComputeBatchAccesses(const ShaderComputeInputInfo& input_info, const Prepar
 	if (!ComputeBatchEnabled()) return false;
 	const auto& module  = *input_info.stage.module;
 	const auto& program = module.info;
-	if (!module.function_code.empty() || program.split_fingerprint != 0u || split_pass != 0u) return false;
+	if (program.split_fingerprint != 0u || split_pass != 0u) return false;
+	// (A linked program's accesses are its own like a plain one's: ChainParallel, part 8.)
+	if (!module.function_code.empty() && (ChainParallel() & 8u) == 0u) return false;
 	if (!program.info.images.empty() || program.info.uses_image_heap || program.info.uses_gds ||
 	    program.has_address_writes || input_info.lds_storage || bindings.shared_memory.buffer != nullptr ||
 	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -400,6 +408,35 @@ bool ComputeBatchAccesses(const ShaderComputeInputInfo& input_info, const Prepar
 	}
 	reads_anything = program.info.uses_dma;
 	return true;
+}
+
+// [diag] One line of the dispatch sequence (DiagSeq): the program, how it is issued, what keeps it out of a batch,
+// its buffers as the walk decoded them (W written, a by address) and the bounds bound for its windows.
+void DiagSeqDispatch(const char* how, const ShaderComputeInputInfo& input_info, const PreparedBindings& bindings,
+                     uint32_t split_pass, uint64_t args_addr) {
+	const auto& module  = *input_info.stage.module;
+	const auto& program = module.info;
+	std::string text;
+	if (!module.function_code.empty()) text += " linked";
+	if (program.split_fingerprint != 0u || split_pass != 0u) text += " split";
+	if (!program.info.images.empty()) text += " images";
+	if (program.info.uses_image_heap) text += " heap";
+	if (program.info.uses_gds) text += " gds";
+	if (program.has_address_writes) text += " address-writes";
+	if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) text += " shared-memory";
+	if (program.info.uses_dma) text += " dma";
+	if (args_addr != 0u) text += fmt::format(" args:{:x}", args_addr);
+	const auto& resources = *input_info.stage.resources;
+	for (size_t i = 0; i < resources.buffers.size() && i < program.info.buffers.size(); ++i) {
+		ShaderBufferResource descriptor;
+		std::memcpy(descriptor.fields, resources.buffers[i].dwords.data(), sizeof(descriptor.fields));
+		const auto& buffer = program.info.buffers[i];
+		text += fmt::format(" {}{}:{:x}+{:x}", buffer.written ? 'W' : 'R', buffer.by_address ? "a" : "", descriptor.Base48(),
+		                    descriptor.GetSize());
+	}
+	for (const auto& bound: resources.window_bounds) text += fmt::format(" bound:{:x}+{:x}", bound.begin, bound.size);
+	if (!resources.gpu_fills.empty()) text += fmt::format(" fills:{}", resources.gpu_fills.size());
+	DiagSeq("D %016llx %s%s", static_cast<unsigned long long>(program.shader_hash), how, text.c_str());
 }
 } // namespace
 
@@ -438,7 +475,7 @@ bool ThreadDimsOnCpuEnabled() {
 	return on;
 }
 struct DiagThreadDims {
-	uint64_t cpu = 0, gpu = 0, gpu_known = 0, by_fill = 0;
+	uint64_t cpu = 0, gpu = 0, gpu_known = 0, by_fill = 0, ahead = 0;
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 } g_diag_thread_dims;
 
@@ -1449,13 +1486,14 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	const bool batched = ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
 	                                          batch_accesses, batch_reads_anything);
 	g_diag_cb_op = batched ? "direct, batched" : "direct, not batchable";
+	if (DiagSeqOn()) DiagSeqDispatch(g_diag_cb_op, input_info, bindings, m_context.GetPipelineCache().SplitPass(), 0u);
 	std::optional<ComputeBatchScope> batch_scope;
 	if (batched) batch_scope.emplace();
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	if (batched) {
-		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything);
+		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything, input_info.stage.module->info.shader_hash);
 	} else if (HasStorageWrites(input_info, bindings)) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
@@ -1758,6 +1796,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	// converts them on the GPU for an indirect dispatch, which costs a second dispatch and a barrier
 	// that the first one must finish behind. Wolverine issues ~4000 such dispatches a second.
 	bool     cpu_groups = false;
+	bool     counts_ahead = false; // the counts are in the conversion ring behind a barrier already (ChainParallel)
 	uint32_t groups[3] {};
 	if (thread_dimensions) {
 		const uint32_t group_size[3] = {input_info.threads_num[0], input_info.threads_num[1],
@@ -1786,19 +1825,50 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 				bindings.shader_data[dword + 4u] = static_cast<uint32_t>(threads_address >> 32u);
 			}
 			m_diag_thread_dims_tag = cs_regs.cs_regs.data_addr;
-			g_diag_cb_op = "thread-count conversion on the GPU";
-			args_offset = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size);
+			// Converted ahead by the first dispatch of this run (ChainParallel, part 2)?
+			bool ahead = false;
+			if (const auto sequence = GpuOperationSequence(); sequence != 0u && !m_counts_ahead.empty()) {
+				for (const auto& entry: m_counts_ahead) {
+					if (entry.sequence != sequence) continue;
+					if (entry.args_addr == args_addr && std::equal(std::begin(group_size), std::end(group_size), entry.group_size)) {
+						args_offset = entry.offset;
+						ahead       = true;
+					}
+					break;
+				}
+				// (Entries of operations that are behind us were never asked for: gone with the rest of their run.)
+				std::erase_if(m_counts_ahead, [&](const auto& entry) { return entry.sequence <= sequence; });
+			}
+			if (ahead) {
+				g_diag_thread_dims.ahead++;
+				counts_ahead = true;
+				if (DiagSeqOn()) DiagSeq("t thread counts were converted ahead");
+			} else {
+				g_diag_cb_op = "thread-count conversion on the GPU";
+				args_offset  = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size, args_addr);
+				counts_ahead = (ChainParallel() & 2u) != 0u;
+				// The conversions ahead looked buffers up: this dispatch's own stand as they are (FindBuffers
+				// ran), but the counts' buffer may have been merged.
+				if (counts_ahead && dword != ShaderRecompiler::IR::PushData::NoStart) {
+					const auto [again_buffer, again_offset] =
+					    m_context.GetBufferCache().ObtainBuffer(args_addr, sizeof(vk::DispatchIndirectCommand), false);
+					const auto again = again_buffer->BufferDeviceAddress() + again_offset;
+					bindings.shader_data[dword + 3u] = static_cast<uint32_t>(again);
+					bindings.shader_data[dword + 4u] = static_cast<uint32_t>(again >> 32u);
+				}
+				(args_known ? g_diag_thread_dims.gpu_known : g_diag_thread_dims.gpu)++;
+			}
 			args_buffer = m_thread_dims_ring.get();
-			(args_known ? g_diag_thread_dims.gpu_known : g_diag_thread_dims.gpu)++;
 		}
 		if (const auto now = std::chrono::steady_clock::now(); now - g_diag_thread_dims.last > std::chrono::seconds(2)) {
 			std::fprintf(stderr, "[diag] thread-count dispatches 2s: %llu with counts read on the CPU (direct; %llu indirect "
 			             "dispatches of any kind had their counts from fills), %llu converted on the GPU (%llu of them "
-			             "readable, path off)\n",
+			             "readable, path off), %llu more had theirs converted ahead by the first of their run\n",
 			             static_cast<unsigned long long>(g_diag_thread_dims.cpu),
 			             static_cast<unsigned long long>(g_diag_thread_dims.by_fill),
 			             static_cast<unsigned long long>(g_diag_thread_dims.gpu + g_diag_thread_dims.gpu_known),
-			             static_cast<unsigned long long>(g_diag_thread_dims.gpu_known));
+			             static_cast<unsigned long long>(g_diag_thread_dims.gpu_known),
+			             static_cast<unsigned long long>(g_diag_thread_dims.ahead));
 			g_diag_thread_dims      = {};
 			g_diag_thread_dims.last = now;
 		}
@@ -1822,16 +1892,18 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 		if (overlap_module.info.info.uses_gds) OverlapNoteShared("GDS");
 		if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) OverlapNoteShared("a shared memory buffer");
 	}
-	const bool batched = cpu_groups && ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
-	                                                        batch_accesses, batch_reads_anything);
+	const bool batched = (cpu_groups || counts_ahead) &&
+	                     ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(), batch_accesses,
+	                                          batch_reads_anything);
 	g_diag_cb_op = batched ? "indirect, batched" : cpu_groups ? "indirect, not batchable" : "indirect, counts on the GPU";
+	if (DiagSeqOn()) DiagSeqDispatch(g_diag_cb_op, input_info, bindings, m_context.GetPipelineCache().SplitPass(), args_addr);
 	std::optional<ComputeBatchScope> batch_scope;
 	if (batched) batch_scope.emplace();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Handle();
 	if (batched) {
-		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything);
+		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything, input_info.stage.module->info.shader_hash);
 	} else if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
@@ -1857,8 +1929,46 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 
 
 uint64_t RenderExecutor::RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
-                                                    const uint32_t (&group_size)[3]) {
+                                                    const uint32_t (&group_size)[3], uint64_t args_addr) {
 	const DiagGpuScope gpu_scope(m_context.GetCommandScheduler(), "thread-count conversion");
+	// ChainParallel, part 2: the dispatches that follow this one with nothing but dispatches between (no guest
+	// sync, no label, no draw) and GPU-held thread counts have theirs converted here too, between the same two
+	// barriers. The guest issues such a run without waiting for anything in it, so no count of it depends on a
+	// dispatch of it (on the console the command processor reads the counts while earlier dispatches still run).
+	struct Ahead {
+		uint64_t sequence, args_addr, threads_address;
+		uint32_t group_size[3];
+	};
+	thread_local std::vector<Ahead> ahead;
+	ahead.clear();
+	if (args_addr != 0u && (ChainParallel() & 2u) != 0u && GpuOperationSequence() != 0u) {
+		auto&             cache = m_context.GetBufferCache();
+		UpcomingOperation next;
+		for (uint32_t n = 0; n < 512u && ahead.size() < 256u && GpuPeekOperation(n, next) && next.dispatch; ++n) {
+			if (!next.indirect || (next.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) == 0u) continue;
+			if (next.args_addr == 0u || (next.args_addr & 3u) != 0u ||
+			    !m_context.IsMapped(next.args_addr, sizeof(vk::DispatchIndirectCommand))) continue;
+			// Only counts the GPU wrote, in a buffer the cache has (no lookup here creates or merges one). The others
+			// are looked at when their dispatch executes: the CPU may read them, or the game is still writing them.
+			constexpr uint64_t CountsSize = sizeof(vk::DispatchIndirectCommand);
+			if (!cache.HasGpuDirtyBytes(next.args_addr, CountsSize) || cache.IsHot(next.args_addr, CountsSize) ||
+			    !cache.IsRegionRegistered(next.args_addr, CountsSize))
+				continue;
+			ahead.push_back({next.sequence, next.args_addr, 0u, {next.group_size[0], next.group_size[1], next.group_size[2]}});
+		}
+		// The buffers first (a lookup can merge cache buffers), then their addresses.
+		for (const auto& entry: ahead) (void)cache.ObtainBuffer(entry.args_addr, sizeof(vk::DispatchIndirectCommand), false);
+		for (auto& entry: ahead) {
+			const auto [counts_buffer, counts_offset] = cache.ObtainBuffer(entry.args_addr, sizeof(vk::DispatchIndirectCommand), false);
+			entry.threads_address = counts_buffer->BufferDeviceAddress() + counts_offset;
+		}
+		if (!ahead.empty()) {
+			const auto [own_buffer, own_offset] = cache.ObtainBuffer(args_addr, sizeof(vk::DispatchIndirectCommand), false);
+			threads_address = own_buffer->BufferDeviceAddress() + own_offset;
+			command         = m_context.GetCommandScheduler().Current().Handle(); // (a merge records copies: the handle again)
+		}
+	}
+	if (DiagSeqOn()) DiagSeq("T thread counts converted on the GPU (barrier, helper dispatch, barrier), %zu more ahead", ahead.size());
 	constexpr uint64_t Slot  = 16u; // VkDispatchIndirectCommand, padded
 	constexpr uint32_t Slots = 4096u;
 	auto&              graphics = m_context.GetGraphics();
@@ -1924,6 +2034,17 @@ uint64_t RenderExecutor::RecordThreadDimsConversion(CommandRecorder command, uin
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_thread_dims_pipeline);
 	command.pushConstants(m_thread_dims_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
 	command.dispatch(1, 1, 1);
+	for (const auto& entry: ahead) {
+		// (Each writes a slot of its own: no barrier between them.)
+		const uint64_t slot = Slot * (m_thread_dims_next++ % Slots);
+		parameters.threads  = entry.threads_address;
+		parameters.groups   = m_thread_dims_ring->BufferDeviceAddress() + slot;
+		std::copy(std::begin(entry.group_size), std::end(entry.group_size), parameters.size);
+		command.pushConstants(m_thread_dims_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
+		command.dispatch(1, 1, 1);
+		if (m_counts_ahead.size() >= 1024u) m_counts_ahead.erase(m_counts_ahead.begin());
+		m_counts_ahead.push_back({entry.sequence, entry.args_addr, slot, {entry.group_size[0], entry.group_size[1], entry.group_size[2]}});
+	}
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead;

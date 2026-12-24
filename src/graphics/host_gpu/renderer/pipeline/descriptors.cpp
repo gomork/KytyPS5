@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -1327,8 +1328,48 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
-		m_context.GetBufferCache().CopyGpuDwords(snapshot.gpu_fills, prepared.flattened_srt.buffer,
-		                                         prepared.flattened_srt.offset);
+		// Flat DWORDs the walker left to the GPU. A program made for it reads them by address itself (ShaderInfo::
+		// flat_by_address; ChainParallel, part 1): it gets the addresses. Otherwise they are copied into the
+		// uploaded table here, between two barriers - and a compute program that keeps needing that is asked for
+		// in the other form.
+		bool       by_address = false;
+		const auto fill       = layout.flat_fill_dword;
+		const bool wanted     = (ChainParallel() & 1u) != 0u;
+		if (fill != ShaderRecompiler::IR::PushData::NoStart) {
+			std::fill_n(prepared.shader_data.begin() + fill, 2u * layout.flat_fill_slots, 0u);
+			// (A slot past the table has no scalar read left in the program: nothing reads its DWORD.)
+			by_address = wanted;
+			{
+				// [diag] Once per program: the table and the slots of this dispatch's fills.
+				thread_local std::unordered_set<uint64_t> shown;
+				if (shown.size() < 64u && shown.insert(program.shader_hash).second) {
+					std::string slots;
+					for (const auto& entry: snapshot.gpu_fills) slots += fmt::format(" {}", entry.first);
+					std::fprintf(stderr, "[chainpar] shader 0x%016llx reads by address: table of %u slots at dword %u, fills at slots%s\n",
+					             static_cast<unsigned long long>(program.shader_hash), layout.flat_fill_slots, fill, slots.c_str());
+				}
+			}
+			if (by_address) {
+				for (const auto& [index, address]: snapshot.gpu_fills) {
+					if (index >= layout.flat_fill_slots) continue;
+					// (As the copy: a DWORD outside mapped memory keeps the value the walk had.)
+					if (!m_context.IsMapped(address, sizeof(uint32_t))) continue;
+					prepared.shader_data[fill + 2u * index]      = static_cast<uint32_t>(address);
+					prepared.shader_data[fill + 2u * index + 1u] = static_cast<uint32_t>(address >> 32u);
+				}
+			}
+		} else if (wanted && !snapshot.gpu_fills.empty() && program.stage == ShaderType::Compute) {
+			thread_local std::unordered_map<uint64_t, uint32_t> seen;
+			if (seen.size() > 4096u) seen.clear();
+			if (++seen[program.shader_hash] == 64u && ShaderRecompiler::IR::RequestFlatByAddress(program.shader_hash)) {
+				std::fprintf(stderr, "[chainpar] shader 0x%016llx: its flat DWORDs left to the GPU are read by address from now on\n",
+				             static_cast<unsigned long long>(program.shader_hash));
+			}
+		}
+		if (!by_address) {
+			m_context.GetBufferCache().CopyGpuDwords(snapshot.gpu_fills, prepared.flattened_srt.buffer,
+			                                         prepared.flattened_srt.offset);
+		}
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
 		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);

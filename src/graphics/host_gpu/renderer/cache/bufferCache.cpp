@@ -838,6 +838,7 @@ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> f
 	}
 	if (copies.empty() && readbacks.empty()) return;
 	const DiagGpuScope gpu_scope(m_scheduler, "walker dword fills");
+	if (DiagSeqOn()) DiagSeq("F fill copies: %zu flat dwords, %zu read back (barrier, copies, barrier)", copies.size(), readbacks.size());
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto        native = command.Handle();

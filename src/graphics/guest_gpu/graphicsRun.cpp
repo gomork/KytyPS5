@@ -45,6 +45,8 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+static thread_local bool          t_pipeline_execution = false; // the execution thread of a pipelined GPU
+static thread_local uint64_t      t_operation_sequence = 0;     // of the operation it is executing
 // Staged pipeline: set on the command processor thread of a pipelined GPU (it does not own the renderer).
 static thread_local GuestGpu*     g_cp_gpu            = nullptr;
 static void DiagSetCurrentGuestQueue(int queue); // [diag] defined with g_diag_current_queue below
@@ -638,6 +640,7 @@ void CommandProcessor::NoteGuestWrite(uint64_t sequence, uint64_t address, uint6
 
 void CommandProcessor::Execute(GpuOperation& operation) {
 	EXIT_IF(operation.processor != this);
+	t_operation_sequence = operation.sequence;
 	if (m_pipeline != nullptr) {
 		DiagSetCurrentGuestQueue(static_cast<int>(QueueIndex()));
 		if (operation.end_draw_window) m_renderer.GetBufferCache().EndDrawWindow();
@@ -2627,6 +2630,7 @@ void CommandProcessor::ExecuteTriggerEvent(uint32_t event_type, uint32_t event_i
 		// CsPartialFlush: what follows sees what the compute dispatches before it wrote. They are
 		// batched without barriers (ComputeBatchDispatch), so this is where the guest's sync lands.
 		case 0x00000007:
+			if (DiagSeqOn()) DiagSeq("G guest CS_PARTIAL_FLUSH (batch %s)", ComputeBatchPending() ? "open" : "not open");
 			if (ComputeBatchPending() && GetScheduler().Active()) {
 				const ComputeBatchScope scope; // taking the handle must not close the batch
 				ComputeBatchSync(GetScheduler().Current().Handle());
@@ -2807,6 +2811,32 @@ void GuestGpu::RunUrgentCommands() {
 	m_idle.SignalAll();
 }
 
+bool GuestGpu::PeekOperation(uint32_t n, UpcomingOperation& out) {
+	const auto* const next = (m_resolving ? m_resolved : m_operations).PeekAt(n);
+	if (next == nullptr) return false;
+	out          = {};
+	out.sequence = next->sequence;
+	if (next->kind != GpuOperationKind::DispatchDirect && next->kind != GpuOperationKind::DispatchIndirect) return true;
+	if (next->state.shaders == nullptr) return true;
+	out.dispatch  = true;
+	out.indirect  = next->kind == GpuOperationKind::DispatchIndirect;
+	out.mode      = next->dispatch.mode;
+	out.args_addr = next->dispatch.args_addr;
+	const auto& regs  = next->state.shaders->GetCs().cs_regs;
+	out.group_size[0] = regs.num_thread_x;
+	out.group_size[1] = regs.num_thread_y;
+	out.group_size[2] = regs.num_thread_z;
+	return true;
+}
+
+bool GpuPeekOperation(uint32_t n, UpcomingOperation& out) {
+	return t_pipeline_execution && g_gpu_state != nullptr && g_gpu_state->PeekOperation(n, out);
+}
+
+uint64_t GpuOperationSequence() {
+	return t_pipeline_execution ? t_operation_sequence : 0u;
+}
+
 void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::function<void()>& before_commands) {
 	EXIT_IF(!m_urgent_running || m_executing_nested);
 	m_executing_nested = true;
@@ -2861,7 +2891,8 @@ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::fun
 // processor thread emitted them. Commands other threads send run before its next operation.
 void GuestGpu::ExecutionThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuExecute");
-	g_gpu_state = this;
+	g_gpu_state          = this;
+	t_pipeline_execution = true;
 	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
 	DiagMarkGpuThread();
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {

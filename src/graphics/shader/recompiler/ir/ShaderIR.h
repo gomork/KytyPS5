@@ -575,6 +575,10 @@ struct Bindings {
 	// Write-tracking bitmap address, then per buffer binding the guest address of its first byte
 	// (0 = untracked), each 2 dwords.
 	uint32_t write_track_dword     = PushData::NoStart;
+	// Flat DWORDs read by address (ShaderInfo::flat_by_address): per flat slot of a scalar read the guest address
+	// the shader reads its value at, 2 dwords each (0 = the flat table holds the value).
+	uint32_t flat_fill_dword       = PushData::NoStart;
+	uint32_t flat_fill_slots       = 0;
 	uint32_t memory_offset_dword = 0;
 
 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
@@ -632,6 +636,9 @@ struct ShaderInfo {
 	bool                            uses_image_heap               = false;
 	bool                            uses_device_address           = false;
 	bool                            uses_dispatch_threads         = false;
+	// Compute, on request (RequestFlatByAddress): a scalar read of the flat table (ReadConst) reads guest memory by
+	// address instead when the host names one - a value the walker left to the GPU needs no copy into the table.
+	bool                            flat_by_address               = false;
 	bool                            bvh                           = false;
 	bool                            bvh8                          = false;
 	bool                            bvh_stack                     = false;

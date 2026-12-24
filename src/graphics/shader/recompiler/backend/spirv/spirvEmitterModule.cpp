@@ -266,6 +266,18 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 5u;
 	}
+	if (info.flat_by_address) {
+		// Per flat slot of a scalar read: the guest address the shader reads the value at (0: the table has it).
+		bindings.flat_fill_dword = bindings.memory_offset_dword;
+		for (const auto* block: state.program.blocks) {
+			for (const auto& inst: *block) {
+				if (inst.GetOpcode() != IR::ValueOpcode::ReadConst) continue;
+				if (const auto slot = inst.Arg(1).Resolve(); slot.IsImmediate() && slot.U32() < 4096u)
+					bindings.flat_fill_slots = std::max(bindings.flat_fill_slots, slot.U32() + 1u);
+			}
+		}
+		bindings.memory_offset_dword += 2u * bindings.flat_fill_slots;
+	}
 	if (info.ray_query) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;

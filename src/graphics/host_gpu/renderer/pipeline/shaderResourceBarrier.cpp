@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <bit>
 #include <deque>
@@ -19,9 +20,11 @@
 #include <unordered_map>
 
 #include <fmt/format.h>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -205,8 +208,14 @@ uint64_t OtherRecorderOpenFirst(); // the oldest tick the other recorder's open 
 void     RecorderConflict(const char* why);
 void     RecorderSideBySide(bool other_open); // [diag]
 
+static void* g_diag_close_caller = nullptr; // [diag] who took the handle that closed a batch
+
 void CommandBufferHook(CommandRecorder buffer) {
-	if (RecorderBatchCloseDue()) ComputeBatchClose(buffer);
+	if (RecorderBatchCloseDue()) {
+		g_diag_close_caller = _ReturnAddress();
+		ComputeBatchClose(buffer);
+		g_diag_close_caller = nullptr;
+	}
 	if (RecorderPlainWatch()) {
 		if (CbNow().plain) {
 			CbNow().first_opcode = g_diag_cb_opcode;
@@ -701,6 +710,7 @@ void OverlapSizing(uint64_t tick, uint64_t done) {
 }
 
 void CommandBufferBegin(uint64_t tick) {
+	if (DiagSeqOn()) DiagSeq("B a new command buffer (tick %llu)", static_cast<unsigned long long>(tick));
 	OvNow()                = {};
 	OvNow().tick           = tick;
 	CbNow().plain          = true;
@@ -842,9 +852,13 @@ struct ComputeBatch {
 	bool in_scope       = false; // a dispatch of the batch is being recorded
 	bool reads_anything = false; // a dispatch of the batch can read memory outside its buffers
 	bool has_writes     = false;
+	// ChainParallel, same-program runs: the program all dispatches since the last barrier are of (0: several),
+	// and whether there was none yet; untracked: such a run recorded more ranges than the lists take.
+	uint64_t run_program = 0;
+	bool     run_fresh   = true, untracked = false;
 	std::vector<std::pair<uint64_t, uint64_t>> written, read; // [begin, end)
 	// [diag] per 2 s
-	uint64_t dispatches = 0, started = 0, conflicts = 0, overflows = 0, guest_syncs = 0, closes = 0;
+	uint64_t dispatches = 0, started = 0, conflicts = 0, overflows = 0, guest_syncs = 0, closes = 0, same_run = 0;
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 } g_batch_by[2]; // per recorder
 ComputeBatch& BatchNow() { return g_batch_by[g_gpu_recorder]; }
@@ -870,8 +884,66 @@ void ClearRanges() {
 	BatchNow().read.clear();
 	BatchNow().reads_anything = false;
 	BatchNow().has_writes     = false;
+	BatchNow().run_program    = 0;
+	BatchNow().run_fresh      = true;
+	BatchNow().untracked      = false;
 }
 } // namespace
+
+namespace {
+std::FILE* g_seq_file  = nullptr;
+int        g_seq_state = 0; // 0: not asked for yet, 1: tracing, 2: done
+uint32_t   g_seq_left  = 0;
+std::mutex g_seq_mutex;
+} // namespace
+
+bool DiagSeqOn() {
+	if (g_seq_state == 1) return true;
+	static int64_t checked = 0;
+	static int     index   = 0;
+	const auto     now     = Common::CoarseNowNs();
+	if (now - checked < 1'000'000'000ll) return false;
+	checked           = now;
+	const bool wanted = std::filesystem::exists("C:/Dev/kyty_dispatch_seq_on");
+	const std::lock_guard lock(g_seq_mutex);
+	if (g_seq_state == 2 && !wanted) g_seq_state = 0; // (the switch removed and set again: another trace)
+	if (g_seq_state != 0 || !wanted) return g_seq_state == 1;
+	g_seq_file = std::fopen(fmt::format("C:/Dev/kyty_dispatch_seq{}.txt", index++).c_str(), "w");
+	g_seq_left = 60000u;
+	g_seq_state = g_seq_file != nullptr ? 1 : 2;
+	return g_seq_state == 1;
+}
+
+void DiagSeq(const char* format, ...) {
+	const std::lock_guard lock(g_seq_mutex);
+	if (g_seq_state != 1) return;
+	std::fprintf(g_seq_file, "q%d r%u ", DiagCurrentGuestQueue(), static_cast<unsigned>(g_gpu_recorder));
+	va_list args;
+	va_start(args, format);
+	std::vfprintf(g_seq_file, format, args);
+	va_end(args);
+	std::fputc('\n', g_seq_file);
+	if (--g_seq_left == 0u) {
+		std::fclose(g_seq_file);
+		g_seq_file  = nullptr;
+		g_seq_state = 2;
+		std::fprintf(stderr, "[diag] dispatch sequence written (C:/Dev/kyty_dispatch_seq<n>.txt)\n");
+	}
+}
+
+uint32_t ChainParallel() {
+	static const uint32_t mask = [] {
+		const char* value = std::getenv("KYTY_CHAINPAR");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 15u;
+	}();
+	static std::atomic<int64_t>  checked {0};
+	static std::atomic<uint32_t> on {0};
+	if (const auto now = Common::CoarseNowNs(); now - checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
+		checked.store(now, std::memory_order_relaxed);
+		on.store(std::filesystem::exists("C:/Dev/kyty_chainpar_on") ? mask : 0u, std::memory_order_relaxed);
+	}
+	return on.load(std::memory_order_relaxed);
+}
 
 bool ComputeBatchEnabled() {
 	static int64_t checked = 0;
@@ -893,6 +965,13 @@ void ComputeBatchClose(CommandRecorder vk_buffer) {
 	BatchNow().pending = false;
 	ClearRanges();
 	BatchNow().closes++;
+	if (DiagSeqOn()) {
+		static std::unordered_map<void*, std::string> names; // (a symbol lookup per event is slow)
+		auto [name, inserted] = names.try_emplace(g_diag_close_caller);
+		if (inserted) name->second = g_diag_close_caller != nullptr ? DiagSymbolName(g_diag_close_caller).substr(0, 90) : "(not a handle)";
+		DiagSeq("C batch closed by: opcode %02x %s, from %s", g_diag_cb_opcode, g_diag_cb_op != nullptr ? g_diag_cb_op : "",
+		        name->second.c_str());
+	}
 	// The barrier every dispatch used to end with.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eDrawIndirect);
 }
@@ -902,23 +981,36 @@ void ComputeBatchSync(CommandRecorder vk_buffer) {
 	ComputeSyncBarrier(vk_buffer);
 	ClearRanges();
 	BatchNow().guest_syncs++;
+	if (DiagSeqOn()) DiagSeq("S barrier at the guest's sync");
 }
 
-void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything) {
+void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything,
+                          uint64_t program) {
 	auto& b          = BatchNow();
-	bool  has_writes = false;
+	bool  has_writes = false, same_run = false;
 	for (const auto& access: accesses) has_writes |= access.written;
 	if (!b.pending) {
 		// The first of a batch comes after whatever was recorded before, as every writer used to.
 		if (has_writes) ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		b.pending = true;
 		b.started++;
+		ClearRanges();
+	} else if ((ChainParallel() & 4u) != 0u && program != 0u && !b.run_fresh && b.run_program == program) {
+		// Another dispatch of the run's program: no barrier (see ChainParallel).
+		same_run = true;
+		b.same_run++;
 	} else {
-		bool conflict = (reads_anything && b.has_writes) || (has_writes && b.reads_anything);
+		bool conflict = b.untracked || (reads_anything && b.has_writes) || (has_writes && b.reads_anything);
+		if (conflict && DiagSeqOn())
+			DiagSeq("X conflict: %s", reads_anything && b.has_writes ? "it reads anywhere, the batch wrote" : "it writes, the batch reads anywhere");
 		for (size_t i = 0; i < accesses.size() && !conflict; ++i) {
 			const auto begin = accesses[i].address;
 			const auto end   = begin + accesses[i].size;
 			conflict = Overlaps(b.written, begin, end) || (accesses[i].written && Overlaps(b.read, begin, end));
+			if (conflict && DiagSeqOn())
+				DiagSeq("X conflict: its %s of 0x%llx+0x%llx overlaps what the batch %s", accesses[i].written ? "write" : "read",
+				        static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin),
+				        Overlaps(b.written, begin, end) ? "wrote" : "read");
 		}
 		const bool overflow = b.written.size() + b.read.size() + accesses.size() > ComputeBatch::MaxRanges;
 		if (conflict || overflow) {
@@ -927,8 +1019,14 @@ void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAcce
 			(conflict ? b.conflicts : b.overflows)++;
 		}
 	}
-	for (const auto& access: accesses)
-		(access.written ? b.written : b.read).emplace_back(access.address, access.address + access.size);
+	if (same_run && b.written.size() + b.read.size() + accesses.size() > ComputeBatch::MaxRanges) {
+		b.untracked = true; // (the next dispatch of another program gets its barrier)
+	} else {
+		for (const auto& access: accesses)
+			(access.written ? b.written : b.read).emplace_back(access.address, access.address + access.size);
+	}
+	b.run_program = b.run_fresh || b.run_program == program ? program : 0u;
+	b.run_fresh   = false;
 	b.has_writes |= has_writes;
 	b.reads_anything |= reads_anything;
 	b.dispatches++;
@@ -942,11 +1040,13 @@ void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAcce
 	}
 	if (const auto now = std::chrono::steady_clock::now(); now - b.last > std::chrono::seconds(2)) {
 		std::fprintf(stderr, "[diag] compute batches 2s: %llu dispatches in %llu batches; barriers inside: %llu for a range "
-		             "conflict, %llu for too many ranges, %llu at guest syncs; %llu closed by other work\n",
+		             "conflict, %llu for too many ranges, %llu at guest syncs; %llu closed by other work; %llu joined a run of "
+		             "their own program without a check\n",
 		             static_cast<unsigned long long>(b.dispatches), static_cast<unsigned long long>(b.started),
 		             static_cast<unsigned long long>(b.conflicts), static_cast<unsigned long long>(b.overflows),
-		             static_cast<unsigned long long>(b.guest_syncs), static_cast<unsigned long long>(b.closes));
-		b.dispatches = b.started = b.conflicts = b.overflows = b.guest_syncs = b.closes = 0;
+		             static_cast<unsigned long long>(b.guest_syncs), static_cast<unsigned long long>(b.closes),
+		             static_cast<unsigned long long>(b.same_run));
+		b.dispatches = b.started = b.conflicts = b.overflows = b.guest_syncs = b.closes = b.same_run = 0;
 		b.last = now;
 	}
 }

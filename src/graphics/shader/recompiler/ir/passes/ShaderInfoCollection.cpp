@@ -610,6 +610,9 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	info.uses_flattened_srt |= std::ranges::any_of(info.buffers, uses_mapping) ||
 	                           std::ranges::any_of(info.images, uses_mapping) ||
 	                           std::ranges::any_of(info.samplers, uses_mapping);
+	// Flat DWORDs by address (RequestFlatByAddress): the reads go through the page table.
+	info.flat_by_address = info.flat_by_address && info.uses_flattened_srt && program.stage == ShaderType::Compute;
+	info.uses_dma |= info.flat_by_address;
 	// The sampler heap is a binding of the image heap's set.
 	info.uses_image_heap = std::ranges::any_of(info.images, &ImageResource::heap) ||
 	                       std::ranges::any_of(info.samplers, &SamplerResource::heap);

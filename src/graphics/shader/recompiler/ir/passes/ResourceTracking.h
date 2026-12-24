@@ -35,6 +35,11 @@ private:
 // shader with requests is another program to the pipeline cache (RuntimeBufferKey goes into its key).
 // True if the request is new.
 bool RequestRuntimeBuffer(uint64_t shader_hash, uint32_t first_use_pc);
+// Flat DWORDs by address: the walker leaves a load that only fills flat slots to the GPU, and the renderer copied
+// the DWORD into the uploaded table in front of the dispatch (a copy between two barriers: the GPU ran such
+// dispatches one at a time). On request the shader reads the DWORD by address itself (ShaderInfo::flat_by_address).
+// A request like RequestRuntimeBuffer's (another program to the pipeline cache). True if the request is new.
+bool RequestFlatByAddress(uint64_t shader_hash);
 // 0 without requests for the shader, else a value that changes with every new request.
 [[nodiscard]] uint64_t RuntimeBufferKey(uint64_t shader_hash);
 

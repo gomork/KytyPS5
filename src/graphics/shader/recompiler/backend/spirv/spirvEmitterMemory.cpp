@@ -1789,7 +1789,17 @@ uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
 	                          state.flattened_srt_variable, ConstantU32(state, 0),
 	                          ctx.Arg(inst, 1));
-	return EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
+	const auto flat = EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
+	// Flat DWORDs by address (ShaderInfo::flat_by_address): where the host names the guest address of the value
+	// (a load the walker left to the GPU), the shader reads it there, through the page table.
+	const auto& bindings = state.program.bindings;
+	const auto  slot     = inst.Arg(1).Resolve();
+	if (bindings.flat_fill_dword == IR::PushData::NoStart || !slot.IsImmediate() || slot.U32() >= bindings.flat_fill_slots)
+		return flat;
+	const auto address = PackU64(state, EmitShaderDataDwordLoad(state, bindings.flat_fill_dword + 2u * slot.U32()),
+	                             EmitShaderDataDwordLoad(state, bindings.flat_fill_dword + 2u * slot.U32() + 1u));
+	const auto by_address = Binary(state, spv::OpINotEqual, TypeBool(state), address, ConstantU64(state, 0u));
+	return EmitValueOrDefaultIfCondition(state, by_address, TypeU32(state), flat, [&] { return LoadBdaDword(ctx, address); });
 }
 
 void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {

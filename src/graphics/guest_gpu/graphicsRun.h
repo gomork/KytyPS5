@@ -23,6 +23,7 @@
 namespace Libs::Graphics {
 
 class RenderContext;
+struct UpcomingOperation; // render.h
 
 class GuestGpu final {
 public:
@@ -117,6 +118,8 @@ public:
 	// Pipelined, execution thread: a command from another thread (a game fault) that has to wait for the GPU can
 	// have the following operations executed meanwhile. Only between two operations, and not nested.
 	[[nodiscard]] bool CanExecuteWhileWaiting() const noexcept { return m_urgent_running && !m_executing_nested; }
+	// Execution thread: the operation n places behind the one being executed (GpuPeekOperation).
+	[[nodiscard]] bool PeekOperation(uint32_t n, UpcomingOperation& out);
 	// Executes operations while waiting() holds and operations are queued. Commands that other threads send
 	// meanwhile run between the operations, after before_commands() (the caller's own command is still in
 	// progress: what it must have done before a later command runs, it does there).

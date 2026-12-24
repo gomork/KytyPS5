@@ -40,11 +40,32 @@ struct ComputeAccess {
 	uint64_t size    = 0;
 	bool     written = false;
 };
+// [diag] Dispatch sequence: with the file C:/Dev/kyty_dispatch_seq_on the next 60000 events of the compute
+// dispatch stream go to C:/Dev/kyty_dispatch_seq<n>.txt (n counts the traces of the run; remove the file and set it
+// again for another): what the guest issues in which order, where it syncs, and which of our own recordings (fills,
+// count conversions, barriers) stand between two dispatches.
+[[nodiscard]] bool DiagSeqOn();
+void               DiagSeq(const char* format, ...);
+// Chain dispatches side by side (OPT-IN: the file C:/Dev/kyty_chainpar_on, polled). Wolverine issues each
+// shader of its per-object chain for all objects in a row, with its own sync only between the runs (trace of
+// 2026-12-24), so a run could execute side by side; what kept every dispatch apart was ours. The parts (bits;
+// [diag] KYTY_CHAINPAR=<mask> takes a subset):
+//  1  flat DWORDs the walker left to the GPU are read by address in the shader (ShaderInfo::flat_by_address)
+//     instead of copied into the uploaded table between two barriers;
+//  2  GPU-held thread counts are converted for the whole run of dispatches at its first one (the operations
+//     that follow are known: GpuPeekOperation), with one barrier, and such dispatches join a batch;
+//  4  consecutive dispatches of ONE program do not conflict with each other in a batch: the guest issues them
+//     without a sync between, on the console they run side by side;
+//  8  linked programs (function code) join batches like plain ones.
+// Nothing is reordered: only barriers go.
+[[nodiscard]] uint32_t ChainParallel();
 [[nodiscard]] bool ComputeBatchEnabled();
 [[nodiscard]] bool ComputeBatchPending();
 // Records the dispatch about to be issued: the barrier it needs, then its accesses.
 // reads_anything: it can read memory outside its buffers (device-address loads).
-void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything);
+// program: its shader hash (0: none), for ChainParallel's same-program runs.
+void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything,
+                          uint64_t program = 0);
 // A guest compute sync point: what follows must see what the batch wrote.
 void ComputeBatchSync(CommandRecorder vk_buffer);
 // While alive, CommandBuffer::Handle() leaves the batch open (a dispatch of it is being recorded).
