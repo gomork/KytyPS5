@@ -840,6 +840,16 @@ bool GpuBytesPending(uint64_t vaddr, uint64_t size) {
 	       GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
 }
 
+void TakeGpuDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out) {
+	if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) return;
+	GetGpuResources().GetBufferCache().TakeDwordReadbacks(out);
+}
+
+void TakeGpuWindowDrops(std::vector<uint32_t>& slots) {
+	if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) return;
+	GetGpuResources().GetBufferCache().TakeWindowDrops(slots);
+}
+
 void* FindContiguousBacking(uint64_t vaddr, uint64_t size) {
 	return g_guest_address_space != nullptr ? g_guest_address_space->ContiguousBacking(vaddr, size) : nullptr;
 }

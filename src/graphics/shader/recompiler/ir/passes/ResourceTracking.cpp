@@ -4799,8 +4799,10 @@ private:
 				                    memory.SupportsIndirectBufferLoad(op);
 				const bool store  = access == BufferAccess::Write && memory.kind == ResourceKind::Buffer &&
 				                    memory.SupportsIndirectBufferStore(op);
+				const bool atomic = access == BufferAccess::Atomic && memory.kind == ResourceKind::Buffer &&
+				                    memory.SupportsIndirectBufferAtomic(op);
 				seen.loads_only = seen.loads_only && direct && load;
-				seen.supported  = seen.supported && direct && (load || store);
+				seen.supported  = seen.supported && direct && (load || store || atomic);
 				seen.first_pc = std::min(seen.first_pc, flags.pc);
 				seen.loads++;
 			}

@@ -42,6 +42,13 @@ struct ResourceSnapshot {
 	// GPU-written and only the shader uses them, so the renderer copies them on the GPU into the
 	// uploaded flat buffer instead of the host waiting for the GPU to read them.
 	std::vector<std::pair<uint32_t, uint64_t>> gpu_fills;
+	// Buffers written by address whose V# was formed without waiting for the GPU: the range the renderer binds
+	// and holds the shader to instead of the V#'s own (descriptor source, first byte, bytes; whole pages).
+	struct WindowBound {
+		uint32_t source = 0;
+		uint64_t begin = 0, size = 0;
+	};
+	std::vector<WindowBound> window_bounds;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

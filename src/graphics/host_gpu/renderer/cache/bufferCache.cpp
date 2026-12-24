@@ -316,6 +316,9 @@ struct DiagDownloads {
 	uint64_t fault_exact = 0, fault_page_only = 0; // read fault byte inside an exact GPU-written range, or only its page
 	std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> fault_programs; // marker of the faulting page -> exact, page only
 	uint64_t copied = 0, changed = 0; // bytes downloaded, and how many differed from guest memory
+	// What one download asks of the GPU: copy commands, their regions and bytes; the regions by size class.
+	uint64_t copy_calls = 0, copy_regions = 0, copy_bytes = 0, copy_most = 0;
+	std::array<uint64_t, 5> copy_region_sizes {}; // < 64 B, < 4 KB, < 64 KB, < 1 MB, larger
 	uint64_t side = 0;
 	double   side_ms = 0;
 	struct ByProgram { uint64_t pages = 0, changed = 0, binding = 0, bindings = 0; uint64_t last_vaddr = 0; };
@@ -362,9 +365,9 @@ void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq);
 uint64_t NewestWriteSeq(uint64_t begin, uint64_t end);
 std::vector<LargeMark> g_large_marks;
 uint64_t               g_large_evicted_tick = 0; // newest tick of a dropped mark: applies anywhere
-// The same for the write sequence of a dropped mark: without it a background readback recorded before a write
-// whose mark was dropped since could publish over that write (NewestWriteSeq did not see it). Latent while
-// only a handful of ranges are over 1 MB; many of them push each other out of the list.
+// The same for the write sequence of a dropped mark. Without it a background readback recorded before a write
+// whose mark was dropped since could publish over that write (many ranges over 1 MB - the bounds of buffers
+// written by address, 2026-12-23 - push each other out of the list: garbage V#s in the next shader's walk).
 uint64_t               g_large_evicted_seq = 0;
 
 void NoteLargeMark(uint64_t begin, uint64_t end, uint64_t tick) {
@@ -374,7 +377,7 @@ void NoteLargeMark(uint64_t begin, uint64_t end, uint64_t tick) {
 			return;
 		}
 	}
-	if (g_large_marks.size() >= 256u) {
+	if (g_large_marks.size() >= 2048u) {
 		auto oldest = std::ranges::min_element(g_large_marks, {}, &LargeMark::tick);
 		g_large_evicted_tick = std::max(g_large_evicted_tick, oldest->tick);
 		g_large_evicted_seq  = std::max(g_large_evicted_seq, oldest->seq);
@@ -391,6 +394,40 @@ uint64_t NewestLargeMark(uint64_t begin, uint64_t end) {
 		if (mark.begin < end && begin < mark.end) newest = std::max(newest, mark.tick);
 	}
 	return newest;
+}
+
+// [diag] The last events of the cache's GPU-written bookkeeping, for DiagStalePage: 'W' written binding (extra 1 =
+// tracked), 'S' download recorded and ranges subtracted (extra = which place), 'R' label readback recorded,
+// 'P' label readback published, 'K' label readback skipped as older than a write, 'U' unmarked (extra = path).
+struct DiagEvent {
+	char     type = 0;
+	uint32_t extra = 0;
+	uint64_t begin = 0, end = 0, tick = 0;
+};
+constexpr size_t       DiagEventCount = size_t {1} << 18u;
+std::vector<DiagEvent> g_diag_events(DiagEventCount);
+uint64_t               g_diag_event_next = 0;
+inline void DiagEventNote(char type, uint64_t begin, uint64_t end, uint64_t tick, uint32_t extra = 0) {
+	g_diag_events[g_diag_event_next++ % DiagEventCount] = {type, extra, begin, end, tick};
+}
+
+// [diag] Which path last took the GPU-written mark off a page (and at which tick): 1, 2 SettleDownloaded (whole
+// window, gaps), 3 TryFastReadFault, 4 shared granule, 5 PublishReadback, 6 ReadMemory, 7 garbage collector.
+struct DiagUnmark {
+	uint32_t reason = 0;
+	uint64_t tick = 0, count = 0;
+};
+std::unordered_map<uint64_t, DiagUnmark> g_diag_unmarks;
+void DiagNoteUnmark(uint64_t vaddr, uint64_t size, uint32_t reason, uint64_t tick) {
+	if (size == 0u) return;
+	DiagEventNote('U', vaddr, vaddr + size, tick, reason);
+	if (g_diag_unmarks.size() > (size_t {1} << 20u)) g_diag_unmarks.clear();
+	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; ++page) {
+		auto& entry  = g_diag_unmarks[page];
+		entry.reason = reason;
+		entry.tick   = tick;
+		entry.count++;
+	}
 }
 
 bool WriteTrackOff() {
@@ -468,6 +505,66 @@ void BufferCache::DiagDescribe(uint64_t vaddr, uint64_t size) {
 	             m_gpu_modified_ranges.Intersects(vaddr, size), m_tracked_ranges.Intersects(vaddr, size), bit,
 	             found != g_diag_page_tick.end() ? (long long)found->second : -1LL,
 	             (unsigned long long)NewestLargeMark(vaddr, vaddr + size), (unsigned long long)m_scheduler.CurrentTick());
+}
+
+// [diag] A walk read garbage from this page: its tracking state, who unmarked it last, and where guest memory
+// differs from the GPU buffer right now (copy + wait).
+void BufferCache::DiagStalePage(uint64_t vaddr) {
+	const auto page = vaddr & ~uint64_t {4095};
+	DiagDescribe(page, 4096u);
+	if (const auto found = g_diag_unmarks.find(page >> 12u); found != g_diag_unmarks.end())
+		std::fprintf(stderr, "[diag]   last unmarked by path %u at tick %llu (%llu times in all)\n", found->second.reason,
+		             (unsigned long long)found->second.tick, (unsigned long long)found->second.count);
+	else
+		std::fprintf(stderr, "[diag]   never unmarked\n");
+	{
+		// The events over this page, oldest first (the last 90 of them).
+		std::vector<DiagEvent> hits;
+		const auto             count = std::min<uint64_t>(g_diag_event_next, DiagEventCount);
+		for (uint64_t back = count; back >= 1u; --back) {
+			const auto& event = g_diag_events[(g_diag_event_next - back) % DiagEventCount];
+			if (event.begin < page + 4096u && page < event.end) hits.push_back(event);
+		}
+		std::string text;
+		for (size_t i = hits.size() > 90u ? hits.size() - 90u : 0u; i < hits.size(); ++i)
+			text += fmt::format(" [{}{} 0x{:x}+0x{:x} t{}]", hits[i].type, hits[i].extra, hits[i].begin,
+			                    hits[i].end - hits[i].begin, hits[i].tick);
+		std::fprintf(stderr, "[diag]   %zu events over the page in the last %llu, write seq now %llu:%s\n", hits.size(),
+		             (unsigned long long)count, (unsigned long long)m_write_seq, text.c_str());
+	}
+	std::vector<uint32_t> gpu(1024), guest(1024);
+	if (!LibKernel::Memory::TryReadBacking(page, guest.data(), 4096u) || !DiagReadGpuBuffer(page, 4096u, gpu.data())) {
+		std::fprintf(stderr, "[diag]   (no buffer or no backing to compare)\n");
+		return;
+	}
+	{
+		// Is the buffer's content still changing (work in flight that the wait above did not cover)? And which
+		// buffer is it?
+		std::vector<uint32_t> again(1024), guest_again(1024);
+		const bool            read = DiagReadGpuBuffer(page, 4096u, again.data());
+		(void)LibKernel::Memory::TryReadBacking(page, guest_again.data(), 4096u);
+		uint32_t moved = 0, guest_moved = 0;
+		for (uint32_t i = 0; i < 1024u; ++i) {
+			moved += again[i] != gpu[i] ? 1u : 0u;
+			guest_moved += guest_again[i] != guest[i] ? 1u : 0u;
+		}
+		const auto  id     = FindBuffer(page, 4096u);
+		const auto& buffer = m_slot_buffers[id];
+		std::fprintf(stderr, "[diag]   second GPU read %d: %u dwords changed since the first; guest memory: %u changed; buffer at "
+		             "0x%llx size 0x%llx sparse %d shared %d; the header at +0x500: guest %08x %08x %08x %08x gpu %08x %08x %08x %08x\n",
+		             read ? 1 : 0, moved, guest_moved, (unsigned long long)buffer.CpuAddress(), (unsigned long long)buffer.Size(),
+		             buffer.sparse ? 1 : 0, buffer.shared ? 1 : 0, guest[0x140], guest[0x141], guest[0x142], guest[0x143], gpu[0x140],
+		             gpu[0x141], gpu[0x142], gpu[0x143]);
+	}
+	uint32_t    differ = 0;
+	std::string text;
+	for (uint32_t i = 0; i < 1024u; ++i) {
+		if (gpu[i] == guest[i]) continue;
+		if (differ++ < 24u) text += fmt::format(" +0x{:x}: guest {:08x} gpu {:08x}", i * 4u, guest[i], gpu[i]);
+	}
+	std::fprintf(stderr, "[diag]   page 0x%llx: %u of 1024 dwords differ between guest memory and the GPU buffer:%s\n",
+	             (unsigned long long)page, differ, text.c_str());
+	std::fflush(stderr);
 }
 
 bool BufferCache::DiagReadGpuBuffer(uint64_t vaddr, uint64_t size, void* out) {
@@ -617,6 +714,7 @@ uint64_t BufferCache::RecordReadback() {
 		const vk::BufferCopy copy {buffer.Offset(b), at, e - b};
 		native.copyBuffer(buffer.Handle(), m_readback_staging->Handle(), 1, &copy);
 		batch.copies.push_back({b, e - b, at});
+		DiagEventNote('R', b, e, m_scheduler.CurrentTick(), static_cast<uint32_t>(batch.seq));
 		at += Common::AlignUp(e - b, 16);
 	}
 	vk::MemoryBarrier after {};
@@ -709,16 +807,37 @@ bool BufferCache::HotWritePending(uint64_t begin, uint64_t end) const {
 void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst,
                                 uint64_t dst_offset) {
 	if (fills.empty()) return;
-	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
+	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies, readbacks;
+	const auto                                         tick = m_scheduler.CurrentTick();
 	for (const auto& [index, address]: fills) {
+		if (index == UINT32_MAX) {
+			// Once per address and tick: every dispatch of a batch asks for the same headers.
+			if (m_dword_readback_tick.size() > (size_t {1} << 16u)) m_dword_readback_tick.clear();
+			auto& last = m_dword_readback_tick[address];
+			if (last == tick + 1u) continue;
+			last = tick + 1u;
+		}
 		const auto id = FindBuffer(address, 4u);
 		if (IsBufferInvalid(id)) continue;
 		// A copy that reads what a shader wrote: after the other recorder's writes of it (thread split).
 		OverlapNoteCopyAs(address, 4u, false, "the walker's dwords copied on the GPU");
 		const auto& buffer = m_slot_buffers[id];
+		if (index == UINT32_MAX) {
+			if (m_dword_readback == nullptr) {
+				m_dword_readback = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+				                                            vk::BufferUsageFlagBits::eTransferDst, uint64_t {DwordReadbackSlots} * 4u);
+			}
+			// (the oldest entry's slot is the one the ring hands out next)
+			if (m_dword_readbacks.size() >= DwordReadbackSlots) m_dword_readbacks.pop_front();
+			const auto slot = m_dword_readback_next++ % DwordReadbackSlots;
+			m_dword_readbacks.push_back({address, tick, slot});
+			readbacks.push_back({buffer.Handle(), vk::BufferCopy {buffer.Offset(address), uint64_t {slot} * 4u, 4u}});
+			continue;
+		}
 		copies.push_back({buffer.Handle(), vk::BufferCopy {buffer.Offset(address), dst_offset + uint64_t {index} * 4u, 4u}});
 	}
-	if (copies.empty()) return;
+	if (copies.empty() && readbacks.empty()) return;
+	const DiagGpuScope gpu_scope(m_scheduler, "walker dword fills");
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto        native = command.Handle();
@@ -728,13 +847,67 @@ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> f
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before,
 	                       0, nullptr, 0, nullptr);
 	for (const auto& [source, copy]: copies) native.copyBuffer(source, dst, 1, &copy);
+	for (const auto& [source, copy]: readbacks) native.copyBuffer(source, m_dword_readback->Handle(), 1, &copy);
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eMemoryRead;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after,
 	                       0, nullptr, 0, nullptr);
+	if (!readbacks.empty()) m_scheduler.RequestHostReadBarrier();
 	g_diag_collect.gpu_fill_binds++;
 	g_diag_collect.gpu_fill_dwords += copies.size();
+}
+
+static const uint32_t* g_diag_drop_words = nullptr; // the 32 flag words, mapped
+
+void DiagWindowDropsAtLoss() {
+	if (g_diag_drop_words == nullptr) return;
+	std::string text;
+	for (uint32_t word = 0; word < 32u; ++word)
+		for (uint32_t bits = g_diag_drop_words[word]; bits != 0u; bits &= bits - 1u)
+			text += fmt::format(" {}", 1023u - (word * 32u + static_cast<uint32_t>(std::countr_zero(bits))));
+	std::fprintf(stderr, "[diag] stores by address outside their bound, flag slots (shader hash & 1023) set at the loss:%s\n",
+	             text.empty() ? " none" : text.c_str());
+}
+
+void BufferCache::TakeWindowDrops(std::vector<uint32_t>& slots) {
+	if (m_write_track == nullptr) return;
+	g_diag_drop_words = reinterpret_cast<const uint32_t*>(m_write_track->Mapped().data()) +
+	                    (((ShaderRecompiler::WriteTrackCoverage >> 12u) - 1024u) >> 5u);
+	constexpr uint64_t Pages = ShaderRecompiler::WriteTrackCoverage >> 12u;
+	constexpr uint64_t First = (Pages - 1024u) >> 5u; // first of the 32 flag words
+	m_write_track->Invalidate(First * 4u, 32u * 4u);
+	auto* words = reinterpret_cast<uint32_t*>(m_write_track->Mapped().data()) + First;
+	bool  any   = false;
+	for (uint32_t word = 0; word < 32u; ++word) {
+		uint32_t bits = words[word];
+		while (bits != 0u) {
+			const auto bit = static_cast<uint32_t>(std::countr_zero(bits));
+			bits &= bits - 1u;
+			slots.push_back(1023u - (word * 32u + bit));
+			any = true;
+		}
+	}
+	if (any) {
+		std::memset(words, 0, 32u * 4u);
+		m_write_track->Flush(First * 4u, 32u * 4u);
+	}
+}
+
+void BufferCache::TakeDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out) {
+	if (m_dword_readbacks.empty() || !m_scheduler.IsFree(m_dword_readbacks.front().tick)) return;
+	m_dword_readback->Invalidate(0, m_dword_readback->Size());
+	const auto* words = reinterpret_cast<const uint32_t*>(m_dword_readback->Mapped().data());
+	uint64_t    done  = m_dword_readbacks.front().tick; // ticks up to here are known to be done
+	while (!m_dword_readbacks.empty()) {
+		const auto& entry = m_dword_readbacks.front();
+		if (entry.tick > done) {
+			if (!m_scheduler.IsFree(entry.tick)) break;
+			done = entry.tick;
+		}
+		out.emplace_back(entry.address, words[entry.slot]);
+		m_dword_readbacks.pop_front();
+	}
 }
 
 void BufferCache::MarkHot(uint64_t vaddr, uint64_t size) {
@@ -1051,6 +1224,7 @@ void DiagDownloadWindowsReport() {
 
 void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
 	if (!m_gpu_modified_ranges.Intersects(start, end - start)) {
+		DiagNoteUnmark(start, end - start, 1u, m_scheduler.CurrentTick());
 		m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 		RestoreLazy(start, end);
 		return;
@@ -1061,6 +1235,7 @@ void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
 		first = Common::AlignUp(first, uint64_t {4096});
 		last  = Common::AlignDown(last, uint64_t {4096});
 		if (first >= last) return;
+		DiagNoteUnmark(first, last - first, 2u, m_scheduler.CurrentTick());
 		m_memory_tracker.UnmarkRegionAsGpuModified(first, last - first);
 		RestoreLazy(first, last);
 	};
@@ -1135,11 +1310,13 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	m_memory_tracker.ForEachDownloadRange<false>(start, end - start, [&](uint64_t address, uint64_t bytes) noexcept {
+		DiagEventNote('S', address, address + bytes, m_scheduler.CurrentTick(), 1u);
 		m_gpu_modified_ranges.Subtract(address, bytes);
 		ForgetKnownDwords(address, bytes);
 		m_tracked_ranges.Subtract(address, bytes);
 		ForgetColorMetadataChecks(address, bytes);
 	});
+	DiagNoteUnmark(start, end - start, 3u, m_scheduler.CurrentTick());
 	m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 	RestoreLazy(start, end);
 	g_diag_fault_latency.fast_done++;
@@ -1184,6 +1361,7 @@ void BufferCache::MigrateSharedGranules() {
 	for (const auto g: pending) {
 		const auto vaddr = heap->CpuAddress() + g * granule;
 		if (m_memory_tracker.IsRegionGpuModified(vaddr, granule) && DownloadBufferMemory<false>(*heap, vaddr, granule)) {
+			DiagNoteUnmark(vaddr, granule, 4u, m_scheduler.CurrentTick());
 			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, granule);
 		}
 	}
@@ -1433,6 +1611,7 @@ void BufferCache::PublishReadback(uint64_t id) {
 		// A write marked after the copy holds newer data than the staging bytes.
 		if (NewestWriteSeq(copy.vaddr, end) > batch.seq) {
 			g_diag_readback.skipped_newer++;
+			DiagEventNote('K', copy.vaddr, end, m_scheduler.CurrentTick(), static_cast<uint32_t>(batch.seq));
 			continue;
 		}
 		std::vector<std::pair<uint64_t, uint64_t>> dirty;
@@ -1440,6 +1619,7 @@ void BufferCache::PublishReadback(uint64_t id) {
 		                                     [&](uint64_t b, uint64_t e) { dirty.emplace_back(b, e); });
 		for (const auto& [b, e]: dirty) {
 			if (!Libs::LibKernel::Memory::TryWriteBacking(b, staging + copy.offset + (b - copy.vaddr), e - b)) continue;
+			DiagEventNote('P', b, e, m_scheduler.CurrentTick(), static_cast<uint32_t>(batch.seq));
 			m_gpu_modified_ranges.Subtract(b, e - b);
 			ForgetKnownDwords(b, e - b);
 			m_tracked_ranges.Subtract(b, e - b);
@@ -1453,6 +1633,7 @@ void BufferCache::PublishReadback(uint64_t id) {
 		const auto vaddr = page << CACHING_PAGEBITS;
 		if (!m_gpu_modified_ranges.Intersects(vaddr, CACHING_PAGESIZE) &&
 		    m_memory_tracker.IsRegionGpuModified(vaddr, CACHING_PAGESIZE)) {
+			DiagNoteUnmark(vaddr, CACHING_PAGESIZE, 5u, m_scheduler.CurrentTick());
 			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, CACHING_PAGESIZE);
 			g_diag_readback.released_pages++;
 		}
@@ -1543,6 +1724,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			}
 		}
 		m_memory_tracker.ForEachDownloadRange<false>(vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
+			DiagEventNote('S', address, address + bytes, m_scheduler.CurrentTick(), 2u);
 			m_gpu_modified_ranges.Subtract(address, bytes);
 			ForgetKnownDwords(address, bytes);
 			m_tracked_ranges.Subtract(address, bytes);
@@ -1589,6 +1771,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	bool filtered = false;
 	bool       shared_skipped = false; // sparse heap: GPU-written bytes already in guest RAM
 	const auto emit_one = [&](uint64_t start, uint64_t end) {
+		DiagEventNote('C', start, end, m_scheduler.CurrentTick(), static_cast<uint32_t>(buffer_address >> 12u)); // [diag] copied
 		copies.emplace_back(start - buffer_address, total_size, end - start);
 		// Start each packed range on its own 64-byte cache line.
 		total_size += Common::AlignUp(end - start, 64);
@@ -1628,6 +1811,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				    const bool skip      = !written && m_tracked_ranges.Contains(at, page_end - at) &&
 				                      (m_force_download.empty() || !m_force_download.contains(page));
 				    if (skip) {
+					    DiagEventNote('F', at, page_end, m_scheduler.CurrentTick()); // [diag] not copied: its bit is clear
 					    if (run < at) emit(run, at);
 					    run      = page_end;
 					    filtered = true;
@@ -1648,6 +1832,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    }
 			    bits_changed = true;
 		    }
+		    DiagEventNote('S', address, address + bytes, m_scheduler.CurrentTick(), 3u);
 		    m_gpu_modified_ranges.Subtract(address, bytes);
 		    ForgetKnownDwords(address, bytes);
 		    m_tracked_ranges.Subtract(address, bytes);
@@ -1698,6 +1883,15 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return filtered;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	{
+		auto& d = g_diag_downloads;
+		d.copy_calls++;
+		d.copy_regions += copies.size();
+		d.copy_bytes += total_size;
+		d.copy_most = std::max<uint64_t>(d.copy_most, copies.size());
+		for (const auto& copy: copies)
+			d.copy_region_sizes[copy.size < 64u ? 0 : copy.size < 4096u ? 1 : copy.size < 65536u ? 2 : copy.size < (1u << 20u) ? 3 : 4]++;
+	}
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
@@ -2002,6 +2196,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			std::fprintf(stderr, "[diag] sync downloads 2s: side copies %llu (%.0f ms), flushed: writer submitted %llu (%.0f ms), writer in current %llu (%.0f ms), unknown %llu (%.0f ms)\n",
 			             (unsigned long long)d.side, d.side_ms, (unsigned long long)d.older, d.older_ms,
 			             (unsigned long long)d.current, d.current_ms, (unsigned long long)d.unknown, d.unknown_ms);
+		std::fprintf(stderr, "[diag] download copies 2s: %llu copy commands, %llu regions (most in one: %llu), %.2f MB; regions by size: "
+		             "%llu under 64 B, %llu under 4 KB, %llu under 64 KB, %llu under 1 MB, %llu larger\n",
+		             (unsigned long long)d.copy_calls, (unsigned long long)d.copy_regions, (unsigned long long)d.copy_most,
+		             static_cast<double>(d.copy_bytes) / (1024.0 * 1024.0), (unsigned long long)d.copy_region_sizes[0],
+		             (unsigned long long)d.copy_region_sizes[1], (unsigned long long)d.copy_region_sizes[2],
+		             (unsigned long long)d.copy_region_sizes[3], (unsigned long long)d.copy_region_sizes[4]);
+		d.copy_calls = d.copy_regions = d.copy_bytes = d.copy_most = 0;
+		d.copy_region_sizes = {};
 			if (const auto nested = g_diag_nest_downloads.exchange(0); nested != 0u)
 				std::fprintf(stderr, "[diag] fault downloads 2s: %llu had the execution thread go on with its operations "
 				             "(%.1f ms until they were published; %llu published early because an operation asked about the window; "
@@ -2497,6 +2699,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 					SettleDownloaded(start, end);
 					g_download_settle[g_gpu_thread_role].end.store(0u, std::memory_order_release);
 				} else {
+					DiagNoteUnmark(start, end - start, 6u, m_scheduler.CurrentTick());
 					m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 					RestoreLazy(start, end);
 				}
@@ -2981,6 +3184,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 		ForgetColorMetadataChecks(vaddr, size);
 		DiagNoteGpuWrite(vaddr, size, m_scheduler.CurrentTick());
+		DiagEventNote('W', vaddr, vaddr + size, m_scheduler.CurrentTick(), tracked ? 1u : 0u);
 	}
 	return {&buffer, buffer.Offset(vaddr)};
 }
@@ -3306,6 +3510,7 @@ void BufferCache::RunGarbageCollector() {
 	m_scheduler.WaitPriorityOperations(completion_tick);
 	for (const auto id: dirty_buffers) {
 		auto& buffer = m_slot_buffers[id];
+		DiagNoteUnmark(buffer.CpuAddress(), buffer.Size(), 7u, m_scheduler.CurrentTick());
 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 		Unregister(id);

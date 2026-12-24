@@ -21,9 +21,15 @@
 #include <mutex>
 #include <span>
 #include <utility>
+#include <deque>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
+
+// [diag] After a device loss: the flags of stores by address that fell outside their bound (the mapped bits, as
+// they are; see BufferCache::TakeWindowDrops).
+void DiagWindowDropsAtLoss();
 inline uint64_t g_diag_marking_program = 0; // [diag] program whose bindings are being obtained
 
 struct GraphicContext;
@@ -114,10 +120,18 @@ public:
 	[[nodiscard]] bool        IsHot(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsHot(vaddr, size); }
 	// Copies GPU-written guest DWORDs, in order with the GPU work, from the buffers holding them into
 	// dst at dst_offset + 4 * index (fills: index, guest address).
+	// An entry with index UINT32_MAX is not copied into dst: its DWORD is read back for the CPU without
+	// waiting (TakeDwordReadbacks returns it once the GPU got there).
 	void CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst, uint64_t dst_offset);
+	// GPU thread: (guest address, value) of the read-back DWORDs whose GPU work is done, oldest first.
+	void TakeDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out);
+	// GPU thread: the flags shaders set for stores by address outside their bound (the last 1024 bits of the
+	// write-tracking bitmap, which no guest page reaches: bit of page 2^28 - 1 - (shader hash & 1023)); cleared.
+	void TakeWindowDrops(std::vector<uint32_t>& slots);
 	// [diag] Describes the tracking state of a range and reads what the GPU buffer holds there
 	// (copy + wait), for comparing with what a CPU read returned.
 	void                   DiagDescribe(uint64_t vaddr, uint64_t size);
+	void                   DiagStalePage(uint64_t vaddr); // [diag]
 	bool                   DiagReadGpuBuffer(uint64_t vaddr, uint64_t size, void* out);
 	[[nodiscard]] uint64_t WriteTrackAddress() const;
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
@@ -315,6 +329,16 @@ private:
 	void DownloadTrackedNow(uint64_t vaddr, uint64_t size);
 	void PublishPendingCollects();
 	std::unique_ptr<Buffer>                           m_write_track;
+	// CopyGpuDwords' read-backs: a ring of DWORDs in a host-visible buffer.
+	struct DwordReadback {
+		uint64_t address, tick;
+		uint32_t slot;
+	};
+	static constexpr uint32_t                         DwordReadbackSlots = 1u << 15u;
+	std::unique_ptr<Buffer>                           m_dword_readback;
+	std::deque<DwordReadback>                         m_dword_readbacks;
+	std::unordered_map<uint64_t, uint64_t>            m_dword_readback_tick; // address -> tick + 1 of its last read-back
+	uint32_t                                          m_dword_readback_next = 0;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

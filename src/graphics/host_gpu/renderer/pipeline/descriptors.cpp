@@ -26,8 +26,10 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
@@ -131,7 +133,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
                     bool tracked = false) {
 	buffer_offset = 0;
 
-	const auto& [address, size, id] = source;
+	const auto  address = source.address;
+	const auto  size    = source.size;
+	const auto& id      = source.id;
 	if (address == 0 || size == 0) {
 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
 		return {nullptr, 0, vk::WholeSize};
@@ -161,9 +165,25 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 			uint32_t pc;
 			uint64_t binds = 0, backed = 0, marked = 0, pages = 0, pages_missing = 0, bytes = 0, max_size = 0;
 			uint64_t last_address = 0, last_size = 0, moved = 0;
+			uint64_t covered = 0, covered_by = 0, covered_age = 0, cpu_pending = 0, same_as_own_last = 0;
+			// The covering binding's size and where the range lies in it; and per base address of the range: does
+			// the range ever grow beyond the largest one seen at that base (could the host bind that hull)?
+			uint64_t cover_bytes = 0, cover_min = UINT64_MAX, cover_max = 0, cover_offset = 0;
+			uint64_t hull_first = 0, hull_grew = 0, hull_grew_bytes = 0, hull_bases = 0;
 		};
+		// The written bindings before this one (any program), newest last: was the watched range inside a range
+		// ANOTHER program bound as written shortly before (that binding uploaded what the CPU had pending there
+		// and marked it)?
+		struct Written {
+			uint64_t begin = 0, end = 0, program = 0;
+		};
+		constexpr size_t       Ring = 8192;
+		static std::vector<Written> ring(Ring);
+		static uint64_t             ring_next = 0;
 		static Watched watched[] = {{0xa19405f3da6f63beull, 644}, {0xd18adac417c5bda2ull, 1400}, {0xf733f4ddd4c445ccull, 92},
-		                            {0x1877cfd510b8e088ull, 356}, {0xcb9ae72eee6f8215ull, 356}, {0x78272daf629b667cull, 320}};
+		                            {0x1877cfd510b8e088ull, 356}, {0xcb9ae72eee6f8215ull, 356}, {0x78272daf629b667cull, 320},
+		                            {0xfb3ca6c727da6121ull, 184}};
+		static std::unordered_map<uint64_t, uint64_t> hulls[std::size(watched)]; // base -> largest size seen
 		if (on && resource.written) {
 			for (auto& w: watched) {
 				if (w.program != g_diag_last_bind_program || w.pc != resource.first_use_pc) continue;
@@ -181,7 +201,31 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 				w.moved += w.last_address != address || w.last_size != size ? 1u : 0u;
 				w.last_address = address;
 				w.last_size    = size;
+				w.cpu_pending += cache.IsRegionCpuModified(address, size) ? 1u : 0u;
+				for (uint64_t back = 1; back <= Ring && back <= ring_next; ++back) {
+					const auto& earlier = ring[(ring_next - back) % Ring];
+					if (earlier.program == w.program || earlier.begin > address || earlier.end < address + size) continue;
+					w.covered++;
+					w.covered_by = earlier.program;
+					w.covered_age += back;
+					w.cover_bytes += earlier.end - earlier.begin;
+					w.cover_min = std::min(w.cover_min, earlier.end - earlier.begin);
+					w.cover_max = std::max(w.cover_max, earlier.end - earlier.begin);
+					w.cover_offset += address - earlier.begin;
+					break;
+				}
+				auto& hull = hulls[&w - watched];
+				if (hull.size() > (size_t {1} << 18u)) hull.clear();
+				if (const auto [seen, fresh] = hull.try_emplace(address, size); fresh) {
+					w.hull_first++;
+				} else if (size > seen->second) {
+					w.hull_grew++;
+					w.hull_grew_bytes += size - seen->second;
+					seen->second = size;
+				}
+				w.hull_bases = hull.size();
 			}
+			ring[ring_next++ % Ring] = {address, address + size, g_diag_last_bind_program};
 			static auto last = std::chrono::steady_clock::now();
 			if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
 				last = now;
@@ -189,11 +233,24 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 					if (w.binds == 0u) continue;
 					std::fprintf(stderr, "[diag] window 2s: 0x%016llx pc %u: %llu bindings, %llu with every page already in a cache "
 					             "buffer (%llu of %llu pages missing), %llu already marked GPU-written; %llu bytes on average, "
-					             "largest %llu; last 0x%llx + 0x%llx; differs from the binding before %llu times\n",
+					             "largest %llu; last 0x%llx + 0x%llx; differs from the binding before %llu times; inside a range "
+					             "another program bound as written before: %llu (last by 0x%016llx, %llu written bindings back on "
+					             "average); with CPU changes pending in the range: %llu\n",
 					             (unsigned long long)w.program, w.pc, (unsigned long long)w.binds, (unsigned long long)w.backed,
 					             (unsigned long long)w.pages_missing, (unsigned long long)w.pages, (unsigned long long)w.marked,
 					             (unsigned long long)(w.bytes / w.binds), (unsigned long long)w.max_size,
-					             (unsigned long long)w.last_address, (unsigned long long)w.last_size, (unsigned long long)w.moved);
+					             (unsigned long long)w.last_address, (unsigned long long)w.last_size, (unsigned long long)w.moved,
+					             (unsigned long long)w.covered, (unsigned long long)w.covered_by,
+					             (unsigned long long)(w.covered != 0u ? w.covered_age / w.covered : 0u), (unsigned long long)w.cpu_pending);
+					std::fprintf(stderr, "[diag] window cover 2s: 0x%016llx pc %u: covering binding %llu bytes on average (%llu .. %llu), "
+					             "the range begins %llu bytes into it on average; per base address (%llu bases known): %llu first "
+					             "sights, %llu times larger than ever seen at that base (by %llu bytes on average)\n",
+					             (unsigned long long)w.program, w.pc,
+					             (unsigned long long)(w.covered != 0u ? w.cover_bytes / w.covered : 0u),
+					             (unsigned long long)(w.covered != 0u ? w.cover_min : 0u), (unsigned long long)w.cover_max,
+					             (unsigned long long)(w.covered != 0u ? w.cover_offset / w.covered : 0u),
+					             (unsigned long long)w.hull_bases, (unsigned long long)w.hull_first, (unsigned long long)w.hull_grew,
+					             (unsigned long long)(w.hull_grew != 0u ? w.hull_grew_bytes / w.hull_grew : 0u));
 					const auto program = w.program;
 					const auto pc      = w.pc;
 					w                  = {program, pc};
@@ -202,8 +259,12 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 			}
 		}
 	}
+	// A buffer the shader writes by address while a load that forms its V# does not wait (file
+	// C:/Dev/kyty_window_nowait_on): the size is the one the GPU had about a frame ago. The host binds and marks
+	// the largest range seen at this base, so a count that goes up and down stays inside it.
+	const uint64_t marked_size = size;
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
-	    address, size, resource.written,
+	    address, marked_size, resource.written,
 	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, tracked);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
@@ -214,7 +275,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
 	if (resource.written) {
-		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
+		static const bool notex = [] {
+			const char* value = std::getenv("KYTY_WINDOW_NOTEX");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (!(notex && source.bound)) context.GetTextureCache().InvalidateMemoryFromGPU(address, marked_size);
 	}
 	return result;
 }
@@ -991,6 +1056,28 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			const auto address = descriptor.Base48();
 			auto size = BufferBindingSize(metadata, descriptor);
+			if (metadata.by_address && metadata.written) {
+				// A load that forms this V# did not wait for the GPU: the walker's bound is bound instead of the
+				// V#'s range (and the shader is held to it). Else the V# is the GPU's: the walker learns from it.
+				const ShaderRecompiler::IR::ResourceSnapshot::WindowBound* bound = nullptr;
+				for (const auto& candidate: snapshot.window_bounds)
+					if (candidate.source == metadata.source) bound = &candidate;
+				// [diag] KYTY_WINDOW_NOBIND=1: the bound is not bound (the V# of the last value the walker saw is, as
+				// stage 2 did): does the hang need the megabytes the host binds, or only the missing wait?
+				static const bool nobind = [] {
+					const char* value = std::getenv("KYTY_WINDOW_NOBIND");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (nobind) bound = nullptr;
+				// [diag] KYTY_WINDOW_NOTEX=1: the texture cache is not told about the bound (NativeStorageBuffer).
+				if (bound != nullptr) {
+					source       = {bound->begin, bound->size, cache.FindBuffer(bound->begin, bound->size)};
+					source.bound = true;
+					continue;
+				}
+				if (address != 0 && size != 0)
+					ShaderRecompiler::IR::SrtWalkerNoteWindowRange(program.shader_hash, metadata.source, address, address + size);
+			}
 			if (address == 0 || size == 0) {
 				source = {};
 				continue;
@@ -1022,6 +1109,20 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 					if (logged++ < 10u)
 						std::fprintf(stderr, "[diag] buffer 0x%llx (sentinel size): base not mapped, bound as null (program 0x%016llx)\n",
 						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(program.shader_hash));
+					{
+						const auto& raw = snapshot.buffers[resource];
+						std::fprintf(stderr, "[diag]   resource %u pc %u by_address %d written %d source %u, %zu bounds in the walk; V# words:",
+						             resource, metadata.first_use_pc, metadata.by_address ? 1 : 0, metadata.written ? 1 : 0,
+						             metadata.source, snapshot.window_bounds.size());
+						for (uint32_t word = 0; word < raw.dword_count && word < 8u; ++word) std::fprintf(stderr, " %08x", static_cast<unsigned>(raw.dwords[word]));
+						std::fprintf(stderr, "\n");
+						ShaderRecompiler::IR::SrtWalkerDiagDumpWalk("sentinel buffer not mapped");
+					{
+						static uint32_t described = 0;
+						if (const auto load = ShaderRecompiler::IR::SrtWalkerDiagFirstLoad(); load != 0u && described++ < 3u)
+							cache.DiagStalePage(load);
+					}
+					}
 					source = {};
 					continue;
 				}
@@ -1040,6 +1141,20 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 						std::fprintf(stderr, "[diag] buffer 0x%llx size 0x%llx: base not mapped, bound as null (program 0x%016llx)\n",
 						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
 						             static_cast<unsigned long long>(program.shader_hash));
+					{
+						const auto& raw = snapshot.buffers[resource];
+						std::fprintf(stderr, "[diag]   resource %u pc %u by_address %d written %d source %u, %zu bounds in the walk; V# words:",
+						             resource, metadata.first_use_pc, metadata.by_address ? 1 : 0, metadata.written ? 1 : 0,
+						             metadata.source, snapshot.window_bounds.size());
+						for (uint32_t word = 0; word < raw.dword_count && word < 8u; ++word) std::fprintf(stderr, " %08x", static_cast<unsigned>(raw.dwords[word]));
+						std::fprintf(stderr, "\n");
+						ShaderRecompiler::IR::SrtWalkerDiagDumpWalk("buffer not mapped");
+					{
+						static uint32_t described = 0;
+						if (const auto load = ShaderRecompiler::IR::SrtWalkerDiagFirstLoad(); load != 0u && described++ < 3u)
+							cache.DiagStalePage(load);
+					}
+					}
 					source = {};
 					continue;
 				}
@@ -1139,6 +1254,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		uint32_t   buffer_offset = 0;
 		const auto& source       = prepared.buffer_sources[index];
 		OverlapNoteBuffer(source.address, source.size, resource.written);
+		// (A bound of a buffer written by address is bound like every other small written range: marked whole, at
+		// once. As a tracked binding its pages would only count as GPU-written after the next bitmap scan, and
+		// the walker's check of a page - the tracker's bit - sent the next shader's loads to stale guest memory:
+		// garbage V#, GPU hang, title 2026-12-23.)
 		const bool tracked = resource.written && resource.track_writes &&
 		                     track != ShaderRecompiler::IR::PushData::NoStart &&
 		                     m_context.GetBufferCache().WriteTrackAddress() != 0u &&
@@ -1154,6 +1273,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			const auto base = source.address - buffer_offset;
 			prepared.shader_data[track + 2u + 2u * index] = static_cast<uint32_t>(base);
 			prepared.shader_data[track + 3u + 2u * index] = static_cast<uint32_t>(base >> 32u);
+		}
+		if (resource.by_address && resource.written && track != ShaderRecompiler::IR::PushData::NoStart) {
+			// The bound the shader holds its stores by address to (StoreIndirectBuffer); 0: none.
+			// [diag] KYTY_WINDOW_NOCLAMP=1: the shader is not held to the bound (to tell a clamp fault from an effect of
+			// the host binding the bound).
+			static const bool noclamp = [] {
+				const char* value = std::getenv("KYTY_WINDOW_NOCLAMP");
+				return value != nullptr && value[0] == '1';
+			}();
+			const auto slot = source.bound && !noclamp ? source.address | ((source.size >> 12u) << 40u) : uint64_t {0};
+			prepared.shader_data[track + 2u + 2u * index] = static_cast<uint32_t>(slot);
+			prepared.shader_data[track + 3u + 2u * index] = static_cast<uint32_t>(slot >> 32u);
 		}
 		{
 			// [diag] Buffer bindings of the program named by KYTY_DIAG_DUMP_HASH (first 64).

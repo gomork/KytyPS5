@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -675,9 +676,30 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) 
 	});
 }
 
+// An atomic on a buffer the shader accesses by address (IR::MemoryInfo::window): {the access is in the V#'s bounds
+// and in the bound the host gave, the DWORD's guest address}.
+std::pair<uint32_t, uint32_t> IndirectAtomicTarget(ValueEmitContext& ctx, const IR::Inst& inst);
+
 template <typename Fn>
 uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
                           const IR::MemoryInfo& mem, Fn&& operation) {
+	if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+		auto& state = ctx.state;
+		return EmitValueOrZeroIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+			const auto target    = IndirectAtomicTarget(ctx, inst);
+			const auto in_bounds = target.first;
+			const auto address   = target.second;
+			return EmitValueOrZeroIfCondition(state, in_bounds, [&]() {
+				const auto bda     = GetBdaPointer(state, address);
+				const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
+				return EmitValueOrZeroIfCondition(state, present, [&]() {
+					const auto pointer = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
+					return operation(pointer);
+				});
+			});
+		});
+	}
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		auto index = DwordIndex(ctx, inst, mem);
 		if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
@@ -1020,6 +1042,51 @@ uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess&
 	           Binary(state, spv::OpINotEqual, TypeBool(state), buffer.records, ConstantU32(state, 0)),
 	           raw));
 	return in_bounds;
+}
+
+// By-address windows: holds an access that writes to the bound the host gave the buffer for this dispatch (a load
+// that forms its V# did not wait; see StoreIndirectBuffer). Returns in_bounds restricted to the bound; an access
+// that is dropped for it sets the shader's flag bit (BufferCache::TakeWindowDrops).
+uint32_t WindowClamp(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t address, uint32_t in_bounds) {
+	auto&       state    = ctx.state;
+	const auto  track    = state.program.bindings.write_track_dword;
+	const auto& metadata = state.program.info.buffers.at(ctx.Memory(inst).resource);
+	if (track == IR::PushData::NoStart || metadata.descriptor_index == UINT32_MAX) return in_bounds;
+	const auto slot  = PackU64(state, EmitShaderDataDwordLoad(state, track + 2u + 2u * metadata.descriptor_index),
+	                           EmitShaderDataDwordLoad(state, track + 3u + 2u * metadata.descriptor_index));
+	const auto pages = Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u));
+	const auto first = Binary(state, spv::OpBitwiseAnd, TypeU64(state), slot, ConstantU64(state, (uint64_t {1} << 40u) - 1u));
+	const auto end   = Binary(state, spv::OpIAdd, TypeU64(state), first,
+	                          Binary(state, spv::OpShiftLeftLogical, TypeU64(state), pages, ConstantU64(state, 12u)));
+	const auto unbounded = Binary(state, spv::OpIEqual, TypeBool(state), pages, ConstantU64(state, 0u));
+	const auto inside    = Binary(state, spv::OpLogicalAnd, TypeBool(state),
+	                              Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, first),
+	                              Binary(state, spv::OpULessThan, TypeBool(state), address, end));
+	const auto allowed = Binary(state, spv::OpLogicalOr, TypeBool(state), unbounded, inside);
+	const auto dropped = Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds,
+	                            Unary(state, spv::OpLogicalNot, TypeBool(state), allowed));
+	EmitIfCondition(state, dropped, [&]() {
+		const auto bitmap = PackU64(state, EmitShaderDataDwordLoad(state, track), EmitShaderDataDwordLoad(state, track + 1u));
+		EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), bitmap, ConstantU64(state, 0u)), [&]() {
+			const uint64_t page   = (ShaderRecompiler::WriteTrackCoverage >> 12u) - 1u - (state.program.shader_hash & 1023u);
+			const auto     target = Binary(state, spv::OpIAdd, TypeU64(state), bitmap, ConstantU64(state, (page >> 5u) * 4u));
+			const auto     flag   = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), target);
+			state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(), flag,
+			                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
+			                          ConstantU32(state, 1u << static_cast<uint32_t>(page & 31u)));
+		});
+	});
+	return Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds, allowed);
+}
+
+std::pair<uint32_t, uint32_t> IndirectAtomicTarget(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state        = ctx.state;
+	const auto buffer       = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst));
+	const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
+	const auto address      = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address, ConstantU64(state, ~uint64_t {3}));
+	const auto in_bounds    = AndCondition(
+	    state, valid_format, IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, 4u), false));
+	return {WindowClamp(ctx, inst, address, in_bounds), address};
 }
 
 uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
@@ -1826,6 +1893,22 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
 		const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
 		const auto base         = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 		                                 ConstantU64(state, ~uint64_t {3}));
+		// The bound the host gave this buffer for this dispatch (a load that forms its V# did not wait): first
+		// byte in the low 40 bits, pages above; 0 = none, the host bound the V#'s own range. A store outside is
+		// dropped and flagged (BufferCache::TakeWindowDrops) - the buffer cache knows nothing of memory out there.
+		const auto  track    = state.program.bindings.write_track_dword;
+		const auto& metadata = state.program.info.buffers.at(ctx.Memory(inst).resource);
+		const bool  bounded  = track != IR::PushData::NoStart && metadata.descriptor_index != UINT32_MAX;
+		uint32_t    first = 0, end = 0, unbounded = 0;
+		if (bounded) {
+			const auto slot  = PackU64(state, EmitShaderDataDwordLoad(state, track + 2u + 2u * metadata.descriptor_index),
+			                           EmitShaderDataDwordLoad(state, track + 3u + 2u * metadata.descriptor_index));
+			const auto pages = Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u));
+			first     = Binary(state, spv::OpBitwiseAnd, TypeU64(state), slot, ConstantU64(state, (uint64_t {1} << 40u) - 1u));
+			end       = Binary(state, spv::OpIAdd, TypeU64(state), first,
+			                   Binary(state, spv::OpShiftLeftLogical, TypeU64(state), pages, ConstantU64(state, 12u)));
+			unbounded = Binary(state, spv::OpIEqual, TypeBool(state), pages, ConstantU64(state, 0u));
+		}
 		for (uint32_t component = 0; component < components; ++component) {
 			auto data = composite;
 			if (components != 1u) {
@@ -1835,8 +1918,30 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
 			const auto address = component == 0u ? base
 			                                     : Binary(state, spv::OpIAdd, TypeU64(state), base,
 			                                              ConstantU64(state, component * 4u));
-			const auto in_bounds = AndCondition(
+			auto in_bounds = AndCondition(
 			    state, valid_format, IndirectBufferInBounds(state, buffer, component * 4u, ConstantU32(state, 4u), false));
+			if (bounded) {
+				const auto inside = Binary(state, spv::OpLogicalAnd, TypeBool(state),
+				                           Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, first),
+				                           Binary(state, spv::OpULessThan, TypeBool(state), address, end));
+				const auto allowed = Binary(state, spv::OpLogicalOr, TypeBool(state), unbounded, inside);
+				const auto dropped = Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds,
+				                            Unary(state, spv::OpLogicalNot, TypeBool(state), allowed));
+				if (component == 0u) {
+					EmitIfCondition(state, dropped, [&]() {
+						const auto bitmap = PackU64(state, EmitShaderDataDwordLoad(state, track), EmitShaderDataDwordLoad(state, track + 1u));
+						EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), bitmap, ConstantU64(state, 0u)), [&]() {
+							const uint64_t page   = (ShaderRecompiler::WriteTrackCoverage >> 12u) - 1u - (state.program.shader_hash & 1023u);
+							const auto     target = Binary(state, spv::OpIAdd, TypeU64(state), bitmap, ConstantU64(state, (page >> 5u) * 4u));
+							const auto     flag   = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), target);
+							state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(), flag,
+							                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
+							                          ConstantU32(state, 1u << static_cast<uint32_t>(page & 31u)));
+						});
+					});
+				}
+				in_bounds = Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds, allowed);
+			}
 			EmitIfCondition(state, in_bounds, [&]() {
 				const auto bda     = GetBdaPointer(state, address);
 				const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
@@ -1845,6 +1950,10 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
 					state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
 					constexpr uint32_t alignment = sizeof(uint32_t);
 					state.builder.AddFunction(spv::OpStore, pointer, data, spv::MemoryAccessAlignedMask, alignment);
+					// The host may bind an older, smaller range for this buffer (a load that forms its V# did
+					// not wait): the store itself says which page it wrote (first and last dword of the store).
+					// (No write-tracking bit: the host marks the buffer's range, or its bound, whole. RecordAddressWrite
+					// is for a binding the host makes a tracked one.)
 				});
 			});
 		}

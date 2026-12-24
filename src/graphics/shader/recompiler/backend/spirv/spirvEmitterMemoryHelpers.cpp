@@ -398,15 +398,11 @@ uint32_t EmitStorageElementInBounds(EmitterState& state, const MemoryResourceAcc
 	return EmitMemoryElementInBounds(state, access, index);
 }
 
-void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte) {
-	if (access.track_base == 0u) return;
+// Sets the write-tracking bit of the guest page of address (a U64 id) where enabled is true.
+static void RecordTrackedPage(EmitterState& state, uint32_t address, uint32_t enabled) {
 	const auto track   = state.program.bindings.write_track_dword;
-	const auto address = Binary(state, spv::OpIAdd, TypeU64(state), access.track_base,
-	                            Unary(state, spv::OpUConvert, TypeU64(state), byte));
 	const auto page    = Binary(state, spv::OpShiftRightLogical, TypeU64(state), address, ConstantU64(state, 12u));
-	// The host passes 0 for a binding it marks whole: its pages are downloaded anyway.
-	const auto valid = Binary(state, spv::OpLogicalAnd, TypeBool(state),
-	                          Binary(state, spv::OpINotEqual, TypeBool(state), access.track_base, ConstantU64(state, 0u)),
+	const auto valid = Binary(state, spv::OpLogicalAnd, TypeBool(state), enabled,
 	                          Binary(state, spv::OpULessThan, TypeBool(state), page,
 	                                 ConstantU64(state, ShaderRecompiler::WriteTrackCoverage >> 12u)));
 	EmitIfCondition(state, valid, [&] {
@@ -449,6 +445,25 @@ void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& acc
 		});
 		EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), same), [&] { record(mask); });
 	});
+}
+
+void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte) {
+	if (access.track_base == 0u) return;
+	const auto address = Binary(state, spv::OpIAdd, TypeU64(state), access.track_base,
+	                            Unary(state, spv::OpUConvert, TypeU64(state), byte));
+	// The host passes 0 for a binding it marks whole: its pages are downloaded anyway.
+	RecordTrackedPage(state, address,
+	                  Binary(state, spv::OpINotEqual, TypeBool(state), access.track_base, ConstantU64(state, 0u)));
+}
+
+void RecordAddressWrite(EmitterState& state, uint32_t address, uint32_t enabled) {
+	const auto track = state.program.bindings.write_track_dword;
+	if (track == IR::PushData::NoStart) return;
+	// The bitmap's address is 0 when write tracking is not compiled in or the host has none.
+	const auto bitmap = PackU64(state, EmitShaderDataDwordLoad(state, track), EmitShaderDataDwordLoad(state, track + 1u));
+	RecordTrackedPage(state, address,
+	                  Binary(state, spv::OpLogicalAnd, TypeBool(state), enabled,
+	                         Binary(state, spv::OpINotEqual, TypeBool(state), bitmap, ConstantU64(state, 0u))));
 }
 
 void RecordTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, uint32_t index) {

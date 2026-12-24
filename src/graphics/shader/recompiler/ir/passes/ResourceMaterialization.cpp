@@ -3105,6 +3105,7 @@ bool MaterializeImpl(const ResourcePlan& program, const SrtRuntime& runtime,
 		snapshot.flattened_srt = prewalk->flat;
 		if (capture_reads) reads.insert(reads.end(), prewalk->reads.begin(), prewalk->reads.end());
 		snapshot.gpu_fills.clear();
+		snapshot.window_bounds.clear();
 		walked = true;
 		diag_scope.Mark(1);
 	} else {
@@ -3112,6 +3113,8 @@ bool MaterializeImpl(const ResourcePlan& program, const SrtRuntime& runtime,
 		walked = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
 		diag_scope.Mark(1); // [diag] walker
 		snapshot.gpu_fills = SrtWalkerTakeGpuFills();
+		SrtWalkerShadowPoke(snapshot.flattened_srt);
+		snapshot.window_bounds = SrtWalkerTakeWindowBounds();
 		SrtWalkerAllowGpuFills(false);
 		if (SrtWalkerYielded()) return false; // abandoned for a queue yield: the dispatch runs again later
 	}

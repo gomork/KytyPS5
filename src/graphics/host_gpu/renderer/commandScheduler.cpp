@@ -1600,6 +1600,7 @@ void DiagBreadcrumbReport() {
 		std::fprintf(stderr, "[diag]   #%u %s 0x%016llx 0x%016llx (%u, %u, %u)\n", c.id, kinds[c.kind < 7u ? c.kind : 0u],
 		             static_cast<unsigned long long>(c.a), static_cast<unsigned long long>(c.b), c.x, c.y, c.z);
 	}
+	DiagWindowDropsAtLoss();
 	std::fflush(stderr);
 }
 

@@ -31,6 +31,8 @@ struct PreparedBindings {
 		uint64_t address = 0;
 		uint64_t size    = 0;
 		BufferId id;
+		// The range is a bound for a buffer the shader writes by address (ResourceSnapshot::window_bounds).
+		bool bound = false;
 	};
 	// What an image was resolved from; the module id fixes its resource.
 	struct ImageSource {

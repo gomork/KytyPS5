@@ -464,6 +464,10 @@ struct MemoryResourceAccess {
 // Write tracking (WriteTrackCoverage): marks the 4 KB guest page of a written element.
 void RecordTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, uint32_t index);
 void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte);
+// The same for a store by guest address (IR::MemoryInfo::window): address is a U64 id, enabled a bool id (only
+// where the host bound the buffer as a tracked range: a bit set under an untracked binding would outlive its
+// download and call the page GPU-written at the next tracked binding of it).
+void RecordAddressWrite(EmitterState& state, uint32_t address, uint32_t enabled);
 
 // default_id, when nonzero, is the value id for keys the mapping does not list.
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,

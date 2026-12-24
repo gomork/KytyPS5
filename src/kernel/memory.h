@@ -5,6 +5,9 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <utility>
+#include <vector>
+
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -149,6 +152,10 @@ bool                   SrtGpuCopyCandidate(uint64_t vaddr, uint64_t size);
 void*                  FindContiguousBacking(uint64_t vaddr, uint64_t size);
 // GPU thread: whether GPU-written bytes not yet in guest memory may cover the range (byte level).
 bool                   GpuBytesPending(uint64_t vaddr, uint64_t size);
+// GPU thread: the DWORDs BufferCache::CopyGpuDwords was asked to read back, once the GPU got there.
+void                   TakeGpuDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out);
+// GPU thread: the flag slots (shader hash & 1023) of stores by address that fell outside their bound.
+void                   TakeGpuWindowDrops(std::vector<uint32_t>& slots);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);

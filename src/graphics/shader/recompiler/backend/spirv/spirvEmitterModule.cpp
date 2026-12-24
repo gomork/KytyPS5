@@ -275,7 +275,8 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.memory_offset_dword += 2u;
 	}
 	if (std::ranges::any_of(info.buffers, [](const auto& buffer) {
-		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
+		    // (a buffer written by address records its pages too: RecordAddressWrite)
+		    return (buffer.track_writes || (buffer.by_address && buffer.written)) && buffer.descriptor_index != UINT32_MAX;
 	    })) {
 		bindings.write_track_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u + 2u * counts[static_cast<size_t>(Kind::Buffers)];
@@ -789,11 +790,11 @@ void DefineModule(EmitterState& state) {
 	    state.program.info.uses_device_address || state.program.info.ray_query ||
 	    (state.program.stage == ShaderType::Mesh && DiagMeshCounterAddress() != 0) ||
 	    std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
-		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
+		    return (buffer.track_writes || (buffer.by_address && buffer.written)) && buffer.descriptor_index != UINT32_MAX;
 	    }) ||
 	    state.program.info.uses_dispatch_threads;
 	if (std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
-		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
+		    return (buffer.track_writes || (buffer.by_address && buffer.written)) && buffer.descriptor_index != UINT32_MAX;
 	    })) {
 		// RecordTrackedWriteByte combines a wave's bits.
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);

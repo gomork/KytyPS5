@@ -1,6 +1,7 @@
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SRTWALKER_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SRTWALKER_H_
 
+#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -140,7 +141,16 @@ void        SrtWalkerClearFault();
 // the slots and the address are recorded for the renderer to copy on the GPU.
 bool                                       SrtWalkerDeferToGpu(uint64_t rip, uint64_t address);
 void                                       SrtWalkerAllowGpuFills(bool allow);
+uint64_t                                   SrtWalkerDiagWindowLoad(); // [diag]
+void                                       SrtWalkerDiagDumpWalk(const char* why); // [diag]
+uint64_t                                   SrtWalkerDiagFirstLoad();               // [diag] 0: no slow load in the walk
+// By-address windows: the bounds of the walk just made (see ResourceSnapshot::window_bounds), and the renderer's
+// report of where a buffer written by address really lay (a synchronized walk), from which the bounds are learned.
+std::vector<ResourceSnapshot::WindowBound> SrtWalkerTakeWindowBounds();
+void SrtWalkerNoteWindowRange(uint64_t shader_hash, uint32_t source, uint64_t begin, uint64_t end);
 std::vector<std::pair<uint32_t, uint64_t>> SrtWalkerTakeGpuFills();
+// [diag] KYTY_WINDOW_SHADOW=3/4: writes the recorded values over the walk's flat table.
+void                                       SrtWalkerShadowPoke(std::vector<uint32_t>& flat);
 
 // Nonnegative affine coefficients: element zero is constant, remaining elements are
 // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.
