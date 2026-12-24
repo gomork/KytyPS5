@@ -1280,7 +1280,7 @@ void GuestGpu::ThreadRun(void* data) {
 				const bool      idle       = !processing && commands == 0 && queues.empty() && master.KnownGpuTick() + 1u >= tick;
 				idle_beats                 = idle && tick == idle_tick ? idle_beats + 1u : 0u;
 				idle_tick                  = tick;
-				if (idle_beats == 3u && tick > 50000u) DiagLabelEventsDump();
+				if (idle_beats == 3u && tick > 10000u) DiagLabelEventsDump();
 			}
 			if (const auto overtaken = g_diag_labels_overtaken.load(); overtaken != 0u)
 				std::fprintf(stderr, "[diag] labels so far: %llu written at once while an earlier label to the address was queued; "
