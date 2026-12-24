@@ -830,12 +830,75 @@ void QueuedLabelSet(uint64_t vaddr, uint64_t value, uint32_t size, uint64_t seri
 	std::scoped_lock lock {g_queued_labels_mutex};
 	g_queued_labels[vaddr] = {value, size, serial};
 }
-// The label is in guest memory now (written before this call).
-void QueuedLabelLanded(uint64_t vaddr, uint64_t serial) {
+// Labels to one address reach the guest in the order the game issued them. A queued label lands when the work in
+// front of it has completed; a later label to the same address can be written AT ONCE meanwhile (its bytes lie in a
+// range a shader has been bound to write since: ExecuteReleaseMem's immediate path). The queued one must then not
+// land on top of it: the older value would stay, and a game that polls the label for the newer one waits for ever
+// (Wolverine: the main thread spins on a 64-bit sync counter while loading into gameplay, GPU idle, no error -
+// three boots of 2026-12-24). Per address: the newest serial a write at once has overtaken.
+std::unordered_map<uint64_t, uint64_t> g_label_overtaken;
+
+// [diag] The last label events, dumped by the heartbeat when the game has stopped submitting (a game that waits
+// for a label that never arrives): 'Q' queued, 'L' a queued one landed, 'S' a queued one skipped (overtaken),
+// 'I' written at once through the guest mapping, 'B' written at once to the backing store only, 'N' an end-of-pipe
+// packet that writes nothing (interrupt only).
+struct DiagLabelEvent {
+	char     kind = 0;
+	int8_t   queue = 0;
+	uint8_t  size = 0;
+	uint64_t address = 0, value = 0, serial = 0;
+	int64_t  ns = 0;
+};
+std::array<DiagLabelEvent, 512> g_diag_label_events {};
+std::atomic<uint32_t>           g_diag_label_next {0};
+void DiagLabelEventNote(char kind, uint64_t address, uint64_t value, uint32_t size, uint64_t serial) {
+	auto& e = g_diag_label_events[g_diag_label_next.fetch_add(1, std::memory_order_relaxed) % g_diag_label_events.size()];
+	e       = {kind, static_cast<int8_t>(DiagCurrentGuestQueue()), static_cast<uint8_t>(size), address, value, serial,
+	           Common::CoarseNowNs()};
+}
+void DiagLabelEventsDump() {
+	const auto next = g_diag_label_next.load(std::memory_order_relaxed);
+	const auto now  = Common::CoarseNowNs();
+	std::fprintf(stderr, "[label] the last label events (newest last; Q queued, L landed, S skipped, I at once, B at once to the "
+	             "backing store, N none):\n");
+	const auto count = std::min<uint32_t>(next, 160u);
+	for (uint32_t i = next - count; i != next; ++i) {
+		const auto& e = g_diag_label_events[i % g_diag_label_events.size()];
+		std::fprintf(stderr, "[label]   %c q%d 0x%llx <- 0x%llx (%u bytes) label %llu, %.1f ms ago\n", e.kind, e.queue,
+		             static_cast<unsigned long long>(e.address), static_cast<unsigned long long>(e.value), e.size,
+		             static_cast<unsigned long long>(e.serial), static_cast<double>(now - e.ns) / 1e6);
+	}
+}
+std::atomic<uint64_t>                  g_diag_labels_overtaken {0}, g_diag_labels_skipped {0};
+
+// A label is written to guest memory at once: queued labels to the address issued before it are void.
+void QueuedLabelOvertaken(uint64_t vaddr, uint64_t value) {
 	std::scoped_lock lock {g_queued_labels_mutex};
+	const auto       found = g_queued_labels.find(vaddr);
+	if (found == g_queued_labels.end()) return;
+	static uint32_t logged = 0;
+	if (logged++ < 24u)
+		std::fprintf(stderr, "[label] 0x%llx: value 0x%llx is written at once while value 0x%llx (label %llu) is still queued; the "
+		             "queued one will not land\n", static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(value),
+		             static_cast<unsigned long long>(found->second.value), static_cast<unsigned long long>(found->second.serial));
+	g_diag_labels_overtaken.fetch_add(1, std::memory_order_relaxed);
+	g_label_overtaken[vaddr] = g_queued_label_serial;
+	g_queued_labels.erase(found);
+}
+// A queued label is about to land: false if a later label was written at once since (it must not be written).
+// Otherwise the caller writes it now.
+bool QueuedLabelLands(uint64_t vaddr, uint64_t serial) {
+	std::scoped_lock lock {g_queued_labels_mutex};
+	if (const auto overtaken = g_label_overtaken.find(vaddr); overtaken != g_label_overtaken.end() && serial <= overtaken->second) {
+		g_diag_labels_skipped.fetch_add(1, std::memory_order_relaxed);
+		DiagLabelEventNote('S', vaddr, 0, 0, serial);
+		return false;
+	}
+	DiagLabelEventNote('L', vaddr, 0, 0, serial);
 	if (const auto found = g_queued_labels.find(vaddr); found != g_queued_labels.end() && found->second.serial == serial) {
 		g_queued_labels.erase(found);
 	}
+	return true;
 }
 
 template <typename T>
@@ -1208,6 +1271,21 @@ void GuestGpu::ThreadRun(void* data) {
 			             commands, queues.empty() ? " all empty" : queues.c_str(),
 			             static_cast<unsigned long long>(master.CurrentTick() - 1u),
 			             static_cast<unsigned long long>(master.KnownGpuTick()));
+			{
+				// [diag] The game has stopped submitting (same tick, all done, nothing queued, three beats): the last
+				// label events, once per such stall.
+				static uint64_t idle_tick = 0;
+				static uint32_t idle_beats = 0;
+				const auto      tick       = master.CurrentTick();
+				const bool      idle       = !processing && commands == 0 && queues.empty() && master.KnownGpuTick() + 1u >= tick;
+				idle_beats                 = idle && tick == idle_tick ? idle_beats + 1u : 0u;
+				idle_tick                  = tick;
+				if (idle_beats == 3u && tick > 50000u) DiagLabelEventsDump();
+			}
+			if (const auto overtaken = g_diag_labels_overtaken.load(); overtaken != 0u)
+				std::fprintf(stderr, "[diag] labels so far: %llu written at once while an earlier label to the address was queued; "
+				             "%llu queued labels did not land on top of them\n", static_cast<unsigned long long>(overtaken),
+				             static_cast<unsigned long long>(g_diag_labels_skipped.load()));
 			{
 				// [diag] Thread split: nothing was given a tick since the last beat although there is work:
 				// what each guest queue thread waits for, and the state it waits on.
@@ -2492,6 +2570,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 	if (data_sel == 0 && !interrupt) {
 		return;
 	}
+	if (data_sel == 0) DiagLabelEventNote('N', reinterpret_cast<uint64_t>(address), data, 0, interrupt_selector);
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
@@ -2511,6 +2590,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 			const auto     lazy   = buffers.RecordLazyScan();        // 0 unless lazy protection is on
 			const auto     serial = ++g_queued_label_serial;
 			QueuedLabelSet(vaddr, value, size, serial);
+			DiagLabelEventNote('Q', vaddr, value, size, serial);
 			GetScheduler().DeferLabelOperation(
 			    [&renderer = m_renderer, batch, collect, lazy, vaddr, size, value, data_sel, serial, interrupt,
 			     event_id = m_interrupt_event_id, interrupt_context_id] {
@@ -2523,9 +2603,9 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 					    renderer.GetBufferCache().PublishTrackedCollect(collect);
 					    renderer.GetBufferCache().PublishLazyScan(lazy);
 					    const uint64_t written = data_sel == 3 ? Sync::ReadReferenceClock() : value;
-					    std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
+					    // (Not on top of a later label that was written at once: QueuedLabelOvertaken.)
+					    if (QueuedLabelLands(vaddr, serial)) std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
 					    if (TraceOn()) TraceLine(fmt::format("W {:x} {}", vaddr, TraceNs()));
-					    QueuedLabelLanded(vaddr, serial);
 					    if (interrupt) renderer.TriggerInterrupt(event_id, interrupt_context_id);
 				    });
 			    });
@@ -2543,11 +2623,20 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
+		{
+			uint64_t now = 0;
+			std::memcpy(&now, value, std::min<uint64_t>(size, sizeof(now)));
+			QueuedLabelOvertaken(vaddr, now);
+		}
+		uint64_t noted = 0;
+		std::memcpy(&noted, value, std::min<uint64_t>(size, sizeof(noted)));
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
+			DiagLabelEventNote('I', vaddr, noted, static_cast<uint32_t>(size), 0);
 		} else {
+			DiagLabelEventNote('B', vaddr, noted, static_cast<uint32_t>(size), 0);
 			DiagCheckSlotWrite("release_mem(label to backing store only)", vaddr, size, 0, m_interrupt_event_id);
 		}
 	};
