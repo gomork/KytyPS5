@@ -804,6 +804,44 @@ void TraceLine(const std::string& line) {
 uint64_t g_trace_wait_ns    = 0;
 uint64_t g_trace_block_addr = 0;
 uint32_t g_trace_block_kind = 0; // 1 wait_reg_mem, 2 mem semaphore, 3 occlusion results, 5 other
+// Staged pipeline: the trace goes by UNITS. The command processor thread begins a unit with every Process() call,
+// behind every guest wait it evaluates, behind every label it notes and behind every wait for the execution; an
+// operation carries the unit that emitted it and the execution thread reports its time per unit:
+//   P unit id queue type enqueue start end blocked result block_kind block_addr   one Process() call on the
+//       command processor thread (blocked: of it waiting for the execution thread - a full queue, WaitForExecution)
+//   X unit queue first_seq last_seq start end busy gpu_wait count   the unit's operations on the execution thread
+//   N seq unit addr size known       a guest write of up to 8 bytes noted for operation seq (the unit ends with it)
+//   E unit seq begin end             the command processor waited for operation seq; unit = the one behind the wait
+//   R queue addr time passed unit    unit = the one behind the wait
+//   K start end gpu_wait nested      nested = of it operations run inside the command (they are in their X)
+std::atomic<uint32_t> g_trace_unit {0};
+uint64_t              g_trace_cp_blocked_ns = 0; // command processor thread
+struct TraceExecUnit {                           // execution thread
+	uint32_t unit  = 0;
+	int      queue = -1;
+	uint64_t first = 0, last = 0, start = 0, end = 0, busy = 0, wait = 0, count = 0, nested = 0;
+	void     Flush() {
+		if (count != 0)
+			TraceLine(fmt::format("X {} {} {} {} {} {} {} {} {}", unit, queue, first, last, start, end, busy, wait, count));
+		count = busy = wait = 0;
+	}
+	void Add(uint32_t op_unit, int op_queue, uint64_t sequence, uint64_t t0, uint64_t t1, uint64_t gpu_wait) {
+		if (count != 0 && op_unit != unit) Flush();
+		if (count == 0) {
+			unit  = op_unit;
+			queue = op_queue;
+			first = sequence;
+			start = t0;
+		}
+		last = sequence;
+		end  = t1;
+		busy += t1 - t0;
+		wait += gpu_wait;
+		nested += t1 - t0;
+		++count;
+	}
+};
+TraceExecUnit g_trace_exec;
 
 void DiagNoteSlot(uint64_t address) {
 	std::scoped_lock lock {g_diag_slot_mutex};
@@ -1049,8 +1087,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	thread_local std::unordered_map<const void*, DiagWait> diag_waits;
 	// [diag] trace: every guest wait, also the ones that pass at once (R queue addr time passed).
 	if (TraceOn())
-		TraceLine(fmt::format("R {} {:x} {} {}", DiagCurrentGuestQueue(), reinterpret_cast<uint64_t>(addr), TraceNs(),
-		                      TestWaitRegMemValue(ReadDecision(addr), ref, mask, func) ? 1 : 0));
+		TraceLine(fmt::format("R {} {:x} {} {} {}", DiagCurrentGuestQueue(), reinterpret_cast<uint64_t>(addr), TraceNs(),
+		                      TestWaitRegMemValue(ReadDecision(addr), ref, mask, func) ? 1 : 0,
+		                      m_pipeline != nullptr ? g_trace_unit.fetch_add(1, std::memory_order_relaxed) + 1 : 0u));
 	if (TestWaitRegMemValue(ReadDecision(addr), ref, mask, func)) {
 		if (const auto found = diag_waits.find(addr); found != diag_waits.end()) {
 			const auto waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - found->second.since).count();
@@ -2919,9 +2958,29 @@ uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 		operation.diag_pick_ns    = g_diag_idle_cur_pick_ns;
 		operation.diag_emit_ns    = TraceNs();
 	}
-	m_operations.Push(std::move(operation));
+	if (TraceOn()) {
+		operation.diag_unit = g_trace_unit.load(std::memory_order_relaxed);
+		const auto begin    = TraceNs();
+		m_operations.Push(std::move(operation));
+		g_trace_cp_blocked_ns += TraceNs() - begin;
+	} else {
+		m_operations.Push(std::move(operation));
+	}
 	g_diag_pipe_emitted.fetch_add(1, std::memory_order_relaxed);
 	return sequence;
+}
+
+void GuestGpu::WaitForExecution(uint64_t sequence) {
+	// [diag] queue trace: a wait of the command processor thread for the execution thread.
+	if (g_cp_gpu != nullptr && m_executed.Load() < sequence && TraceOn()) {
+		const auto begin = TraceNs();
+		m_executed.WaitFor(sequence);
+		const auto end = TraceNs();
+		g_trace_cp_blocked_ns += end - begin;
+		TraceLine(fmt::format("E {} {} {} {}", g_trace_unit.fetch_add(1, std::memory_order_relaxed) + 1, sequence, begin, end));
+		return;
+	}
+	m_executed.WaitFor(sequence);
 }
 
 void GuestGpu::ForgetExecutedWrites() {
@@ -2934,6 +2993,10 @@ void GuestGpu::ForgetExecutedWrites() {
 }
 
 void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value) {
+	if (size <= 8u && TraceOn()) {
+		TraceLine(fmt::format("N {} {} {:x} {} {}", sequence, g_trace_unit.fetch_add(1, std::memory_order_relaxed), address, size,
+		                      value != nullptr ? 1 : 0));
+	}
 	ForgetExecutedWrites();
 	if (sequence <= m_executed.Load()) {
 		return;
@@ -2985,6 +3048,10 @@ void GuestGpu::RunUrgentCommands() {
 	}
 	if (commands.empty()) return;
 	DiagSetCurrentGuestQueue(-1);
+	const bool     trace        = TraceOn();
+	const uint64_t trace_begin  = trace ? TraceNs() : 0;
+	const uint64_t trace_wait   = g_trace_wait_ns;
+	const uint64_t trace_nested = g_trace_exec.nested;
 	const auto count = commands.size();
 	m_urgent_running = true;
 	m_urgent_batch   = static_cast<uint32_t>(count);
@@ -2995,6 +3062,9 @@ void GuestGpu::RunUrgentCommands() {
 		command();
 	}
 	m_urgent_now.clear();
+	if (trace)
+		TraceLine(fmt::format("K {} {} {} {}", trace_begin, TraceNs(), g_trace_wait_ns - trace_wait,
+		                      g_trace_exec.nested - trace_nested));
 	m_urgent_next    = 0;
 	m_urgent_running = false;
 	m_urgent_batch   = 0;
@@ -3034,6 +3104,19 @@ uint64_t GpuOperationSequence() {
 
 bool GpuPipelined() {
 	return g_gpu_pipelined.load(std::memory_order_relaxed);
+}
+
+// [diag] Not inlined and not tail calls: each stays on the stack as its guest queue's frame on the execution thread
+// (sampling profiles by queue: focus ExecuteGraphicsQueueOperation / ExecuteComputeQueueOperation).
+// External and with bodies that differ, so the linker neither drops their names nor folds them into one.
+std::atomic<uint64_t> g_diag_queue_operations[2];
+__declspec(noinline) void ExecuteGraphicsQueueOperation(GpuOperation& operation) {
+	operation.processor->Execute(operation);
+	g_diag_queue_operations[0].fetch_add(1, std::memory_order_relaxed);
+}
+__declspec(noinline) void ExecuteComputeQueueOperation(GpuOperation& operation) {
+	operation.processor->Execute(operation);
+	g_diag_queue_operations[1].fetch_add(3, std::memory_order_relaxed);
 }
 
 void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::function<void()>& before_commands) {
@@ -3096,7 +3179,20 @@ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::fun
 		}
 		auto operation = operations.TryPop();
 		if (!operation) break;
-		operation->processor->Execute(*operation);
+		const bool     trace_op    = TraceOn();
+		const uint64_t trace_begin = trace_op ? TraceNs() : 0;
+		const uint64_t trace_wait  = g_trace_wait_ns;
+		if (operation->processor == m_gfx_cp.get()) {
+			ExecuteGraphicsQueueOperation(*operation);
+		} else {
+			ExecuteComputeQueueOperation(*operation);
+		}
+		if (trace_op) {
+			g_trace_exec.Add(operation->diag_unit, DiagCurrentGuestQueue(), operation->sequence, trace_begin, TraceNs(),
+			                 g_trace_wait_ns - trace_wait);
+		} else {
+			g_trace_exec.Flush();
+		}
 		const auto sequence = operation->sequence;
 		operation.reset();
 		m_executed.Publish(sequence);
@@ -3268,7 +3364,20 @@ void GuestGpu::ExecutionThread() {
 			end_busy();
 			begin_busy();
 		}
-		operation->processor->Execute(*operation);
+		const bool     trace_op    = TraceOn();
+		const uint64_t trace_begin = trace_op ? TraceNs() : 0;
+		const uint64_t trace_wait  = g_trace_wait_ns;
+		if (operation->processor == m_gfx_cp.get()) {
+			ExecuteGraphicsQueueOperation(*operation);
+		} else {
+			ExecuteComputeQueueOperation(*operation);
+		}
+		if (trace_op) {
+			g_trace_exec.Add(operation->diag_unit, DiagCurrentGuestQueue(), operation->sequence, trace_begin, TraceNs(),
+			                 g_trace_wait_ns - trace_wait);
+		} else {
+			g_trace_exec.Flush();
+		}
 		const auto sequence = operation->sequence;
 		// Destroy the callback before the command processor may reuse what it references.
 		operation.reset();
@@ -3485,9 +3594,23 @@ void GuestGpu::PipelineLoop() {
 				g_diag_idle_drain_ns.fetch_add(g_diag_idle_drain_end_ns - enqueued, std::memory_order_relaxed);
 			}
 		}
+		const bool     trace       = TraceOn();
+		const uint64_t trace_start = trace ? TraceNs() : 0;
+		const uint32_t trace_unit  = trace ? g_trace_unit.fetch_add(1, std::memory_order_relaxed) + 1 : 0u;
+		if (trace) {
+			g_trace_block_kind    = 0;
+			g_trace_block_addr    = 0;
+			g_trace_cp_blocked_ns = 0;
+		}
 		const auto start    = std::chrono::steady_clock::now();
 		const bool complete = submission.queue_id == 0 ? ProcessGraphicsQueue(this, submission)
 		                                               : ProcessComputeQueue(this, submission);
+		if (trace)
+			TraceLine(fmt::format("P {} {} {} {} {} {} {} {} {} {} {:x}", trace_unit, submission.diag_id, submission.queue_id,
+			                      static_cast<int>(submission.type), submission.diag_enqueue_ns, trace_start, TraceNs(),
+			                      g_trace_cp_blocked_ns, complete ? 'C' : 'B',
+			                      complete ? 0u : std::max(g_trace_block_kind, 1u) + (g_trace_block_kind == 0u ? 4u : 0u),
+			                      g_trace_block_addr));
 		g_diag_pipe_cp_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                                std::chrono::steady_clock::now() - start).count()),
 		                            std::memory_order_relaxed);

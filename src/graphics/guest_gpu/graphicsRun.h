@@ -69,9 +69,9 @@ public:
 	// Guest memory the command processor decides on: true with the value of a write that has not executed yet
 	// when it is known; false (after waiting for the write when its value is not known) when memory has it.
 	bool PendingWriteValue(uint64_t address, void* value, size_t size);
-	void WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
+	void WaitForExecution(uint64_t sequence);
 	// Waits until every operation emitted so far executed.
-	void                                  WaitForExecution() { m_executed.WaitFor(m_emitted); }
+	void                                  WaitForExecution() { WaitForExecution(m_emitted); }
 	[[nodiscard]] const GpuRegisterState& NeutralState() const noexcept { return m_neutral_state; }
 
 private:
