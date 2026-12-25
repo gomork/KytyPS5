@@ -227,6 +227,19 @@ private:
 	HW::Shader                                m_neutral_shaders;
 	GpuRegisterState                          m_neutral_state;
 	std::jthread                              m_executor;
+	// Two execution threads (start-up switch: file C:/Dev/kyty_exec2_on; needs the resolve thread). Lane 0 executes
+	// the graphics queue's operations, lane 1 the compute queues'. Stage 1, STRICT ORDER: an operation runs when
+	// every operation emitted before it has executed, so the lanes take turns and nothing runs side by side yet.
+	// Commands from other threads run on whichever lane holds the renderer (m_exec_lock), in their order.
+	void ExecutionLane(uint32_t lane);
+	// Lane thread: waits until `sequence` is the next to execute; false to look at commands from other threads first.
+	bool                            WaitForTurn(uint64_t sequence);
+	bool                            m_exec2 = false;
+	Common::SpscQueue<GpuOperation> m_resolved1 {ResolvedQueueSize}; // lane 1
+	std::atomic<bool>               m_exec_lock {false};             // the renderer: held while executing
+	std::atomic<uint32_t>           m_exec_handover {0};             // lanes waiting for their turn sleep on it
+	std::atomic<uint32_t>           m_exec_sleepers {0};
+	std::jthread                    m_executor1;
 	std::jthread                              m_resolver;
 	std::jthread    m_thread;
 	std::jthread    m_compute_thread;

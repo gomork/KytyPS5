@@ -47,6 +47,7 @@ static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static thread_local bool          t_pipeline_execution = false; // the execution thread of a pipelined GPU
 static thread_local uint64_t      t_operation_sequence = 0;     // of the operation it is executing
+static thread_local uint32_t      t_exec_lane          = 0;     // two execution threads: 1 on the compute lane
 static std::atomic<bool>          g_gpu_pipelined {false};      // a pipelined GPU was started (GpuPipelined)
 
 // A stage of the staged pipeline is on unless its file exists or its environment variable is 0.
@@ -156,9 +157,19 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 			if (StageOn("C:/Dev/kyty_resolve_off", "KYTY_RESOLVE")) {
 				m_resolving = true;
 				std::fprintf(stderr, "[pipeline] resolve thread ON: the resources of draws are walked ahead of their execution\n");
+				m_exec2 = std::filesystem::exists("C:/Dev/kyty_exec2_on");
+				if (m_exec2) {
+					std::fprintf(stderr, "[exec2] two execution threads ON, stage 1: lane 0 executes the graphics queue's "
+					                     "operations, lane 1 the compute queues', in strict order (nothing side by side yet)\n");
+				}
 				m_resolver = std::jthread([this] { ResolveThread(); });
 			}
-			m_executor = std::jthread([this] { ExecutionThread(); });
+			if (m_exec2) {
+				m_executor  = std::jthread([this] { ExecutionLane(0); });
+				m_executor1 = std::jthread([this] { ExecutionLane(1); });
+			} else {
+				m_executor = std::jthread([this] { ExecutionThread(); });
+			}
 		}
 	}
 	m_thread = std::jthread(ThreadRun, this);
@@ -384,6 +395,12 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 			m_urgent_pending.fetch_add(1, std::memory_order_release);
 		}
 		(m_resolving ? m_resolved : m_operations).Interrupt();
+		if (m_exec2) {
+			// Either lane may be the one that can take the renderer, and it may sleep waiting for its turn.
+			m_resolved1.Interrupt();
+			m_exec_handover.fetch_add(1, std::memory_order_seq_cst);
+			m_exec_handover.notify_all();
+		}
 		return;
 	}
 	Common::LockGuard lock(m_queue_mutex);
@@ -3077,8 +3094,11 @@ void GuestGpu::RunUrgentCommands() {
 }
 
 bool GuestGpu::PeekOperation(uint32_t n, UpcomingOperation& out) {
-	const auto* const next = (m_resolving ? m_resolved : m_operations).PeekAt(n);
+	auto& operations       = m_exec2 && t_exec_lane == 1u ? m_resolved1 : m_resolving ? m_resolved : m_operations;
+	const auto* const next = operations.PeekAt(n);
 	if (next == nullptr) return false;
+	// Two execution lanes: only what follows the running operation with no operation of the other lane between.
+	if (m_exec2 && next->sequence != t_operation_sequence + n + 1u) return false;
 	out          = {};
 	out.sequence = next->sequence;
 	if (next->kind != GpuOperationKind::DispatchDirect && next->kind != GpuOperationKind::DispatchIndirect) return true;
@@ -3122,7 +3142,7 @@ __declspec(noinline) void ExecuteComputeQueueOperation(GpuOperation& operation) 
 void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::function<void()>& before_commands) {
 	EXIT_IF(!m_urgent_running || m_executing_nested);
 	m_executing_nested = true;
-	auto&    operations = m_resolving ? m_resolved : m_operations;
+	auto&    operations = m_exec2 && t_exec_lane == 1u ? m_resolved1 : m_resolving ? m_resolved : m_operations;
 	uint32_t count      = 0;
 	while (waiting()) {
 		// The commands behind the caller's in its batch come first, in their order. They used to run after
@@ -3173,6 +3193,8 @@ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::fun
 		// caller's command would stay open for as long.
 		const auto* const next = operations.TryPeek();
 		if (next == nullptr) break;
+		// Two execution lanes: not past an operation of the other lane.
+		if (m_exec2 && next->sequence != m_executed.Load() + 1u) break;
 		if ((next->kind == GpuOperationKind::DispatchDirect || next->kind == GpuOperationKind::DispatchIndirect) &&
 		    next->state.shaders != nullptr && RenderExecutor::DispatchWaits(next->state.shaders->GetCs().cs_regs.data_addr)) {
 			break;
@@ -3391,6 +3413,168 @@ void GuestGpu::ExecutionThread() {
 	g_gpu_state = nullptr;
 }
 
+// Two execution threads (m_exec2), stage 1. A lane executes the operations of its guest queues in the order the
+// command processor emitted them, and only when every operation before one has executed: the lanes take turns
+// (strict order). The lane that executes holds the renderer (m_exec_lock); commands other threads send run on
+// whichever lane holds it, between two operations, in the order they came.
+bool GuestGpu::WaitForTurn(uint64_t sequence) {
+	const auto commands = [this] {
+		// (While the other lane holds the renderer it runs them itself before its next operation.)
+		return (m_urgent_pending.load(std::memory_order_acquire) != 0 || m_pending_fast.load(std::memory_order_relaxed) != 0) &&
+		       !m_exec_lock.load(std::memory_order_relaxed);
+	};
+	Common::SpinWait spin;
+	do {
+		if (m_executed.Load() + 1u == sequence) return true;
+		if (commands()) return false;
+	} while (spin.Spin());
+	for (;;) {
+		const auto seen = m_exec_handover.load(std::memory_order_seq_cst);
+		m_exec_sleepers.fetch_add(1, std::memory_order_seq_cst);
+		if (m_executed.Load() + 1u != sequence && !commands()) {
+			m_exec_handover.wait(seen, std::memory_order_seq_cst);
+		}
+		m_exec_sleepers.fetch_sub(1, std::memory_order_seq_cst);
+		if (m_executed.Load() + 1u == sequence) return true;
+		if (commands()) return false;
+	}
+}
+
+void GuestGpu::ExecutionLane(uint32_t lane) {
+	KYTY_PROFILER_THREAD("Thread_GpuExecuteLane");
+	g_gpu_state          = this;
+	t_pipeline_execution = true;
+	t_exec_lane          = lane;
+	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
+	DiagMarkGpuThread();
+	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("GPU: execution lane {} assigned to the core of logical processor {}.\n", lane, processor));
+	}
+	auto&      operations = lane == 0u ? m_resolved : m_resolved1;
+	const auto lock       = [this] {
+        while (m_exec_lock.exchange(true, std::memory_order_acquire)) Common::SpinPause();
+	};
+	const auto try_lock = [this] {
+		return !m_exec_lock.load(std::memory_order_relaxed) && !m_exec_lock.exchange(true, std::memory_order_acquire);
+	};
+	const auto unlock = [this] { m_exec_lock.store(false, std::memory_order_release); };
+	// With the renderer: the commands other threads sent.
+	const auto serve = [this] {
+		if (m_urgent_pending.load(std::memory_order_acquire) != 0) RunUrgentCommands();
+		if (m_pending_fast.load(std::memory_order_relaxed) != 0) ServeFastRequests();
+	};
+	// After a turn: the other lane may sleep waiting for its own, and the command processor for an operation.
+	const auto hand_over = [this] {
+		m_executed.Notify();
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		if (m_exec_sleepers.load(std::memory_order_seq_cst) != 0) {
+			m_exec_handover.fetch_add(1, std::memory_order_seq_cst);
+			m_exec_handover.notify_all();
+		}
+	};
+	// [diag] "[diag] exec lane 2s"
+	uint64_t diag_last = TraceNs(), diag_ops = 0, diag_turns = 0, diag_hold_ns = 0, diag_wait_ns = 0, diag_waits = 0;
+	uint64_t diag_command_turns = 0;
+	const auto report = [&](uint64_t now) {
+		if (now - diag_last < 2'000'000'000ull) return;
+		const double seconds = static_cast<double>(now - diag_last) / 1e9;
+		diag_last            = now;
+		std::fprintf(stderr,
+		             "[diag] exec lane %u 2s: %llu operations in %llu turns, holding the renderer %.0f ms/s, waiting for its "
+		             "turn %.0f ms/s in %llu waits, %llu turns for commands of other threads only\n",
+		             lane, static_cast<unsigned long long>(diag_ops), static_cast<unsigned long long>(diag_turns),
+		             static_cast<double>(diag_hold_ns) / 1e6 / seconds, static_cast<double>(diag_wait_ns) / 1e6 / seconds,
+		             static_cast<unsigned long long>(diag_waits), static_cast<unsigned long long>(diag_command_turns));
+		if (lane == 0u) {
+			// (The line the per-operation scripts read; "busy" is this lane's own time.)
+			std::fprintf(stderr,
+			             "[diag] pipeline 2s: command processor thread %.0f ms/s in submissions, %llu operations emitted; "
+			             "execution thread busy %.0f ms/s, %llu commands from other threads\n",
+			             static_cast<double>(g_diag_pipe_cp_ns.exchange(0)) / 1e6 / seconds,
+			             static_cast<unsigned long long>(g_diag_pipe_emitted.exchange(0)),
+			             static_cast<double>(diag_hold_ns) / 1e6 / seconds,
+			             static_cast<unsigned long long>(g_diag_pipe_urgent.exchange(0)));
+		}
+		diag_ops = diag_turns = diag_hold_ns = diag_wait_ns = diag_waits = diag_command_turns = 0;
+	};
+	for (;;) {
+		if ((m_urgent_pending.load(std::memory_order_acquire) != 0 || m_pending_fast.load(std::memory_order_relaxed) != 0) &&
+		    try_lock()) {
+			const auto begin = TraceNs();
+			serve();
+			const auto end = TraceNs();
+			DiagAddGpuThreadWork(end - begin);
+			unlock();
+			hand_over();
+			diag_hold_ns += end - begin;
+			++diag_command_turns;
+			report(end);
+		}
+		const GpuOperation* next = operations.TryPeek();
+		if (next == nullptr) {
+			m_executed.Notify();
+			next = operations.WaitPeek();
+			if (next == nullptr) {
+				if (operations.IsStopped()) {
+					break;
+				}
+				// Interrupted for commands from other threads.
+				continue;
+			}
+		}
+		if (m_executed.Load() + 1u != next->sequence) {
+			const auto begin = TraceNs();
+			const bool turn  = WaitForTurn(next->sequence);
+			diag_wait_ns += TraceNs() - begin;
+			++diag_waits;
+			if (!turn) continue;
+		}
+		lock();
+		const auto hold_begin = TraceNs();
+		uint32_t   unnotified = 0;
+		for (;;) {
+			serve();
+			// (A command that waited may have executed operations of this lane itself: ExecuteWhile.)
+			next = operations.TryPeek();
+			if (next == nullptr || next->sequence != m_executed.Load() + 1u) break;
+			auto operation = operations.TryPop();
+			const bool     trace_op    = TraceOn();
+			const uint64_t trace_begin = trace_op ? TraceNs() : 0;
+			const uint64_t trace_wait  = g_trace_wait_ns;
+			if (operation->processor == m_gfx_cp.get()) {
+				ExecuteGraphicsQueueOperation(*operation);
+			} else {
+				ExecuteComputeQueueOperation(*operation);
+			}
+			if (trace_op) {
+				g_trace_exec.Add(operation->diag_unit, DiagCurrentGuestQueue(), operation->sequence, trace_begin, TraceNs(),
+				                 g_trace_wait_ns - trace_wait);
+			} else {
+				g_trace_exec.Flush();
+			}
+			const auto sequence = operation->sequence;
+			// Destroy the callback before the command processor may reuse what it references.
+			operation.reset();
+			m_executed.Publish(sequence);
+			++diag_ops;
+			if (++unnotified >= 16u) {
+				m_executed.Notify();
+				unnotified = 0;
+			}
+		}
+		const auto hold_end = TraceNs();
+		DiagAddGpuThreadWork(hold_end - hold_begin);
+		unlock();
+		hand_over();
+		diag_hold_ns += hold_end - hold_begin;
+		++diag_turns;
+		report(hold_end);
+	}
+	m_executed.Notify();
+	g_gpu_state = nullptr;
+}
+
 // Between the command processor thread and the execution thread: resolves what the draws that come up will need
 // (RenderExecutor::ResolveDrawAhead) from their register snapshots, which stay valid until the draws executed,
 // and forwards every operation in order.
@@ -3494,9 +3678,14 @@ void GuestGpu::ResolveThread() {
 			}
 			default: break;
 		}
-		m_resolved.Push(std::move(*operation));
+		if (m_exec2 && operation->processor != m_gfx_cp.get()) {
+			m_resolved1.Push(std::move(*operation));
+		} else {
+			m_resolved.Push(std::move(*operation));
+		}
 	}
 	m_resolved.Stop();
+	m_resolved1.Stop();
 }
 
 void GuestGpu::StopExecution() {
@@ -3506,6 +3695,9 @@ void GuestGpu::StopExecution() {
 	}
 	if (m_executor.joinable()) {
 		m_executor.join();
+	}
+	if (m_executor1.joinable()) {
+		m_executor1.join();
 	}
 }
 

@@ -255,6 +255,19 @@ public:
 		return Element(head);
 	}
 
+	// Consumer: waits as Pop() does and returns the element it would return, left in the ring; null where Pop()
+	// returns nothing (stopped and empty, or interrupted while empty).
+	[[nodiscard]] const T* WaitPeek() {
+		const auto head = m_head.load(std::memory_order_relaxed);
+		if (m_consumer_tail == head) {
+			m_consumer_tail = m_tail.load(std::memory_order_acquire);
+			if (m_consumer_tail == head && !WaitForElement(head)) {
+				return nullptr;
+			}
+		}
+		return Element(head);
+	}
+
 	// Consumer: the element n places behind the one Pop() would return next, left in the ring, or null while the
 	// ring does not hold that many. It stays valid until the consumer pops it.
 	[[nodiscard]] const T* PeekAt(uint64_t n) {
