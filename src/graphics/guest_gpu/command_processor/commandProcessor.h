@@ -119,7 +119,10 @@ public:
 	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
 	void RunGarbageCollector();
 	// Runs a host command in operation order.
-	void EmitHostCommand(GpuCallback&& callback) { EmitCallback(std::move(callback)); }
+	void EmitHostCommand(GpuCallback&& callback) {
+		m_emit_barrier = true;
+		EmitCallback(std::move(callback));
+	}
 
 	void WaitForRewind(bool valid);
 
@@ -226,6 +229,7 @@ private:
 	uint64_t       m_dispatch_indirect_args_base_addr = 0;
 	GpuNumInstances m_num_instances;
 	bool            m_ctx_dirty       = true;
+	bool            m_emit_barrier    = false; // the next operation made is a host command (EmitHostCommand)
 	bool            m_ucfg_dirty      = true;
 	bool            m_sh_ctx_dirty    = true;
 	bool            m_end_draw_window = false;

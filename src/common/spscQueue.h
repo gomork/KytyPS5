@@ -107,6 +107,15 @@ public:
 
 	void Publish(uint64_t value) noexcept { m_value.store(value, std::memory_order_release); }
 
+	// Any thread: raises the value to `value` when it is lower. For a counter several threads advance: it never
+	// goes back.
+	void PublishMax(uint64_t value) noexcept {
+		auto current = m_value.load(std::memory_order_relaxed);
+		while (current < value &&
+		       !m_value.compare_exchange_weak(current, value, std::memory_order_release, std::memory_order_relaxed)) {
+		}
+	}
+
 	void Notify() noexcept {
 		std::atomic_thread_fence(std::memory_order_seq_cst);
 		auto registered = m_wait_target.load(std::memory_order_relaxed);

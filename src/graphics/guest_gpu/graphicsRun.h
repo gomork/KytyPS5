@@ -65,10 +65,11 @@ public:
 	uint64_t EmitOperation(GpuOperation&& operation);
 	// The guest memory an emitted operation writes, and the value it writes when that is known when the
 	// operation is emitted (`value` null otherwise, or larger than 8 bytes).
-	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value);
+	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value, uint32_t lane = 0);
 	// Guest memory the command processor decides on: true with the value of a write that has not executed yet
 	// when it is known; false (after waiting for the write when its value is not known) when memory has it.
-	bool PendingWriteValue(uint64_t address, void* value, size_t size);
+	// (lane: of the command processor that asks, with two execution lanes.)
+	bool PendingWriteValue(uint64_t address, void* value, size_t size, uint32_t lane = 0);
 	void WaitForExecution(uint64_t sequence);
 	// Waits until every operation emitted so far executed.
 	void                                  WaitForExecution() { WaitForExecution(m_emitted); }
@@ -145,10 +146,21 @@ private:
 	class TurnLock {
 	public:
 		void Lock();
+		// As Lock(), but spins for the pipeline's spin budget before it sleeps (two execution lanes: the holder
+		// hands over within a time slice).
+		void LockPatient();
 		void Unlock();
 
 		[[nodiscard]] uint64_t DiagServing() const noexcept { return m_serving.load(std::memory_order_relaxed); }
 		[[nodiscard]] uint64_t DiagNext() const noexcept { return m_next.load(std::memory_order_relaxed); }
+		// True with the lock taken when nobody holds or waits for it.
+		[[nodiscard]] bool TryLock() noexcept {
+			auto serving = m_serving.load(std::memory_order_acquire);
+			return m_next.compare_exchange_strong(serving, serving + 1u, std::memory_order_acq_rel);
+		}
+		[[nodiscard]] bool IsFree() const noexcept {
+			return m_next.load(std::memory_order_relaxed) == m_serving.load(std::memory_order_relaxed);
+		}
 		[[nodiscard]] bool HasWaiter() const noexcept {
 			return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1u;
 		}
@@ -202,6 +214,7 @@ private:
 		uint64_t address  = 0;
 		uint64_t size     = 0;
 		bool     known    = false;
+		uint8_t  lane     = 0; // two execution lanes: of the operation
 		uint8_t  value[8] = {};
 	};
 	static constexpr size_t OperationQueueSize   = 256;
@@ -227,18 +240,32 @@ private:
 	HW::Shader                                m_neutral_shaders;
 	GpuRegisterState                          m_neutral_state;
 	std::jthread                              m_executor;
-	// Two execution threads (start-up switch: file C:/Dev/kyty_exec2_on; needs the resolve thread). Lane 0 executes
-	// the graphics queue's operations, lane 1 the compute queues'. Stage 1, STRICT ORDER: an operation runs when
-	// every operation emitted before it has executed, so the lanes take turns and nothing runs side by side yet.
-	// Commands from other threads run on whichever lane holds the renderer (m_exec_lock), in their order.
+	// Two execution threads (start-up switch: file C:/Dev/kyty_exec2_on or KYTY_EXEC2=1; needs the resolve thread).
+	// Lane 0 executes the graphics queue's operations, lane 1 the compute queues'. Each lane keeps its own order;
+	// an operation also waits for the operation of the OTHER lane its `after` names. Strict order (stage 1): that is
+	// the last one emitted before it, so the lanes take turns. Free order (stage 2A, run-time file
+	// C:/Dev/kyty_exec2free_on): only the one a guest synchronisation names (a wait or condition the command
+	// processor decided on a write of the other lane that had not executed), and all of them for host commands.
+	// The lane that executes holds the renderer (m_turn); commands from other threads run on whichever lane holds
+	// it, in their order. Nothing runs side by side yet.
 	void ExecutionLane(uint32_t lane);
-	// Lane thread: waits until `sequence` is the next to execute; false to look at commands from other threads first.
-	bool                            WaitForTurn(uint64_t sequence);
-	bool                            m_exec2 = false;
-	Common::SpscQueue<GpuOperation> m_resolved1 {ResolvedQueueSize}; // lane 1
-	std::atomic<bool>               m_exec_lock {false};             // the renderer: held while executing
-	std::atomic<uint32_t>           m_exec_handover {0};             // lanes waiting for their turn sleep on it
-	std::atomic<uint32_t>           m_exec_sleepers {0};
+	// Lane thread: waits until the other lane executed `after`; false to look at commands from other threads first.
+	bool WaitForLane(uint32_t other, uint64_t after);
+	// Raises m_executed to the sequence up to which EVERY operation has executed.
+	void                                 PublishPrefix();
+	[[nodiscard]] bool                   WriteExecuted(const GuestWrite& write) const;
+	bool                                 m_exec2 = false;
+	Common::SpscQueue<GpuOperation>      m_resolved1 {ResolvedQueueSize}; // lane 1
+	std::atomic<uint32_t>                m_exec_handover {0};             // lanes waiting for the other sleep on it
+	std::atomic<uint32_t>                m_exec_sleepers {0};
+	std::array<std::atomic<uint64_t>, 2> m_lane_done {};   // last operation the lane executed
+	std::array<std::atomic<uint64_t>, 2> m_lane_next {};   // its next one, 0 when its queue was empty
+	std::array<std::atomic<uint64_t>, 2> m_lane_pushed {}; // resolve thread: last one handed to the lane
+	std::atomic<uint64_t>                m_routed {0};     // resolve thread: last one handed to any lane
+	// Command processor thread: the last operation emitted per lane, and per lane the newest operation of the other
+	// lane a guest synchronisation of its queues named.
+	std::array<uint64_t, 2> m_last_emitted {};
+	std::array<uint64_t, 2> m_sync_after {};
 	std::jthread                    m_executor1;
 	std::jthread                              m_resolver;
 	std::jthread    m_thread;

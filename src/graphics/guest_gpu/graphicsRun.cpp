@@ -158,9 +158,11 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 				m_resolving = true;
 				std::fprintf(stderr, "[pipeline] resolve thread ON: the resources of draws are walked ahead of their execution\n");
 				m_exec2 = std::filesystem::exists("C:/Dev/kyty_exec2_on");
+				if (const char* value = std::getenv("KYTY_EXEC2"); value != nullptr && value[0] == '1') m_exec2 = true;
 				if (m_exec2) {
 					std::fprintf(stderr, "[exec2] two execution threads ON, stage 1: lane 0 executes the graphics queue's "
-					                     "operations, lane 1 the compute queues', in strict order (nothing side by side yet)\n");
+					                     "operations, lane 1 the compute queues', in strict order unless C:/Dev/kyty_exec2free_on exists "
+					                     "(nothing side by side yet)\n");
 				}
 				m_resolver = std::jthread([this] { ResolveThread(); });
 			}
@@ -194,6 +196,16 @@ void GuestGpu::TurnLock::Lock() {
 		} else {
 			m_serving.wait(serving, std::memory_order_acquire);
 		}
+	}
+}
+
+void GuestGpu::TurnLock::LockPatient() {
+	const auto       ticket = m_next.fetch_add(1, std::memory_order_acq_rel);
+	Common::SpinWait spin;
+	for (;;) {
+		const auto serving = m_serving.load(std::memory_order_acquire);
+		if (serving == ticket) return;
+		if (!spin.Spin()) m_serving.wait(serving, std::memory_order_acquire);
 	}
 }
 
@@ -625,6 +637,7 @@ GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {
 	operation.processor       = this;
 	operation.num_instances   = m_num_instances;
 	operation.end_draw_window = std::exchange(m_end_draw_window, false);
+	operation.barrier         = std::exchange(m_emit_barrier, false);
 	if (m_pipeline == nullptr) {
 		operation.state = {&m_ctx, &m_ucfg, &m_sh_ctx};
 	} else if (kind == GpuOperationKind::Callback) {
@@ -684,7 +697,9 @@ void CommandProcessor::RunOnExecution(GpuCallback&& callback) {
 }
 
 void CommandProcessor::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value) {
-	if (m_pipeline != nullptr && size != 0) m_pipeline->NoteGuestWrite(sequence, address, size, value);
+	if (m_pipeline != nullptr && size != 0) {
+		m_pipeline->NoteGuestWrite(sequence, address, size, value, IsAsyncComputeQueue() ? 1u : 0u);
+	}
 }
 
 void CommandProcessor::Execute(GpuOperation& operation) {
@@ -1071,7 +1086,9 @@ template <typename T>
 T CommandProcessor::ReadDecision(const T* addr) {
 	if (m_pipeline != nullptr) {
 		T value {};
-		if (m_pipeline->PendingWriteValue(reinterpret_cast<uint64_t>(addr), &value, sizeof(T))) return value;
+		if (m_pipeline->PendingWriteValue(reinterpret_cast<uint64_t>(addr), &value, sizeof(T), IsAsyncComputeQueue() ? 1u : 0u)) {
+			return value;
+		}
 	}
 	return ReadLabel(addr);
 }
@@ -2967,9 +2984,31 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 
 // ---- Pipelined GPU (staged pipeline, first stage; ported from the KytyPS5-GTA fork and adapted) ----
 
+// Two execution lanes, free order (stage 2A): run-time file C:/Dev/kyty_exec2free_on. Command processor thread.
+static bool Exec2Free() {
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_exec2free_on");
+	}
+	return on;
+}
+static std::atomic<uint64_t> g_diag_exec2_free_ops {0}, g_diag_exec2_synced {0};
+
 uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	const auto sequence = ++m_emitted;
 	operation.sequence  = sequence;
+	if (m_exec2) {
+		const uint32_t lane = operation.processor == m_gfx_cp.get() ? 0u : 1u;
+		if (operation.barrier || !Exec2Free()) {
+			operation.after = m_last_emitted[1u - lane];
+		} else {
+			operation.after = m_sync_after[lane];
+			g_diag_exec2_free_ops.fetch_add(1, std::memory_order_relaxed);
+		}
+		m_last_emitted[lane] = sequence;
+	}
 	if (DiagIdleOn()) {
 		operation.diag_enqueue_ns = g_diag_idle_cur_enqueue_ns;
 		operation.diag_pick_ns    = g_diag_idle_cur_pick_ns;
@@ -3000,8 +3039,20 @@ void GuestGpu::WaitForExecution(uint64_t sequence) {
 	m_executed.WaitFor(sequence);
 }
 
+// Two execution lanes: a write is in guest memory once ITS lane executed it, whatever the other lane still owes.
+bool GuestGpu::WriteExecuted(const GuestWrite& write) const {
+	return m_lane_done[write.lane].load(std::memory_order_acquire) >= write.sequence;
+}
+
 void GuestGpu::ForgetExecutedWrites() {
 	// Executed writes are in guest memory now (or, labels, in the queued labels the command processor reads).
+	if (m_exec2) {
+		while (m_pending_count != 0 && WriteExecuted(m_pending_writes[m_pending_first])) {
+			m_pending_first = (m_pending_first + 1) % PendingWriteCapacity;
+			m_pending_count--;
+		}
+		return;
+	}
 	const auto executed = m_executed.Load();
 	while (m_pending_count != 0 && m_pending_writes[m_pending_first].sequence <= executed) {
 		m_pending_first = (m_pending_first + 1) % PendingWriteCapacity;
@@ -3009,13 +3060,13 @@ void GuestGpu::ForgetExecutedWrites() {
 	}
 }
 
-void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value) {
+void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value, uint32_t lane) {
 	if (size <= 8u && TraceOn()) {
 		TraceLine(fmt::format("N {} {} {:x} {} {}", sequence, g_trace_unit.fetch_add(1, std::memory_order_relaxed), address, size,
 		                      value != nullptr ? 1 : 0));
 	}
 	ForgetExecutedWrites();
-	if (sequence <= m_executed.Load()) {
+	if (m_exec2 ? m_lane_done[lane & 1u].load(std::memory_order_acquire) >= sequence : sequence <= m_executed.Load()) {
 		return;
 	}
 	if (m_pending_count == PendingWriteCapacity) {
@@ -3024,6 +3075,7 @@ void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size
 	}
 	auto& write = m_pending_writes[(m_pending_first + m_pending_count) % PendingWriteCapacity];
 	write       = {.sequence = sequence, .address = address, .size = size};
+	write.lane  = static_cast<uint8_t>(lane & 1u);
 	if (value != nullptr && size <= sizeof(write.value)) {
 		write.known = true;
 		std::memcpy(write.value, value, size);
@@ -3031,7 +3083,7 @@ void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size
 	m_pending_count++;
 }
 
-bool GuestGpu::PendingWriteValue(uint64_t address, void* value, size_t size) {
+bool GuestGpu::PendingWriteValue(uint64_t address, void* value, size_t size, uint32_t lane) {
 	ForgetExecutedWrites();
 	const auto begin = address;
 	const auto end   = begin + size;
@@ -3041,8 +3093,18 @@ bool GuestGpu::PendingWriteValue(uint64_t address, void* value, size_t size) {
 		if (write.address >= end || write.address + write.size <= begin) {
 			continue;
 		}
+		// (Two lanes: one that executed behind an older one of the other lane is in memory - the guest may have
+		// written the address again since.)
+		if (m_exec2 && WriteExecuted(write)) {
+			continue;
+		}
 		if (write.known && write.address <= begin && end <= write.address + write.size) {
 			std::memcpy(value, write.value + (begin - write.address), size);
+			// Two lanes: what this queue emits from here on was decided on that write, so it comes after it.
+			if (m_exec2 && write.lane != (lane & 1u) && write.sequence > m_sync_after[lane & 1u]) {
+				m_sync_after[lane & 1u] = write.sequence;
+				g_diag_exec2_synced.fetch_add(1, std::memory_order_relaxed);
+			}
 			return true;
 		}
 		// The value is only known once the write executed.
@@ -3194,7 +3256,7 @@ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::fun
 		const auto* const next = operations.TryPeek();
 		if (next == nullptr) break;
 		// Two execution lanes: not past an operation of the other lane.
-		if (m_exec2 && next->sequence != m_executed.Load() + 1u) break;
+		if (m_exec2 && m_lane_done[1u - t_exec_lane].load(std::memory_order_acquire) < next->after) break;
 		if ((next->kind == GpuOperationKind::DispatchDirect || next->kind == GpuOperationKind::DispatchIndirect) &&
 		    next->state.shaders != nullptr && RenderExecutor::DispatchWaits(next->state.shaders->GetCs().cs_regs.data_addr)) {
 			break;
@@ -3217,7 +3279,14 @@ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::fun
 		}
 		const auto sequence = operation->sequence;
 		operation.reset();
-		m_executed.Publish(sequence);
+		if (m_exec2) {
+			m_lane_done[t_exec_lane].store(sequence, std::memory_order_seq_cst);
+			const auto* const following = operations.TryPeek();
+			m_lane_next[t_exec_lane].store(following != nullptr ? following->sequence : 0u, std::memory_order_release);
+			PublishPrefix();
+		} else {
+			m_executed.Publish(sequence);
+		}
 		if ((++count & 15u) == 0u) m_executed.Notify();
 	}
 	m_executed.Notify();
@@ -3413,31 +3482,54 @@ void GuestGpu::ExecutionThread() {
 	g_gpu_state = nullptr;
 }
 
-// Two execution threads (m_exec2), stage 1. A lane executes the operations of its guest queues in the order the
-// command processor emitted them, and only when every operation before one has executed: the lanes take turns
-// (strict order). The lane that executes holds the renderer (m_exec_lock); commands other threads send run on
+// Two execution threads (m_exec2). A lane executes the operations of its guest queues in the order the command
+// processor emitted them; an operation also waits until the other lane executed the operation its `after` names
+// (GuestGpu::EmitOperation: the last one emitted before it in strict order, the last one a guest synchronisation
+// named in free order). The lane that executes holds the renderer (m_turn); commands other threads send run on
 // whichever lane holds it, between two operations, in the order they came.
-bool GuestGpu::WaitForTurn(uint64_t sequence) {
+bool GuestGpu::WaitForLane(uint32_t other, uint64_t after) {
+	const auto ready    = [&] { return m_lane_done[other].load(std::memory_order_acquire) >= after; };
 	const auto commands = [this] {
 		// (While the other lane holds the renderer it runs them itself before its next operation.)
 		return (m_urgent_pending.load(std::memory_order_acquire) != 0 || m_pending_fast.load(std::memory_order_relaxed) != 0) &&
-		       !m_exec_lock.load(std::memory_order_relaxed);
+		       m_turn.IsFree();
 	};
 	Common::SpinWait spin;
 	do {
-		if (m_executed.Load() + 1u == sequence) return true;
+		if (ready()) return true;
 		if (commands()) return false;
 	} while (spin.Spin());
 	for (;;) {
 		const auto seen = m_exec_handover.load(std::memory_order_seq_cst);
 		m_exec_sleepers.fetch_add(1, std::memory_order_seq_cst);
-		if (m_executed.Load() + 1u != sequence && !commands()) {
+		if (!ready() && !commands()) {
 			m_exec_handover.wait(seen, std::memory_order_seq_cst);
 		}
 		m_exec_sleepers.fetch_sub(1, std::memory_order_seq_cst);
-		if (m_executed.Load() + 1u == sequence) return true;
+		if (ready()) return true;
 		if (commands()) return false;
 	}
+}
+
+void GuestGpu::PublishPrefix() {
+	uint64_t prefix = ~uint64_t {0};
+	for (uint32_t lane = 0; lane < 2u; ++lane) {
+		uint64_t frontier = 0;
+		if (const auto next = m_lane_next[lane].load(std::memory_order_acquire); next != 0u) {
+			// Everything of the lane before the operation at its head has executed.
+			frontier = next - 1u;
+		} else {
+			// Its queue was empty when it last looked. If it executed the last operation handed to it, all of its
+			// operations among those handed out have executed. (Read in this order - the resolve thread stores
+			// "handed to the lane" before the push and "handed out" after it.)
+			const auto routed = m_routed.load(std::memory_order_acquire);
+			const auto pushed = m_lane_pushed[lane].load(std::memory_order_acquire);
+			const auto done   = m_lane_done[lane].load(std::memory_order_acquire);
+			frontier          = done == pushed ? routed : done;
+		}
+		prefix = std::min(prefix, frontier);
+	}
+	m_executed.PublishMax(prefix);
 }
 
 void GuestGpu::ExecutionLane(uint32_t lane) {
@@ -3451,23 +3543,20 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 		Log::WriteToConsoleAndLog(
 		    fmt::format("GPU: execution lane {} assigned to the core of logical processor {}.\n", lane, processor));
 	}
-	auto&      operations = lane == 0u ? m_resolved : m_resolved1;
-	const auto lock       = [this] {
-        while (m_exec_lock.exchange(true, std::memory_order_acquire)) Common::SpinPause();
-	};
-	const auto try_lock = [this] {
-		return !m_exec_lock.load(std::memory_order_relaxed) && !m_exec_lock.exchange(true, std::memory_order_acquire);
-	};
-	const auto unlock = [this] { m_exec_lock.store(false, std::memory_order_release); };
+	const uint32_t other      = 1u - lane;
+	auto&          operations = lane == 0u ? m_resolved : m_resolved1;
+	// A lane that could go on hands the renderer over after this long when the other one waits for it.
+	static const uint64_t slice_ns = [] {
+		const char* value = std::getenv("KYTY_EXEC2_SLICE_US");
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 300u) * 1000u;
+	}();
 	// With the renderer: the commands other threads sent.
 	const auto serve = [this] {
 		if (m_urgent_pending.load(std::memory_order_acquire) != 0) RunUrgentCommands();
 		if (m_pending_fast.load(std::memory_order_relaxed) != 0) ServeFastRequests();
 	};
-	// After a turn: the other lane may sleep waiting for its own, and the command processor for an operation.
-	const auto hand_over = [this] {
-		m_executed.Notify();
-		std::atomic_thread_fence(std::memory_order_seq_cst);
+	// The other lane may sleep waiting for an operation of this one, and the command processor for the prefix.
+	const auto wake = [this] {
 		if (m_exec_sleepers.load(std::memory_order_seq_cst) != 0) {
 			m_exec_handover.fetch_add(1, std::memory_order_seq_cst);
 			m_exec_handover.notify_all();
@@ -3475,17 +3564,21 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 	};
 	// [diag] "[diag] exec lane 2s"
 	uint64_t diag_last = TraceNs(), diag_ops = 0, diag_turns = 0, diag_hold_ns = 0, diag_wait_ns = 0, diag_waits = 0;
-	uint64_t diag_command_turns = 0;
+	uint64_t diag_command_turns = 0, diag_ahead = 0, diag_yields = 0, diag_lock_ns = 0;
 	const auto report = [&](uint64_t now) {
 		if (now - diag_last < 2'000'000'000ull) return;
 		const double seconds = static_cast<double>(now - diag_last) / 1e9;
 		diag_last            = now;
 		std::fprintf(stderr,
-		             "[diag] exec lane %u 2s: %llu operations in %llu turns, holding the renderer %.0f ms/s, waiting for its "
-		             "turn %.0f ms/s in %llu waits, %llu turns for commands of other threads only\n",
+		             "[diag] exec lane %u 2s: %llu operations in %llu turns (%llu ended to let the other lane in), holding the "
+		             "renderer %.0f ms/s, waiting for it %.0f ms/s, waiting for an operation of the other lane %.0f ms/s in "
+		             "%llu waits, %llu turns for commands of other threads only; %llu operations ran ahead of an older one of "
+		             "the other lane\n",
 		             lane, static_cast<unsigned long long>(diag_ops), static_cast<unsigned long long>(diag_turns),
-		             static_cast<double>(diag_hold_ns) / 1e6 / seconds, static_cast<double>(diag_wait_ns) / 1e6 / seconds,
-		             static_cast<unsigned long long>(diag_waits), static_cast<unsigned long long>(diag_command_turns));
+		             static_cast<unsigned long long>(diag_yields), static_cast<double>(diag_hold_ns) / 1e6 / seconds,
+		             static_cast<double>(diag_lock_ns) / 1e6 / seconds, static_cast<double>(diag_wait_ns) / 1e6 / seconds,
+		             static_cast<unsigned long long>(diag_waits), static_cast<unsigned long long>(diag_command_turns),
+		             static_cast<unsigned long long>(diag_ahead));
 		if (lane == 0u) {
 			// (The line the per-operation scripts read; "busy" is this lane's own time.)
 			std::fprintf(stderr,
@@ -3495,24 +3588,33 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 			             static_cast<unsigned long long>(g_diag_pipe_emitted.exchange(0)),
 			             static_cast<double>(diag_hold_ns) / 1e6 / seconds,
 			             static_cast<unsigned long long>(g_diag_pipe_urgent.exchange(0)));
+			std::fprintf(stderr,
+			             "[diag] exec2 order 2s: %llu operations emitted in free order, %llu times a queue was put behind an "
+			             "operation of the other lane by a guest synchronisation\n",
+			             static_cast<unsigned long long>(g_diag_exec2_free_ops.exchange(0)),
+			             static_cast<unsigned long long>(g_diag_exec2_synced.exchange(0)));
 		}
-		diag_ops = diag_turns = diag_hold_ns = diag_wait_ns = diag_waits = diag_command_turns = 0;
+		diag_ops = diag_turns = diag_hold_ns = diag_wait_ns = diag_waits = diag_command_turns = diag_ahead = diag_yields = 0;
+		diag_lock_ns = 0;
 	};
 	for (;;) {
 		if ((m_urgent_pending.load(std::memory_order_acquire) != 0 || m_pending_fast.load(std::memory_order_relaxed) != 0) &&
-		    try_lock()) {
+		    m_turn.TryLock()) {
 			const auto begin = TraceNs();
 			serve();
 			const auto end = TraceNs();
 			DiagAddGpuThreadWork(end - begin);
-			unlock();
-			hand_over();
+			m_turn.Unlock();
+			m_executed.Notify();
+			wake();
 			diag_hold_ns += end - begin;
 			++diag_command_turns;
 			report(end);
 		}
 		const GpuOperation* next = operations.TryPeek();
 		if (next == nullptr) {
+			m_lane_next[lane].store(0, std::memory_order_seq_cst);
+			PublishPrefix();
 			m_executed.Notify();
 			next = operations.WaitPeek();
 			if (next == nullptr) {
@@ -3523,21 +3625,31 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 				continue;
 			}
 		}
-		if (m_executed.Load() + 1u != next->sequence) {
+		m_lane_next[lane].store(next->sequence, std::memory_order_seq_cst);
+		if (m_lane_done[other].load(std::memory_order_acquire) < next->after) {
+			PublishPrefix();
+			m_executed.Notify();
 			const auto begin = TraceNs();
-			const bool turn  = WaitForTurn(next->sequence);
+			const bool ready = WaitForLane(other, next->after);
 			diag_wait_ns += TraceNs() - begin;
 			++diag_waits;
-			if (!turn) continue;
+			if (!ready) continue;
 		}
-		lock();
+		const auto lock_begin = TraceNs();
+		m_turn.LockPatient();
 		const auto hold_begin = TraceNs();
-		uint32_t   unnotified = 0;
+		diag_lock_ns += hold_begin - lock_begin;
+		uint32_t unnotified = 0, since_check = 0;
 		for (;;) {
 			serve();
 			// (A command that waited may have executed operations of this lane itself: ExecuteWhile.)
 			next = operations.TryPeek();
-			if (next == nullptr || next->sequence != m_executed.Load() + 1u) break;
+			m_lane_next[lane].store(next != nullptr ? next->sequence : 0u, std::memory_order_release);
+			PublishPrefix();
+			if (next == nullptr || m_lane_done[other].load(std::memory_order_acquire) < next->after) break;
+			if (const auto older = m_lane_next[other].load(std::memory_order_relaxed); older != 0u && older < next->sequence) {
+				++diag_ahead;
+			}
 			auto operation = operations.TryPop();
 			const bool     trace_op    = TraceOn();
 			const uint64_t trace_begin = trace_op ? TraceNs() : 0;
@@ -3556,17 +3668,28 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 			const auto sequence = operation->sequence;
 			// Destroy the callback before the command processor may reuse what it references.
 			operation.reset();
-			m_executed.Publish(sequence);
+			m_lane_done[lane].store(sequence, std::memory_order_seq_cst);
+			wake();
 			++diag_ops;
 			if (++unnotified >= 16u) {
+				PublishPrefix();
 				m_executed.Notify();
 				unnotified = 0;
 			}
+			if ((++since_check & 7u) == 0u && m_turn.HasWaiter() && TraceNs() - hold_begin > slice_ns) {
+				++diag_yields;
+				break;
+			}
 		}
+		// (After a yield the head and the prefix are as the last operation left them: bring them up to date.)
+		next = operations.TryPeek();
+		m_lane_next[lane].store(next != nullptr ? next->sequence : 0u, std::memory_order_seq_cst);
+		PublishPrefix();
 		const auto hold_end = TraceNs();
 		DiagAddGpuThreadWork(hold_end - hold_begin);
-		unlock();
-		hand_over();
+		m_turn.Unlock();
+		m_executed.Notify();
+		wake();
 		diag_hold_ns += hold_end - hold_begin;
 		++diag_turns;
 		report(hold_end);
@@ -3678,8 +3801,13 @@ void GuestGpu::ResolveThread() {
 			}
 			default: break;
 		}
-		if (m_exec2 && operation->processor != m_gfx_cp.get()) {
-			m_resolved1.Push(std::move(*operation));
+		if (m_exec2) {
+			// (In this order: PublishPrefix reads them against each other.)
+			const auto     sequence = operation->sequence;
+			const uint32_t lane     = operation->processor != m_gfx_cp.get() ? 1u : 0u;
+			m_lane_pushed[lane].store(sequence, std::memory_order_seq_cst);
+			(lane != 0u ? m_resolved1 : m_resolved).Push(std::move(*operation));
+			m_routed.store(sequence, std::memory_order_seq_cst);
 		} else {
 			m_resolved.Push(std::move(*operation));
 		}
