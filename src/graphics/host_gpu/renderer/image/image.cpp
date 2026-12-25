@@ -33,7 +33,7 @@
 
 #include <filesystem>
 
-namespace Libs::Graphics { int DiagCurrentGuestQueue(); }
+namespace Libs::Graphics { int DiagCurrentGuestQueue(); bool SplitPassSideBySide(); /* renderCompute.cpp */ }
 
 namespace Libs::Graphics {
 
@@ -247,6 +247,15 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	const bool same_pass = m_pass_serial == g_render_pass_ends;
 	m_pass_serial        = g_render_pass_ends;
 	if (barriers.empty()) {
+		return;
+	}
+	// Split passes side by side (opt-in, RenderExecutor::RunSplitPasses): the passes after the first write the
+	// same output images in the same layout, and the barrier "a written image gets one before every further use"
+	// would run them one after the other again. A real change of layout or access still gets its barrier.
+	if (SplitPassSideBySide() &&
+	    std::ranges::all_of(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
+		    return barrier.oldLayout == barrier.newLayout && barrier.srcAccessMask == barrier.dstAccessMask;
+	    })) {
 		return;
 	}
 	// A storage image written by consecutive draws of one render pass (OPT-IN for now: file
