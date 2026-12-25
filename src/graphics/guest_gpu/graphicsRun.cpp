@@ -643,6 +643,17 @@ void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operatio
 // side) are the only ones that touch the renderer. Without a pipeline an operation executes when it is emitted, on
 // the same thread and with the live registers: exactly what the handlers did themselves before. A pipelined GPU
 // (GuestGpu, start-up switch) queues them for its execution thread, draws and dispatches with register snapshots.
+size_t GpuPipelineDepth() noexcept {
+	static const size_t depth = [] {
+		size_t value = 256;
+		if (const char* text = std::getenv("KYTY_PIPE_DEPTH"); text != nullptr) value = std::strtoull(text, nullptr, 10);
+		value = std::bit_ceil(std::min<size_t>(std::max<size_t>(value, 256u), 65536u));
+		if (value != 256u) std::fprintf(stderr, "[pipeline] depth %zu operations (KYTY_PIPE_DEPTH)\n", value);
+		return value;
+	}();
+	return depth;
+}
+
 GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {
 	GpuOperation operation;
 	operation.kind            = kind;
@@ -663,17 +674,17 @@ GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {
 
 template <typename T>
 T* CommandProcessor::Snapshot(SnapshotRing<T>& ring, const T& live, bool& dirty, uint64_t sequence) {
-	if (dirty || ring.current == SnapshotRing<T>::Size) {
+	if (dirty || ring.current == SnapshotRing<T>::Size()) {
 		if (ring.slots == nullptr) {
-			ring.slots    = std::make_unique<typename SnapshotRing<T>::Slot[]>(SnapshotRing<T>::Size);
-			ring.last_use = std::make_unique<uint64_t[]>(SnapshotRing<T>::Size);
+			ring.slots    = std::make_unique<typename SnapshotRing<T>::Slot[]>(SnapshotRing<T>::Size());
+			ring.last_use = std::make_unique<uint64_t[]>(SnapshotRing<T>::Size());
 		}
 		// The execution thread publishes an operation's sequence after it stopped reading the operation's
 		// snapshots; the wait acquires that.
 		m_pipeline->WaitForExecution(ring.last_use[ring.next]);
 		ring.slots[ring.next].value = live;
 		ring.current                = ring.next;
-		ring.next                   = (ring.next + 1) % SnapshotRing<T>::Size;
+		ring.next                   = (ring.next + 1) % SnapshotRing<T>::Size();
 		dirty                       = false;
 	}
 	// The operation built from this state is the next one the command processor emits.
@@ -3582,7 +3593,7 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 	};
 	// [diag] "[diag] exec lane 2s"
 	uint64_t diag_last = TraceNs(), diag_ops = 0, diag_turns = 0, diag_hold_ns = 0, diag_wait_ns = 0, diag_waits = 0;
-	uint64_t diag_command_turns = 0, diag_ahead = 0, diag_yields = 0, diag_lock_ns = 0;
+	uint64_t diag_command_turns = 0, diag_ahead = 0, diag_yields = 0, diag_lock_ns = 0, diag_empty_ns = 0;
 	const auto report = [&](uint64_t now) {
 		if (now - diag_last < 2'000'000'000ull) return;
 		const double seconds = static_cast<double>(now - diag_last) / 1e9;
@@ -3591,12 +3602,12 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 		             "[diag] exec lane %u 2s: %llu operations in %llu turns (%llu ended to let the other lane in), holding the "
 		             "renderer %.0f ms/s, waiting for it %.0f ms/s, waiting for an operation of the other lane %.0f ms/s in "
 		             "%llu waits, %llu turns for commands of other threads only; %llu operations ran ahead of an older one of "
-		             "the other lane\n",
+		             "the other lane; no operation queued %.0f ms/s\n",
 		             lane, static_cast<unsigned long long>(diag_ops), static_cast<unsigned long long>(diag_turns),
 		             static_cast<unsigned long long>(diag_yields), static_cast<double>(diag_hold_ns) / 1e6 / seconds,
 		             static_cast<double>(diag_lock_ns) / 1e6 / seconds, static_cast<double>(diag_wait_ns) / 1e6 / seconds,
 		             static_cast<unsigned long long>(diag_waits), static_cast<unsigned long long>(diag_command_turns),
-		             static_cast<unsigned long long>(diag_ahead));
+		             static_cast<unsigned long long>(diag_ahead), static_cast<double>(diag_empty_ns) / 1e6 / seconds);
 		if (lane == 0u) {
 			// (The line the per-operation scripts read; "busy" is this lane's own time.)
 			std::fprintf(stderr,
@@ -3613,7 +3624,7 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 			             static_cast<unsigned long long>(g_diag_exec2_synced.exchange(0)));
 		}
 		diag_ops = diag_turns = diag_hold_ns = diag_wait_ns = diag_waits = diag_command_turns = diag_ahead = diag_yields = 0;
-		diag_lock_ns = 0;
+		diag_lock_ns = diag_empty_ns = 0;
 	};
 	for (;;) {
 		if ((m_urgent_pending.load(std::memory_order_acquire) != 0 || m_pending_fast.load(std::memory_order_relaxed) != 0) &&
@@ -3637,7 +3648,9 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 			m_lane_next[lane].store(0, std::memory_order_seq_cst);
 			PublishPrefix();
 			m_executed.Notify();
+			const auto empty_begin = TraceNs();
 			next = operations.WaitPeek();
+			diag_empty_ns += TraceNs() - empty_begin;
 			if (next == nullptr) {
 				if (operations.IsStopped()) {
 					break;

@@ -217,14 +217,12 @@ private:
 		uint8_t  lane     = 0; // two execution lanes: of the operation
 		uint8_t  value[8] = {};
 	};
-	static constexpr size_t OperationQueueSize   = 256;
 	static constexpr size_t PendingWriteCapacity = 16384;
 	bool                            m_pipelined = false;
-	Common::SpscQueue<GpuOperation> m_operations {OperationQueueSize};
+	Common::SpscQueue<GpuOperation> m_operations {GpuPipelineDepth()};
 	// With a resolve stage the command processor's operations go to the resolve thread, which forwards them.
-	static constexpr size_t         ResolvedQueueSize = 64;
 	bool                            m_resolving = false;
-	Common::SpscQueue<GpuOperation> m_resolved {ResolvedQueueSize};
+	Common::SpscQueue<GpuOperation> m_resolved {GpuPipelineDepth() / 4u};
 	Common::ProgressCounter         m_executed;
 	uint64_t                        m_emitted = 0;
 	// Command processor thread: a ring of the writes of operations that may not have executed yet, oldest first.
@@ -259,7 +257,7 @@ private:
 	// C:/Dev/kyty_exec2streams_on = 2): lane 1 is the renderer's second recorder and records into a command buffer
 	// of its own. Still one renderer lock: this is the stream machinery under the pipeline, not yet side by side.
 	bool                                 m_exec_streams = false;
-	Common::SpscQueue<GpuOperation>      m_resolved1 {ResolvedQueueSize}; // lane 1
+	Common::SpscQueue<GpuOperation>      m_resolved1 {GpuPipelineDepth() / 4u}; // lane 1
 	std::atomic<uint32_t>                m_exec_handover {0};             // lanes waiting for the other sleep on it
 	std::atomic<uint32_t>                m_exec_sleepers {0};
 	std::array<std::atomic<uint64_t>, 2> m_lane_done {};   // last operation the lane executed

@@ -70,6 +70,12 @@ struct GpuDispatchArgs {
 // Callbacks of queued operations live in the operation itself; larger ones go to the heap.
 using GpuCallback = Common::InlineFunction<96>;
 
+// Staged pipeline: how many operations the command processor may be ahead of the execution (the operations
+// queue; the resolved queues hold a quarter of it, the register snapshot rings at least as many). Start-up:
+// KYTY_PIPE_DEPTH, a power of two from 256 (the default) to 65536. With two execution lanes a deep pipeline lets
+// the one command processor thread get past a long submission of one guest queue to the other queue's work.
+[[nodiscard]] size_t GpuPipelineDepth() noexcept;
+
 enum class GpuOperationKind : uint8_t {
 	DrawIndex,
 	DrawAuto,

@@ -202,13 +202,13 @@ private:
 	// only after the last operation that uses it executed. Slots start on cache lines of their own.
 	template <typename T>
 	struct SnapshotRing {
-		static constexpr size_t Size = 512;
+		static size_t Size() noexcept { return GpuPipelineDepth() > 512u ? GpuPipelineDepth() : 512u; }
 		struct alignas(64) Slot {
 			T value;
 		};
 		std::unique_ptr<Slot[]>     slots;
 		std::unique_ptr<uint64_t[]> last_use;
-		size_t                      current = Size;
+		size_t                      current = Size();
 		size_t                      next    = 0;
 	};
 	template <typename T>
