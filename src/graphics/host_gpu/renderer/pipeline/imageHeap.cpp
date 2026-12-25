@@ -770,6 +770,42 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		             (unsigned long long)g_lazy_diag.made_lazy, (unsigned long long)g_lazy_diag.eager,
 		             (unsigned long long)g_lazy_diag.woken, (unsigned long long)g_lazy_diag.slots_cleared,
 		             m_lazy_elements, m_elements.size(), HeapLazyEnabled() ? "" : " (OFF)");
+		static const bool null_census = [] {
+			const char* value = std::getenv("KYTY_DIAG_HEAP_PARTIAL");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (null_census) {
+			// [diag] Table words that read the null image: buried ones (their memory was unmapped; null until the
+			// descriptor changes), held ones (another extent pins the address) and other selected elements with no image.
+			size_t dead = 0, null_live = 0;
+			static std::vector<uint64_t> shown;
+			const auto show = [&](const char* what, const uint32_t* w) {
+				ShaderTextureResource t {};
+				std::copy_n(w, 8, t.fields);
+				const auto key = t.Base40() ^ (static_cast<uint64_t>(w[1]) << 40u) ^ (static_cast<uint64_t>(w[3]) << 20u);
+				if (shown.size() >= 80u || std::ranges::find(shown, key) != shown.end()) return;
+				shown.push_back(key);
+				std::fprintf(stderr, "[heapnull] %s: 0x%llx %ux%u format %u levels %u..%u min lod %u tile %u mapped %d registered %d | %08x %08x %08x %08x %08x %08x\n",
+				             what, static_cast<unsigned long long>(t.Base40()), t.Width5() + 1u, t.Height5() + 1u,
+				             static_cast<unsigned>(t.Format()), t.BaseLevel(), t.LastLevel(), t.MinLod(), static_cast<unsigned>(t.TileMode()),
+				             m_context.IsMapped(t.Base40(), 256u) ? 1 : 0, textures.IsRegionRegistered(t.Base40(), 256u) ? 1 : 0,
+				             w[0], w[1], w[2], w[3], w[4], w[5]);
+			};
+			for (const auto& memory: m_memories) {
+				dead += memory->dead.size();
+				for (const auto& word: memory->dead)
+					if (word.first + 8u <= memory->words.size()) show("buried", memory->words.data() + word.first);
+			}
+			for (const auto index: m_held) show("held", m_elements[index].key.value.dwords.data());
+			for (uint32_t index = 1; index < m_elements.size(); ++index) {
+				const auto& element = m_elements[index];
+				if (element.refs == 0u || element.lazy || element.image || element.state != State::Live) continue;
+				++null_live;
+				if (std::ranges::find(m_held, index) == m_held.end()) show("no image", element.key.value.dwords.data());
+			}
+			std::fprintf(stderr, "[heapnull] %zu buried words, %zu held elements, %zu selected elements without an image\n", dead,
+			             m_held.size(), null_live);
+		}
 		g_lazy_diag      = {};
 		g_lazy_diag.last = std::chrono::steady_clock::now();
 	}

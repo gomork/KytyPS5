@@ -1874,6 +1874,7 @@ static constexpr auto MakeContextIndirectTable() {
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, ALPHA_TO_MASK_DISABLE) != 0;
 		db_shader_control.depth_before_shader =
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, DEPTH_BEFORE_SHADER) != 0;
+		db_shader_control.raw = value;
 		cp.GetCtx().SetDepthShaderControl(db_shader_control);
 	};
 

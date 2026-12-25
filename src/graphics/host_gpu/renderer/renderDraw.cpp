@@ -32,6 +32,8 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
+#include <system_error>
+#include <ctime>
 #include <filesystem>
 #include <algorithm>
 #include <array>
@@ -846,6 +848,8 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	return false;
 }
 
+bool DiagDumpHashWanted(uint64_t hash); // [diag] pipelineCache.cpp
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
@@ -853,6 +857,194 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return false;
+	}
+	{
+		// [diag] KYTY_DIAG_SKIP_PS=1: the file C:/Dev/kyty_skipps.txt (polled every 0.5 s) holds the hash of a pixel
+		// shader (hex; ffffffffffffffff = every draw with a pixel shader); draws with it are dropped. Every pixel
+		// shader met is listed once ("[skipps] ps ..."). To find, inside one scene, the draws that paint given
+		// pixels (a sweep with a screenshot per pixel shader).
+		static const bool diag = [] {
+			const char* value = std::getenv("KYTY_DIAG_SKIP_PS");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (diag && state.ps_active && state.ps_input_info.stage.module != nullptr) {
+			const auto                   hash = state.ps_input_info.stage.module->info.shader_hash;
+			static std::vector<uint64_t> seen;
+			static int64_t               checked = 0;
+			static uint64_t              count = 0;
+			static std::vector<uint64_t> skipped; // (the file may hold several hashes, separated by blanks)
+			if (DiagDumpHashWanted(hash) && state.ps_input_info.stage.resources != nullptr) {
+				// [diag] KYTY_DIAG_DUMP_HASH: what the pixel shader's draws bind (each distinct set once, at most 6).
+				const auto& snapshot = *state.ps_input_info.stage.resources;
+				uint64_t    key      = hash;
+				for (const auto* list: {&snapshot.images})
+					for (const auto& value: *list)
+						for (const auto dword: value.dwords) key = (key ^ dword) * 0x9e3779b97f4a7c15ull;
+				static std::vector<uint64_t> dumped;
+				const auto of_hash = static_cast<size_t>(std::count_if(dumped.begin(), dumped.end(), [&](uint64_t k) { return (k >> 56u) == (hash >> 56u); }));
+				key = (key & 0x00ffffffffffffffull) | (hash & 0xff00000000000000ull);
+				if (std::find(dumped.begin(), dumped.end(), key) == dumped.end() && of_hash < 4u) {
+					dumped.push_back(key);
+					const auto* module = state.ps_input_info.stage.module;
+					{
+						const std::time_t t = std::time(nullptr);
+						char              text[16] {};
+						std::strftime(text, sizeof(text), "%H%M%S", std::localtime(&t));
+						std::fprintf(stderr, "[psdump] at %s\n", text);
+					}
+					std::fprintf(stderr, "[psdump] ps 0x%016llx module %016llx code at 0x%llx: %zu images, %zu buffers, %zu samplers, "
+					             "%zu flat dwords, %zu user data, image heap %d, kill %d, targets 0x%02x\n",
+					             static_cast<unsigned long long>(hash), static_cast<unsigned long long>(module->id),
+					             static_cast<unsigned long long>(buffer.GetShaders().GetPs().ps_regs.data_addr), snapshot.images.size(),
+					             snapshot.buffers.size(), snapshot.samplers.size(), snapshot.flattened_srt.size(),
+					             snapshot.user_data.size(), module->info.info.uses_image_heap ? 1 : 0,
+					             buffer.GetRegisters().GetShaderRegisters().db_shader_control.shader_kill_enable ? 1 : 0, state.mrt_mask);
+					{
+						const auto& regs    = buffer.GetRegisters();
+						const auto& depth   = regs.GetDepthControl();
+						const auto& ops     = regs.GetStencilControl();
+						const auto& mask    = regs.GetStencilMask();
+						const auto  control = regs.GetShaderRegisters().db_shader_control.raw;
+						std::fprintf(stderr, "[psdump]   DB_SHADER_CONTROL 0x%08x (z export %u, stencil test value export %u, stencil op value "
+						             "export %u, z order %u, kill %u, mask export %u, depth before shader %u); depth: z %d write %d "
+						             "func %u; stencil %d func %u ops fail/zpass/zfail %u/%u/%u test value 0x%02x mask 0x%02x write "
+						             "mask 0x%02x op value 0x%02x\n", control, control & 1u, control >> 1u & 1u, control >> 2u & 1u,
+						             control >> 4u & 3u, control >> 6u & 1u, control >> 8u & 1u, control >> 12u & 1u, depth.z_enable ? 1 : 0,
+						             depth.z_write_enable ? 1 : 0, depth.zfunc, depth.stencil_enable ? 1 : 0, depth.stencilfunc,
+						             ops.stencil_fail, ops.stencil_zpass, ops.stencil_zfail, mask.stencil_testval, mask.stencil_mask,
+						             mask.stencil_writemask, mask.stencil_opval);
+					}
+					for (uint32_t slot = 0; slot < 8u; ++slot) {
+						if ((state.mrt_mask >> slot & 1u) == 0u) continue;
+						const auto& target = buffer.GetRegisters().GetRenderTarget(slot);
+						std::fprintf(stderr, "[psdump]   target %u: 0x%llx %ux%u levels %u level %u slices %u..%u format %u type %u\n", slot,
+						             static_cast<unsigned long long>(target.base.addr), target.attrib2.width, target.attrib2.height,
+						             target.attrib2.num_mip_levels, target.view.current_mip_level, target.view.base_array_slice_index,
+						             target.view.last_array_slice_index, static_cast<unsigned>(target.info.format),
+						             static_cast<unsigned>(target.info.channel_type));
+					}
+					const auto print = [](const char* what, const std::vector<ShaderRecompiler::IR::DescriptorValue>& list) {
+						for (size_t i = 0; i < list.size(); ++i) {
+							const auto& d = list[i].dwords;
+							std::fprintf(stderr, "[psdump]   %s %zu (%u dwords): %08x %08x %08x %08x %08x %08x %08x %08x\n", what, i,
+							             list[i].dword_count, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+						}
+					};
+					print("image", snapshot.images);
+					print("buffer", snapshot.buffers);
+					print("sampler", snapshot.samplers);
+					std::string words;
+					for (size_t i = 0; i < snapshot.user_data.size() && i < 16u; ++i) words += fmt::format(" {:08x}", snapshot.user_data[i]);
+					std::fprintf(stderr, "[psdump]   user data:%s\n", words.c_str());
+					words.clear();
+					for (size_t i = 0; i < snapshot.flattened_srt.size() && i < 96u; ++i) words += fmt::format(" {:08x}", snapshot.flattened_srt[i]);
+					std::fprintf(stderr, "[psdump]   flat:%s\n", words.c_str());
+					std::fflush(stderr);
+				}
+			}
+			if (DiagDumpHashWanted(hash) && state.ps_input_info.stage.resources != nullptr) {
+				// [diag] Each distinct index count of a wanted pixel shader (a mesh part): listed once, full inputs to a file.
+				static std::vector<uint64_t> parts;
+				uint32_t                     part_id = draw.index_count;
+				if (const auto* vertex = state.vertex_info[0].stage.resources; vertex != nullptr) {
+					// (mesh draws have no index count: the vertex stage's large buffers name the mesh part)
+					uint64_t mix = 0;
+					for (const auto& value: vertex->buffers)
+						if (value.dwords[2] > 4096u) mix = (mix ^ value.dwords[0] ^ (static_cast<uint64_t>(value.dwords[2]) << 32u)) * 0x9e3779b97f4a7c15ull;
+					part_id ^= static_cast<uint32_t>(mix >> 40u);
+				}
+				const uint64_t               part = (hash * 0x9e3779b97f4a7c15ull) ^ part_id;
+				if (std::find(parts.begin(), parts.end(), part) == parts.end() && parts.size() < 400u) {
+					parts.push_back(part);
+					const auto& snapshot = *state.ps_input_info.stage.resources;
+					std::fprintf(stderr, "[psdraw] ps 0x%016llx index count %u instances %u (indices %u)\n", static_cast<unsigned long long>(hash),
+					             part_id, draw.instance_count, draw.index_count);
+					std::fflush(stderr);
+					std::error_code ec;
+					std::filesystem::create_directories("_diag", ec);
+					const auto path = fmt::format("_diag/psdraw_{:016x}_{}.txt", hash, part_id);
+					if (auto* file = std::fopen(path.c_str(), "w")) {
+						const auto list = [&](const char* what, const std::vector<ShaderRecompiler::IR::DescriptorValue>& values) {
+							for (size_t i = 0; i < values.size(); ++i) {
+								const auto& d = values[i].dwords;
+								std::fprintf(file, "%s %zu: %08x %08x %08x %08x %08x %08x %08x %08x\n", what, i, d[0], d[1], d[2], d[3], d[4],
+								             d[5], d[6], d[7]);
+							}
+						};
+						list("image", snapshot.images);
+						list("buffer", snapshot.buffers);
+						list("sampler", snapshot.samplers);
+						if (const auto* vertex = state.vertex_info[0].stage.resources; vertex != nullptr) {
+							list("vertex stage image", vertex->images);
+							list("vertex stage buffer", vertex->buffers);
+							for (size_t i = 0; i < vertex->user_data.size(); ++i) std::fprintf(file, "vertex stage user %zu: %08x\n", i, vertex->user_data[i]);
+							for (size_t i = 0; i < vertex->flattened_srt.size(); ++i) std::fprintf(file, "vertex stage flat %zu: %08x\n", i, vertex->flattened_srt[i]);
+						}
+						for (size_t i = 0; i < snapshot.user_data.size(); ++i) std::fprintf(file, "user %zu: %08x\n", i, snapshot.user_data[i]);
+						for (size_t i = 0; i < snapshot.flattened_srt.size(); ++i) std::fprintf(file, "flat %zu: %08x\n", i, snapshot.flattened_srt[i]);
+						std::fclose(file);
+					}
+				}
+			}
+			{
+				// [diag] C:/Dev/kyty_skipdraw.txt = "<pixel shader hash, hex> <index count>": only those draws are dropped.
+				static int64_t  draw_checked = 0;
+				static uint64_t draw_hash    = 0;
+				static uint32_t draw_count   = 0;
+				if (const auto now = Common::CoarseNowNs(); now - draw_checked > 500'000'000ll) {
+					draw_checked = now;
+					draw_hash    = 0;
+					if (std::FILE* file = std::fopen("C:/Dev/kyty_skipdraw.txt", "r")) {
+						unsigned long long value = 0;
+						unsigned           index = 0;
+						if (std::fscanf(file, "%llx %u", &value, &index) == 2) {
+							draw_hash  = value;
+							draw_count = index;
+						}
+						std::fclose(file);
+					}
+				}
+				if (draw_hash != 0u && draw_hash == hash) {
+					uint32_t part_id = draw.index_count;
+					if (const auto* vertex = state.vertex_info[0].stage.resources; vertex != nullptr) {
+						uint64_t mix = 0;
+						for (const auto& value: vertex->buffers)
+							if (value.dwords[2] > 4096u) mix = (mix ^ value.dwords[0] ^ (static_cast<uint64_t>(value.dwords[2]) << 32u)) * 0x9e3779b97f4a7c15ull;
+						part_id ^= static_cast<uint32_t>(mix >> 40u);
+					}
+					if (draw_count == part_id) return false;
+				}
+			}
+			if (std::find(seen.begin(), seen.end(), hash) == seen.end()) {
+				seen.push_back(hash);
+				const auto& blend = buffer.GetRegisters().GetBlendControl(0);
+				std::fprintf(stderr, "[skipps] ps 0x%016llx targets 0x%02x blend %d\n", static_cast<unsigned long long>(hash),
+				             state.mrt_mask, blend.enable ? 1 : 0);
+				std::fflush(stderr);
+			}
+			if (const auto now = Common::CoarseNowNs(); now - checked > 500'000'000ll) {
+				checked = now;
+				skipped.clear();
+				if (std::FILE* file = std::fopen("C:/Dev/kyty_skipps.txt", "r")) {
+					char text[256] {};
+					if (std::fgets(text, sizeof(text), file) != nullptr) {
+						for (char* at = text; *at != 0;) {
+							char*      end   = nullptr;
+							const auto value = std::strtoull(at, &end, 16);
+							if (end == at) break;
+							if (value != 0u) skipped.push_back(value);
+							at = end;
+						}
+					}
+					std::fclose(file);
+				}
+			}
+			if (std::ranges::any_of(skipped, [&](uint64_t value) { return value == hash || value == ~uint64_t {0}; })) {
+				if ((++count & (count - 1u)) == 0u)
+					std::fprintf(stderr, "[skipps] %llu draws dropped so far\n", static_cast<unsigned long long>(count));
+				return false;
+			}
+		}
 	}
 	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
 	// writes would remain (PPSA02110 ends mip reductions with a 0x0 pass past the last level).

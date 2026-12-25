@@ -4,6 +4,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/diagSwitch.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -25,6 +26,7 @@
 #include <map>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <unordered_map>
 #include <array>
 #include <bit>
@@ -221,6 +223,53 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
+// [diag] KYTY_DIAG_TEXLOG=1: what happens to block-compressed images of 256 px and up, with the time of day
+// (insert, free, upload, copies, CPU and GPU writes into their memory, the levels a texture view shows).
+static bool DiagTexLogOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DIAG_TEXLOG");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+static void DiagTexLog(const char* what, const ImageInfo& info, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+	if (!DiagTexLogOn() || !info.IsBlock() || info.extent.width < 256u) return;
+	const std::time_t t = std::time(nullptr);
+	char              text[16] {};
+	std::strftime(text, sizeof(text), "%H%M%S", std::localtime(&t));
+	std::fprintf(stderr, "[texlog] %s %s 0x%llx+0x%llx %ux%u levels %u layers %u fmt %d tile %u tail %u mip0 at 0x%llx size 0x%llx | %llx %llx %llx\n",
+	             text, what, static_cast<unsigned long long>(info.data.address), static_cast<unsigned long long>(info.data.size),
+	             info.extent.width, info.extent.height, info.resources.levels, info.resources.layers,
+	             static_cast<int>(info.pixel_format), static_cast<unsigned>(info.tile_mode), info.first_tail_level,
+	             static_cast<unsigned long long>(info.mip_layout[0].offset), static_cast<unsigned long long>(info.mip_layout[0].size),
+	             static_cast<unsigned long long>(a), static_cast<unsigned long long>(b), static_cast<unsigned long long>(c));
+}
+
+// [diag] KYTY_DIAG_TEXAUDIT=1: the guest bytes (a hash per 64 KB) a block-compressed image of 256 px and up was
+// last uploaded from, by image serial. Every 5 s the bytes are hashed again: an image whose memory changed
+// while it carries no dirty flag missed a write. =2 also marks it CPU-dirty. (All under m_lock.)
+struct DiagTexAuditEntry {
+	std::vector<uint64_t> chunks;
+};
+static std::unordered_map<uint64_t, DiagTexAuditEntry> g_diag_tex_audit;
+static int DiagTexAuditMode() {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_DIAG_TEXAUDIT");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	return mode;
+}
+static std::vector<uint64_t> DiagTexAuditHash(uint64_t address, uint64_t size) {
+	constexpr uint64_t          Chunk = 0x10000;
+	static std::vector<uint8_t> scratch(Chunk);
+	std::vector<uint64_t>       result;
+	for (uint64_t at = 0; at < size; at += Chunk) {
+		const auto count = std::min(Chunk, size - at);
+		result.push_back(LibKernel::Memory::TryReadBacking(address + at, scratch.data(), count) ? XXH3_64bits(scratch.data(), count) : 0u);
+	}
+	return result;
+}
+
 // [diag] image creation sites and superseded-eviction outcomes.
 static std::array<uint64_t, 8> g_diag_insert_sites {};
 static std::array<uint64_t, 8> g_diag_supersede {}; // calls, below pressure, same-address, freed, heap, bound, gpu, depth
@@ -289,6 +338,7 @@ void TextureCache::FreeSupersededImages(uint64_t address, ImageId id) {
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
+	DiagTexLog("insert", info);
 	// [diag] Every 1024 insertions: what the live images are.
 	static uint64_t diag_inserts = 0;
 	if (++diag_inserts % 1024u == 0u) {
@@ -462,6 +512,7 @@ void TextureCache::DeleteImage(ImageId id) {
 }
 
 void TextureCache::FreeImage(ImageId id) {
+	DiagTexLog("free", m_slot_images[id].info);
 	m_slot_images[id].ClearGpuModified();
 	DeleteImage(id);
 }
@@ -737,6 +788,8 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
 	TrackImage(destination_id);
+	DiagTexLog("copy whole image: from (a: source buffer modified)", source.info, source.IsBufferModified() ? 1 : 0);
+	DiagTexLog("copy whole image: to", destination.info);
 	if (source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
@@ -786,6 +839,8 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	if (source.IsBufferModified() || source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
+	DiagTexLog("copy into one level: from (a: level, b: layer)", source.info, mip, layer);
+	DiagTexLog("copy into one level: to", destination.info, mip, layer);
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
@@ -1227,6 +1282,10 @@ void TextureCache::InitializeImage(ImageId id) {
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
+		}
+		DiagTexLog("upload (a: buffer modified, b: cpu dirty)", image.info, image.IsBufferModified() ? 1 : 0, image.IsCpuDirty() ? 1 : 0);
+		if (DiagTexAuditMode() != 0 && image.info.IsBlock() && image.info.extent.width >= 256u) {
+			g_diag_tex_audit[image.serial].chunks = DiagTexAuditHash(image.info.data.address, image.info.data.size);
 		}
 		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
@@ -1697,6 +1756,16 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	const bool first_write =
 	    m_readback_storage_images && (!image.IsGpuModified() || image.IsDefinitelyCpuDirty()) &&
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
+	if (DiagTexLogOn() && image.info.IsBlock() && image.info.extent.width >= 256u) {
+		static std::unordered_map<uint64_t, uint64_t> views; // (under m_lock)
+		const uint64_t key = (static_cast<uint64_t>(desc.view_info.base_level) << 48u) | (static_cast<uint64_t>(desc.view_info.level_count) << 32u) |
+		                     (static_cast<uint64_t>(image.info.resources.levels) << 24u) | desc.view_info.min_lod;
+		if (auto& last = views[image.info.data.address]; last != key + 1u) {
+			last = key + 1u;
+			DiagTexLog("view (a: base level, b: level count, c: min lod x256)", image.info, desc.view_info.base_level,
+			           desc.view_info.level_count, desc.view_info.min_lod);
+		}
+	}
 	RefreshImage(id);
 	if (image.info.HasSeparateStencil() && desc.info.data.address >= image.info.stencil.address &&
 	    desc.info.data.End() <= image.info.stencil.End()) {
@@ -2177,8 +2246,10 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
+			DiagTexLog("GPU write INSIDE the image, not refreshed (a: address, b: size)", image.info, address, size);
 			return;
 		}
+		DiagTexLog("GPU write at the image's start, refresh (a: address, b: size)", image.info, address, size);
 		image.ClearGpuModified();
 		image.MarkBufferModified();
 	});
@@ -2247,6 +2318,7 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		copy.imageSubresource.mipLevel += first;
 		copy.imageSubresource.baseArrayLayer = static_cast<uint32_t>(offset / stride);
 	}
+	DiagTexLog("GPU copy into whole levels (a: address, b: size, c: first level)", info, address, size, first);
 	image.Upload(copies, texels.buffer, texels.offset, texels.size);
 	return true;
 }
@@ -2261,6 +2333,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			if (!owner.IsDefinitelyCpuDirty()) DiagTexLog("CPU write (a: address, b: size)", owner.info, address, size);
 			owner.MarkCpuDirty();
 			UntrackImage(id);
 			continue;
@@ -2349,6 +2422,57 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	if (DiagTexAuditMode() != 0) {
+		static int64_t last = 0;
+		if (const auto now = Common::CoarseNowNs(); now - last > 5'000'000'000ll) {
+			last = now;
+			const std::time_t t = std::time(nullptr);
+			char              text[16] {};
+			std::strftime(text, sizeof(text), "%H%M%S", std::localtime(&t));
+			uint64_t checked = 0, bytes = 0, pending = 0, missed = 0;
+			m_slot_images.ForEach([&](ImageId, Image& image) {
+				if (!image.registered || !image.info.IsBlock() || image.info.extent.width < 256u) return;
+				const auto found = g_diag_tex_audit.find(image.serial);
+				if (found == g_diag_tex_audit.end()) return;
+				++checked;
+				bytes += image.info.data.size;
+				auto now_chunks = DiagTexAuditHash(image.info.data.address, image.info.data.size);
+				if (now_chunks == found->second.chunks) return;
+				uint64_t first = UINT64_MAX, end = 0, count = 0;
+				for (size_t i = 0; i < now_chunks.size() && i < found->second.chunks.size(); ++i) {
+					if (now_chunks[i] == found->second.chunks[i]) continue;
+					first = std::min<uint64_t>(first, i * 0x10000ull);
+					end   = std::min<uint64_t>((i + 1u) * 0x10000ull, image.info.data.size);
+					++count;
+				}
+				const bool flagged = image.IsCpuDirty() || image.IsBufferModified();
+				if (flagged) {
+					++pending;
+					return; // (the record is renewed by the upload)
+				}
+				++missed;
+				std::string levels;
+				for (uint32_t level = 0; level < image.info.resources.levels; ++level) {
+					const auto& mip = image.info.mip_layout[level];
+					if (mip.offset < end && first < mip.offset + mip.size) levels += fmt::format(" {}", level);
+				}
+				std::fprintf(stderr, "[texaudit] %s MISSED WRITE 0x%llx+0x%llx %ux%u levels %u layers %u fmt %d: %llu of %zu chunks differ, "
+				             "bytes 0x%llx..0x%llx, levels%s; heap refs %u, gpu modified %d, serial %llu\n", text,
+				             static_cast<unsigned long long>(image.info.data.address), static_cast<unsigned long long>(image.info.data.size),
+				             image.info.extent.width, image.info.extent.height, image.info.resources.levels, image.info.resources.layers,
+				             static_cast<int>(image.info.pixel_format), static_cast<unsigned long long>(count), now_chunks.size(),
+				             static_cast<unsigned long long>(first), static_cast<unsigned long long>(end), levels.c_str(),
+				             image.heap_refs.load(std::memory_order_relaxed), image.IsGpuModified() ? 1 : 0,
+				             static_cast<unsigned long long>(image.serial));
+				found->second.chunks = std::move(now_chunks);
+				if (DiagTexAuditMode() == 2) image.MarkCpuDirty();
+			});
+			std::fprintf(stderr, "[texaudit] %s checked %llu images (%.2f GB): %llu changed with a dirty flag pending, %llu MISSED\n", text,
+			             static_cast<unsigned long long>(checked), bytes / 1073741824.0, static_cast<unsigned long long>(pending),
+			             static_cast<unsigned long long>(missed));
+			std::fflush(stderr);
+		}
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}

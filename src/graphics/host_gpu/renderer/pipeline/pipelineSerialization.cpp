@@ -204,6 +204,8 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	        .count()));
 }
 
+void DiagDumpProgramSpirv(const char* stage, uint64_t hash, uint64_t id, const std::vector<uint32_t>& spirv); // pipelineCache.cpp
+
 bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 	Frame frame;
 	if (records.size() < sizeof(frame)) {
@@ -239,6 +241,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			if (!complete()) {
 				return false;
 			}
+			DiagDumpProgramSpirv(ShaderRecompiler::StageName(key.stage), key.hash, module.id, spirv); // [diag]
 			// Thread split with a recorder per thread: the compute-queue thread looks programs up under
 			// its own key, so a stored compute program is entered for it as well (same SPIR-V module).
 			static const bool twins = std::filesystem::exists("C:/Dev/kyty_threadsplit_on") &&

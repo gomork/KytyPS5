@@ -336,6 +336,8 @@ struct DepthShaderControl {
 	bool    shader_execute_on_noop    = false;
 	bool    alpha_to_mask_disable     = false;
 	bool    depth_before_shader       = false;
+	uint32_t raw                      = 0; // [diag] the register as written (bit 1 / 2: stencil test / op value
+	                                       // exported by the pixel shader - not emulated)
 };
 
 struct AaConfig {

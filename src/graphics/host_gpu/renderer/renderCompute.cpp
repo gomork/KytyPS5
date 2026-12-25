@@ -1330,6 +1330,43 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass) 
 	cache.BeginSplitDispatch();
 }
 
+// [diag] KYTY_DIAG_SKIP_PS=1 (with the pixel shader sweep): the file C:/Dev/kyty_skipcs.txt (polled every 0.5 s)
+// holds the hash of a compute program (hex); its dispatches are dropped. Only plain programs (no split
+// dispatch, no linked function: their passes depend on each other). Every one met is listed once
+// ("[skipcs] cs ...").
+static bool DiagSkipCompute(const ShaderComputeInputInfo& input, uint32_t split_pass) {
+	static const bool diag = [] {
+		const char* value = std::getenv("KYTY_DIAG_SKIP_PS");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (!diag || input.stage.module == nullptr) return false;
+	const auto& module = *input.stage.module;
+	if (split_pass != 0u || module.info.split_fingerprint != 0u || !module.function_code.empty()) return false;
+	const auto                   hash = module.info.shader_hash;
+	static std::vector<uint64_t> seen;
+	static int64_t               checked = 0;
+	static uint64_t              skipped = 0, count = 0;
+	if (std::find(seen.begin(), seen.end(), hash) == seen.end()) {
+		seen.push_back(hash);
+		std::fprintf(stderr, "[skipcs] cs 0x%016llx images %zu buffers %zu\n", static_cast<unsigned long long>(hash),
+		             module.info.info.images.size(), module.info.info.buffers.size());
+		std::fflush(stderr);
+	}
+	if (const auto now = Common::CoarseNowNs(); now - checked > 500'000'000ll) {
+		checked = now;
+		skipped = 0;
+		if (std::FILE* file = std::fopen("C:/Dev/kyty_skipcs.txt", "r")) {
+			char text[64] {};
+			if (std::fgets(text, sizeof(text), file) != nullptr) skipped = std::strtoull(text, nullptr, 16);
+			std::fclose(file);
+		}
+	}
+	if (skipped == 0u || hash != skipped) return false;
+	if ((++count & (count - 1u)) == 0u)
+		std::fprintf(stderr, "[skipcs] %llu dispatches dropped so far\n", static_cast<unsigned long long>(count));
+	return true;
+}
+
 void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_group_x,
                                         uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                         bool async_compute) {
@@ -1394,6 +1431,10 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
 	}
 	if (!m_context.GetPipelineCache().SplitPrewalkActive()) m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (DiagSkipCompute(input_info, m_context.GetPipelineCache().SplitPass())) { // [diag]
+		ResetBindings();
+		return;
+	}
 	if (m_split_prefetch) {
 		m_context.GetPipelineCache().PrefetchComputePipeline(input_info);
 		return;
@@ -1692,6 +1733,10 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
 	input_info.dispatch_thread_dimensions = thread_dimensions;
 	if (!m_context.GetPipelineCache().SplitPrewalkActive()) m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (DiagSkipCompute(input_info, m_context.GetPipelineCache().SplitPass())) { // [diag]
+		ResetBindings();
+		return;
+	}
 	{
 		// [diag] Indirect dispatches of the program at KYTY_DIAG_DUMP_HASH: args address, the args as the GPU
 		// holds them (read back), and the recent bindings that wrote them. Absurd sizes are logged always

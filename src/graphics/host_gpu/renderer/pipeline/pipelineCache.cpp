@@ -192,6 +192,38 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 
 } // namespace
 
+// [diag] KYTY_DIAG_DUMP_HASH=<hex program hash>[,<hash>...]: is the program one of them?
+bool DiagDumpHashWanted(uint64_t hash) {
+	static const std::vector<uint64_t> dump_hashes = [] {
+		std::vector<uint64_t> hashes;
+		for (const char* value = std::getenv("KYTY_DIAG_DUMP_HASH"); value != nullptr && *value != 0;) {
+			char* end = nullptr;
+			hashes.push_back(std::strtoull(value, &end, 16));
+			value = end != nullptr && *end == ',' ? end + 1 : nullptr;
+		}
+		return hashes;
+	}();
+	return std::ranges::find(dump_hashes, hash) != dump_hashes.end();
+}
+
+// [diag] SPIR-V text of a module of such a program, _diag/<stage>_<hash>_<id>.spvasm - also for modules that
+// come from the shader store (LoadRecord), which are not translated again.
+void DiagDumpProgramSpirv(const char* stage, uint64_t hash, uint64_t id, const std::vector<uint32_t>& spirv) {
+	std::string text;
+	if (!DiagDumpHashWanted(hash) ||
+	    !spvtools::SpirvTools(SPV_ENV_VULKAN_1_3).Disassemble(spirv, &text, SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES)) {
+		return;
+	}
+	std::error_code ec;
+	std::filesystem::create_directories("_diag", ec);
+	const auto path = fmt::format("_diag/{}_{:016x}_{:016x}.spvasm", stage, hash, id);
+	if (auto* file = std::fopen(path.c_str(), "w")) {
+		std::fputs(text.c_str(), file);
+		std::fclose(file);
+		std::fprintf(stderr, "[diag] dumped %s (%zu words)\n", path.c_str(), spirv.size());
+	}
+}
+
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
 	// signed-zero results; GLSL.std.450 alone does not order -0 below +0.
@@ -1966,6 +1998,48 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 			}
 			const bool in_range = Rec().split_pass >= skip.first && Rec().split_pass <= skip.last;
 			if (in_range != skip.invert) return nullptr;
+		}
+	}
+	{
+		// [diag] KYTY_DIAG_SKIP_TARGET=1: the file C:/Dev/kyty_skiptarget.txt (polled every 0.5 s) holds the address
+		// of a material function (hex); the split passes of that function are not run, in whatever split shader
+		// calls it. Every function met is listed once ("[skiptarget] function ..."). To find, inside one scene,
+		// the function that shades given pixels (a sweep with a screenshot per function).
+		static const bool diag = [] {
+			const char* value = std::getenv("KYTY_DIAG_SKIP_TARGET");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (diag && Rec().split_pass != 0u && Rec().split_pass <= Rec().split_targets.size()) {
+			const auto                   target = Rec().split_targets[Rec().split_pass - 1u];
+			static std::mutex            mutex;
+			static std::vector<uint64_t> seen;
+			static int64_t               checked = 0;
+			static uint64_t              skipped = 0;
+			std::scoped_lock             lock(mutex);
+			if (std::find(seen.begin(), seen.end(), target) == seen.end()) {
+				seen.push_back(target);
+				std::fprintf(stderr, "[skiptarget] function 0x%llx (pass %u of the shader at 0x%llx)\n",
+				             static_cast<unsigned long long>(target), Rec().split_pass,
+				             static_cast<unsigned long long>(params.Base()));
+				std::fflush(stderr);
+			}
+			if (const auto now = Common::CoarseNowNs(); now - checked > 500'000'000ll) {
+				checked = now;
+				skipped = 0;
+				if (std::FILE* file = std::fopen("C:/Dev/kyty_skiptarget.txt", "r")) {
+					char text[64] {};
+					if (std::fgets(text, sizeof(text), file) != nullptr) skipped = std::strtoull(text, nullptr, 16);
+					std::fclose(file);
+				}
+			}
+			// (ffffffffffffffff: every function - to see what the passes as a whole contribute.)
+			if (skipped != 0u && (target == skipped || skipped == ~uint64_t {0})) {
+				static uint64_t count = 0;
+				if ((++count & (count - 1u)) == 0u)
+					std::fprintf(stderr, "[skiptarget] %llu passes not run so far (now 0x%llx)\n", (unsigned long long)count,
+					             static_cast<unsigned long long>(target));
+				return nullptr;
+			}
 		}
 	}
 	// HW_ID2 reads are translated with the graphics compute queue's values.
