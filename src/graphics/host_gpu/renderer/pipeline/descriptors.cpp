@@ -753,8 +753,60 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
 	// their layout.
+	// PS5 (Marvel's Wolverine): a streamed texture stores its levels from the smallest up and maps the
+	// memory of the detailed ones as they arrive; MIN_LOD keeps samples off the levels that are not there
+	// yet. The levels whose memory is mapped have the layout of the same texture without its first
+	// levels: that image is sampled. (Held null, such a texture reads black: skin, faces, cloth masks.)
+	// KYTY_HEAP_PARTIAL=0 restores the null image; KYTY_DIAG_HEAP_PARTIAL=1 lists these textures.
+	uint32_t dropped_levels = 0;
 	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {
-		return {.layout = vk::ImageLayout::eGeneral};
+		static const bool partial = [] {
+			const char* value = std::getenv("KYTY_HEAP_PARTIAL");
+			return value == nullptr || value[0] != '0';
+		}();
+		static const bool diag = [] {
+			const char* value = std::getenv("KYTY_DIAG_HEAP_PARTIAL");
+			return value != nullptr && value[0] == '1';
+		}();
+		const auto full_size = desc.info.data.size;
+		if (!storage && !multisampled && !volume && image_layers == 1u && levels == physical_levels && levels > 1u &&
+		    desc.info.metadata.kind == ImageMetadataKind::None && m_context.IsMapped(address, 4096u)) {
+			for (uint32_t drop = 1; drop < levels && dropped_levels == 0u; ++drop) {
+				if (static_cast<uint32_t>(last_level) < drop) break;
+				auto       part   = desc.info;
+				const auto extent = desc.info.MipExtent(drop);
+				part.extent           = {extent.width, extent.height, 1u};
+				part.resources.levels = levels - drop;
+				part.pitch            = 0;
+				part.data.size        = 0;
+				part.UpdateSize();
+				bool same = part.data.size < full_size;
+				for (uint32_t level = 0; same && level < part.resources.levels; ++level) {
+					same = part.mip_layout[level].offset == desc.info.mip_layout[level + drop].offset &&
+					       part.mip_layout[level].size == desc.info.mip_layout[level + drop].size;
+				}
+				if (!same) break;
+				if (m_context.IsMapped(address, part.data.size)) {
+					if (partial) desc.info = part;
+					dropped_levels = drop;
+				}
+			}
+		}
+		if (diag) {
+			// [diag] each partly mapped heap texture once per set of mapped levels
+			static std::vector<uint64_t> shown;
+			const auto key = address ^ (static_cast<uint64_t>(dropped_levels) << 56u) ^ (static_cast<uint64_t>(descriptor.MinLod()) << 44u);
+			if (m_context.IsMapped(address, 4096u) && shown.size() < 4000u && std::ranges::find(shown, key) == shown.end()) {
+				shown.push_back(key);
+				std::fprintf(stderr, "[heappartial] 0x%llx+0x%llx %ux%u levels %u layers %u format %u min lod %u: memory mapped for the levels from "
+				             "%u on (0 = none found)%s\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(full_size),
+				             width, height, levels, image_layers, static_cast<unsigned>(format), descriptor.MinLod(), dropped_levels,
+				             dropped_levels != 0u && partial ? " -> sampled" : "");
+			}
+		}
+		if (dropped_levels == 0u || !partial) {
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
 	}
 	const auto alignment = desc.info.DataAlignment();
 	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
@@ -773,6 +825,14 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	desc.view_info = TextureViewInfo(resource, descriptor, view_format, surface_format, storage,
 	                                 view_levels, desc.info.resources.layers);
 	desc.view_info.base_level = view_base;
+	if (dropped_levels != 0u) {
+		// The view starts at its first level that is there; its clamp is counted from that level.
+		const auto first   = std::max<uint32_t>(base_level, dropped_levels);
+		const auto skipped = first - base_level;
+		desc.view_info.base_level  = first - dropped_levels;
+		desc.view_info.level_count = static_cast<uint32_t>(last_level) - first + 1u;
+		desc.view_info.min_lod     = desc.view_info.min_lod > skipped * 256u ? desc.view_info.min_lod - skipped * 256u : 0u;
+	}
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
 
