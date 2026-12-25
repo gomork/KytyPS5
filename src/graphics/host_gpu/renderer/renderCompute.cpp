@@ -839,7 +839,8 @@ static bool SplitNoWaitOn(bool pipelined) {
 	}
 	return on || (pipelined && !off);
 }
-// Split passes side by side. Opt-in: polled file C:/Dev/kyty_splitpar_on, or KYTY_SPLIT_PAR=1.
+// Split passes side by side. On by default (2026-12-25); off: polled file C:/Dev/kyty_splitpar_off, or
+// KYTY_SPLIT_PAR=0.
 // The passes 1..N of a split dispatch are the same guest dispatch, each with one function linked: a lane runs to
 // its end in the pass of its function and is killed in every other (docs/table-calls-design.md), so the passes
 // write different pixels and none reads what another writes - on the console they are ONE dispatch whose waves
@@ -851,17 +852,17 @@ static bool SplitNoWaitOn(bool pipelined) {
 // reordered and no command is dropped but those barriers.
 // t_split_par: 0 = off, 1 = the first pass of such a run, 2 = a later one.
 static bool SplitParOn() {
-	static const bool forced = [] {
+	static const bool disabled = [] {
 		const char* value = std::getenv("KYTY_SPLIT_PAR");
-		return value != nullptr && value[0] == '1';
+		return value != nullptr && value[0] == '0';
 	}();
 	static int64_t checked = 0;
-	static bool    on      = false;
+	static bool    off     = false;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
-		on      = std::filesystem::exists("C:/Dev/kyty_splitpar_on");
+		off     = std::filesystem::exists("C:/Dev/kyty_splitpar_off");
 	}
-	return forced || on;
+	return !disabled && !off;
 }
 static thread_local uint32_t t_split_par = 0;
 // A pass after the first of a side-by-side run is being recorded: a repeated barrier of an image it writes (same

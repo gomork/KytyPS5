@@ -249,7 +249,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	if (barriers.empty()) {
 		return;
 	}
-	// Split passes side by side (opt-in, RenderExecutor::RunSplitPasses): the passes after the first write the
+	// Split passes side by side (RenderExecutor::RunSplitPasses): the passes after the first write the
 	// same output images in the same layout, and the barrier "a written image gets one before every further use"
 	// would run them one after the other again. A real change of layout or access still gets its barrier.
 	if (SplitPassSideBySide() &&
