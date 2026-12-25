@@ -485,7 +485,9 @@ struct LazyDownload {
 };
 thread_local LazyDownload t_lazy_download;
 
-// Walker window batch. Opt-in for now: polled file C:/Dev/kyty_windowbatch_on, or KYTY_WINDOW_BATCH=1.
+// Walker window batch. On by default (2026-12-25; clean from boot in four gameplay boots, same-boot A/B: the
+// execution thread's wait per operation -55%, its time per operation -15%). Off: polled file
+// C:/Dev/kyty_windowbatch_off, or KYTY_WINDOW_BATCH=0.
 // A resource walk that meets GPU-written memory downloads its 512 KB window: copy, submit, wait. A run of dispatches
 // walks one object each, the objects lie in windows of their own, and the run's writers have all finished before it
 // starts: ~40 GPU round trips a frame in Wolverine, none of them waiting for GPU work. With the batch, the windows
@@ -496,17 +498,17 @@ thread_local LazyDownload t_lazy_download;
 // are recorded together instead of one command buffer each.
 // (One execution thread: not with the thread split's download hand-over.)
 bool WalkerBatchOn() {
-	static const bool forced = [] {
+	static const bool disabled = [] {
 		const char* value = std::getenv("KYTY_WINDOW_BATCH");
-		return value != nullptr && value[0] == '1';
+		return value != nullptr && value[0] == '0';
 	}();
 	static int64_t checked = 0;
-	static bool    on      = false;
+	static bool    off     = false;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
-		on      = std::filesystem::exists("C:/Dev/kyty_windowbatch_on"); // (safe to change at run time)
+		off     = std::filesystem::exists("C:/Dev/kyty_windowbatch_off"); // (safe to change at run time)
 	}
-	return forced || on;
+	return !disabled && !off;
 }
 // A sync download leaves its publish in this list instead of waiting for its copy (taken by DownloadBufferMemory
 // on entry, as t_lazy_download is, so that nothing running inside it meets the list).
