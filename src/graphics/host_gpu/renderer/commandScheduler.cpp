@@ -1698,6 +1698,17 @@ void DiagNoteTickWait(uint64_t tick, uint64_t begin, uint64_t end) {
 	if (g_frame->waits.size() > 8192u) return;
 	g_frame->waits.push_back({tick, begin, end});
 }
+// [diag] "I begin end signal enqueue": an idle gap of the execution thread that ends now, the last label or
+// interrupt that reached the guest and the enqueue of the submission that ended it (host clock, 10 ns units).
+void DiagTraceIdleGap(uint64_t gap_ns, uint64_t signal_ago_ns, uint64_t enqueue_ago_ns) {
+	if (!DiagFrameOn()) return;
+	std::lock_guard lock(g_frame_mutex);
+	if (g_frame == nullptr || g_frame->trace == nullptr) return;
+	const auto now = Sync::ReadHostReferenceClock();
+	std::fprintf(g_frame->trace, "I %llu %llu %llu %llu\n", static_cast<unsigned long long>(now - gap_ns / 10u),
+	             static_cast<unsigned long long>(now), static_cast<unsigned long long>(now - signal_ago_ns / 10u),
+	             static_cast<unsigned long long>(now - enqueue_ago_ns / 10u));
+}
 void DiagSetWaitKind(const char* kind) {
 	t_diag_wait_kind = kind;
 }

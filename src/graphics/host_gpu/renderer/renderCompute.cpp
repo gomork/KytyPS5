@@ -499,6 +499,10 @@ struct DiagGpuTimer {
 	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
 	std::array<uint64_t, 7>                 bucket_count {};
 	std::array<double, 7>                   bucket_ms {};
+	// The same for the passes 1..N of split dispatches (kind 4): passes whose function no workgroup asked for
+	// return at once in every workgroup, and still cost their launch.
+	std::array<uint64_t, 7>                 split_count {};
+	std::array<double, 7>                   split_ms {};
 	std::chrono::steady_clock::time_point   last = std::chrono::steady_clock::now();
 };
 DiagGpuTimer* g_gpu_timer = nullptr;
@@ -546,6 +550,12 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
 			while (b < DiagGpuTimer::Edges.size() && ms >= DiagGpuTimer::Edges[b]) ++b;
 			t.bucket_count[b]++;
 			t.bucket_ms[b] += ms;
+		}
+		if (t.kinds[pair] == 4) {
+			size_t b = 0;
+			while (b < DiagGpuTimer::Edges.size() && ms >= DiagGpuTimer::Edges[b]) ++b;
+			t.split_count[b]++;
+			t.split_ms[b] += ms;
 		}
 	} else if (data[1] == 0u || data[3] == 0u) {
 		return false;
@@ -618,6 +628,12 @@ int DiagGpuTimerBegin(RenderContext& context, CommandRecorder buffer, int kind, 
 		for (size_t b = 0; b < t.bucket_count.size(); ++b)
 			buckets += fmt::format(" {}ms:{}/{:.0f}ms", names[b], t.bucket_count[b], t.bucket_ms[b]);
 		std::fprintf(stderr, "[diag] material pass times (count/total over %.1f s):%s\n", seconds, buckets.c_str());
+		std::string split_buckets;
+		for (size_t b = 0; b < t.split_count.size(); ++b)
+			split_buckets += fmt::format(" {}ms:{}/{:.0f}ms", names[b], t.split_count[b], t.split_ms[b]);
+		std::fprintf(stderr, "[diag] split pass 1..N times (count/total over %.1f s):%s\n", seconds, split_buckets.c_str());
+		t.split_count = {};
+		t.split_ms    = {};
 		std::vector<std::pair<double, uint64_t>> top;
 		for (const auto& [hash, entry]: t.by_program) top.emplace_back(entry.first, hash);
 		std::sort(top.begin(), top.end(), std::greater<>());

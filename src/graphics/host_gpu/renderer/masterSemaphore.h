@@ -38,6 +38,8 @@ bool RendererPaused(); // the calling thread has handed the renderer over
 void     SplitMark(uint32_t thread, uint32_t where);
 uint32_t SplitMarked(uint32_t thread);
 void DiagAddGpuThreadWork(uint64_t ns);
+// [diag] KYTY_DIAG_IDLE=1 with the sync trace on: an idle gap of the execution thread that just ended.
+void DiagTraceIdleGap(uint64_t gap_ns, uint64_t signal_ago_ns, uint64_t enqueue_ago_ns);
 
 class MasterSemaphore {
 public:

@@ -59,6 +59,28 @@ static thread_local GuestGpu*     g_cp_gpu            = nullptr;
 static void DiagSetCurrentGuestQueue(int queue); // [diag] defined with g_diag_current_queue below
 // [diag] pipeline: the command processor thread's time in submissions, operations emitted, urgent commands run.
 static std::atomic<uint64_t> g_diag_pipe_cp_ns {0}, g_diag_pipe_emitted {0}, g_diag_pipe_urgent {0};
+// [diag] KYTY_DIAG_IDLE=1: what the execution thread's idle gaps wait for ("[diag] exec idle 2s", ExecutionThread).
+// A gap runs from the moment the thread finds no operation to its next operation. The operation carries when its
+// submission was enqueued by the guest, taken by the command processor and when it was emitted; the last label or
+// interrupt that reached the guest is noted too. The command processor thread alone writes the two "current" values.
+namespace {
+uint64_t TraceNs();
+} // namespace
+static bool DiagIdleOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DIAG_IDLE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+static std::atomic<uint64_t> g_diag_idle_signal_ns {0};
+static uint64_t              g_diag_idle_cur_enqueue_ns = 0, g_diag_idle_cur_pick_ns = 0;
+// Submissions that arrived while the command processor waited for the execution thread to run dry.
+static uint64_t              g_diag_idle_drain_begin_ns = 0, g_diag_idle_drain_end_ns = 0;
+static std::atomic<uint64_t> g_diag_idle_drain_count {0}, g_diag_idle_drain_ns {0};
+static void DiagIdleSignal() {
+	if (DiagIdleOn()) g_diag_idle_signal_ns.store(TraceNs(), std::memory_order_relaxed);
+}
 // [diag] resolve stage: draw operations by kind (0 indexed, 1 auto, 2 indirect with GPU-read records, 3 indirect with
 // CPU-read records), how many got a resolution, and the draws the CPU-read packets executed.
 static std::array<std::atomic<uint64_t>, 4> g_diag_resolve_kind {}, g_diag_resolve_got {};
@@ -2674,6 +2696,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 					    // (Not on top of a later label that was written at once: QueuedLabelOvertaken.)
 					    DiagLabelCheck(vaddr, written, size, serial, "queued");
 					    if (QueuedLabelLands(vaddr, serial, written, size)) std::memcpy(reinterpret_cast<void*>(vaddr), &written, size);
+					    DiagIdleSignal();
 					    if (TraceOn()) TraceLine(fmt::format("W {:x} {}", vaddr, TraceNs()));
 					    if (interrupt) renderer.TriggerInterrupt(event_id, interrupt_context_id);
 				    });
@@ -2741,6 +2764,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 				    gpu.SendCommand([&renderer, lazy, event_id, interrupt_context_id] {
 					    renderer.GetBufferCache().PublishLazyScan(lazy);
 					    renderer.TriggerInterrupt(event_id, interrupt_context_id);
+					    DiagIdleSignal();
 				    });
 			    });
 			return;
@@ -2748,6 +2772,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
 		GetScheduler().DeferLabelOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
+			    DiagIdleSignal();
 		    });
 	}
 }
@@ -2889,6 +2914,11 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	const auto sequence = ++m_emitted;
 	operation.sequence  = sequence;
+	if (DiagIdleOn()) {
+		operation.diag_enqueue_ns = g_diag_idle_cur_enqueue_ns;
+		operation.diag_pick_ns    = g_diag_idle_cur_pick_ns;
+		operation.diag_emit_ns    = TraceNs();
+	}
 	m_operations.Push(std::move(operation));
 	g_diag_pipe_emitted.fetch_add(1, std::memory_order_relaxed);
 	return sequence;
@@ -3136,10 +3166,82 @@ void GuestGpu::ExecutionThread() {
 	};
 	uint32_t since_break = 0;
 	auto&    operations  = m_resolving ? m_resolved : m_operations;
+	// [diag] KYTY_DIAG_IDLE=1: the idle gaps (see g_diag_idle_signal_ns).
+	struct IdleDiag {
+		uint64_t gaps = 0, total_ns = 0, urgent_ns = 0;
+		uint64_t part_ns[5] {};  // signal landing, guest, command processor pick-up, parsing, resolve + wake
+		uint64_t place[4] {};    // enqueued inside the gap, enqueued before / taken inside, taken before, taken up again
+		uint64_t place_ns[4] {};
+		uint64_t length[5] {};   // < 50 us, < 200 us, < 1 ms, < 5 ms, longer
+		uint64_t length_ns[5] {};
+		uint64_t kind[6] {};
+	} idle;
+	const bool idle_on     = DiagIdleOn();
+	uint64_t   idle_since  = 0, idle_urgent = 0, idle_last = idle_on ? TraceNs() : 0;
+	const auto idle_end    = [&](const GpuOperation& operation) {
+		const uint64_t t0 = idle_since, t1 = TraceNs();
+		idle_since        = 0;
+		const bool again  = operation.diag_enqueue_ns == 0;
+		const auto pick   = operation.diag_pick_ns;
+		const auto enq    = again ? pick : operation.diag_enqueue_ns;
+		const auto signal = g_diag_idle_signal_ns.load(std::memory_order_relaxed);
+		const auto clamp  = [&](uint64_t value, uint64_t low) { return std::min(std::max(value, low), t1); };
+		const auto b1     = clamp(signal > t0 && signal <= enq ? signal : t0, t0);
+		const auto b2     = clamp(enq, b1);
+		const auto b3     = clamp(pick, b2);
+		const auto b4     = clamp(operation.diag_emit_ns, b3);
+		idle.gaps++;
+		idle.total_ns += t1 - t0;
+		idle.urgent_ns += idle_urgent;
+		idle_urgent = 0;
+		idle.part_ns[0] += b1 - t0;
+		idle.part_ns[1] += b2 - b1;
+		idle.part_ns[2] += b3 - b2;
+		idle.part_ns[3] += b4 - b3;
+		idle.part_ns[4] += t1 - b4;
+		const auto place = again ? 3u : enq > t0 ? 0u : pick > t0 ? 1u : 2u;
+		idle.place[place]++;
+		idle.place_ns[place] += t1 - t0;
+		const auto us     = (t1 - t0) / 1000u;
+		const auto bucket = us < 50u ? 0u : us < 200u ? 1u : us < 1000u ? 2u : us < 5000u ? 3u : 4u;
+		idle.length[bucket]++;
+		idle.length_ns[bucket] += t1 - t0;
+		idle.kind[std::min<uint32_t>(static_cast<uint32_t>(operation.kind), 5u)]++;
+		if (t1 - t0 > 1'000'000ull) DiagTraceIdleGap(t1 - t0, t1 - std::min(signal, t1), t1 - std::min(enq, t1));
+		if (t1 - idle_last < 2'000'000'000ull) return;
+		const double seconds = static_cast<double>(t1 - idle_last) / 1e9;
+		idle_last            = t1;
+		const auto ms        = [&](uint64_t ns) { return static_cast<double>(ns) / 1e6 / seconds; };
+		std::fprintf(stderr,
+		             "[diag] exec idle 2s: %llu gaps %.0f ms/s (commands from other threads ran inside for %.0f): until a label "
+		             "or interrupt reached the guest %.0f, guest until its submission %.0f, command processor takes it %.0f, "
+		             "parses to the first operation %.0f, resolve thread + wake %.0f ms/s | submission enqueued inside the gap "
+		             "%llu (%.0f ms/s), enqueued before but taken inside %llu (%.0f), taken before %llu (%.0f), taken up again "
+		             "%llu (%.0f) | gaps by length: under 50 us %llu (%.0f ms/s), under 200 us %llu (%.0f), under 1 ms %llu "
+		             "(%.0f), under 5 ms %llu (%.0f), longer %llu (%.0f) | first operation: draws %llu, dispatches %llu, other "
+		             "%llu | arrived while the command processor waited for the execution thread to run dry: %llu, %.0f ms/s\n",
+		             static_cast<unsigned long long>(idle.gaps), ms(idle.total_ns), ms(idle.urgent_ns), ms(idle.part_ns[0]),
+		             ms(idle.part_ns[1]), ms(idle.part_ns[2]), ms(idle.part_ns[3]), ms(idle.part_ns[4]),
+		             static_cast<unsigned long long>(idle.place[0]), ms(idle.place_ns[0]),
+		             static_cast<unsigned long long>(idle.place[1]), ms(idle.place_ns[1]),
+		             static_cast<unsigned long long>(idle.place[2]), ms(idle.place_ns[2]),
+		             static_cast<unsigned long long>(idle.place[3]), ms(idle.place_ns[3]),
+		             static_cast<unsigned long long>(idle.length[0]), ms(idle.length_ns[0]),
+		             static_cast<unsigned long long>(idle.length[1]), ms(idle.length_ns[1]),
+		             static_cast<unsigned long long>(idle.length[2]), ms(idle.length_ns[2]),
+		             static_cast<unsigned long long>(idle.length[3]), ms(idle.length_ns[3]),
+		             static_cast<unsigned long long>(idle.length[4]), ms(idle.length_ns[4]),
+		             static_cast<unsigned long long>(idle.kind[0] + idle.kind[1] + idle.kind[2]),
+		             static_cast<unsigned long long>(idle.kind[3] + idle.kind[4]), static_cast<unsigned long long>(idle.kind[5]),
+		             static_cast<unsigned long long>(g_diag_idle_drain_count.exchange(0)), ms(g_diag_idle_drain_ns.exchange(0)));
+		idle = {};
+	};
 	for (;;) {
 		if (m_urgent_pending.load(std::memory_order_acquire) != 0) {
 			begin_busy();
+			const auto urgent_begin = idle_since != 0 ? TraceNs() : uint64_t {0};
 			RunUrgentCommands();
+			if (idle_since != 0) idle_urgent += TraceNs() - urgent_begin;
 		}
 		if (m_pending_fast.load(std::memory_order_relaxed) != 0) ServeFastRequests(); // (with its run-time switch)
 		auto operation = operations.TryPop();
@@ -3148,6 +3250,7 @@ void GuestGpu::ExecutionThread() {
 			unnotified = 0;
 			end_busy();
 			since_break = 0;
+			if (idle_on && idle_since == 0) idle_since = TraceNs();
 			operation   = operations.Pop();
 			if (!operation) {
 				if (operations.IsStopped()) {
@@ -3157,6 +3260,7 @@ void GuestGpu::ExecutionThread() {
 				continue;
 			}
 		}
+		if (idle_since != 0) idle_end(*operation);
 		begin_busy();
 		// [diag] A thread that never runs out of operations still reports now and then.
 		if (++since_break >= 4096u) {
@@ -3310,7 +3414,9 @@ void GuestGpu::PipelineLoop() {
 		if (drain) {
 			// The GPU is idle once the execution thread ran every operation too. Only this thread emits
 			// operations, so none can follow the wait until it finds work.
+			if (DiagIdleOn()) g_diag_idle_drain_begin_ns = TraceNs();
 			WaitForExecution();
+			if (DiagIdleOn()) g_diag_idle_drain_end_ns = TraceNs();
 		}
 		drain = false;
 		{
@@ -3370,6 +3476,15 @@ void GuestGpu::PipelineLoop() {
 			return;
 		}
 
+		if (DiagIdleOn()) {
+			g_diag_idle_cur_enqueue_ns = submission.diag_enqueue_ns;
+			g_diag_idle_cur_pick_ns    = TraceNs();
+			if (const auto enqueued = submission.diag_enqueue_ns;
+			    enqueued > g_diag_idle_drain_begin_ns && enqueued < g_diag_idle_drain_end_ns) {
+				g_diag_idle_drain_count.fetch_add(1, std::memory_order_relaxed);
+				g_diag_idle_drain_ns.fetch_add(g_diag_idle_drain_end_ns - enqueued, std::memory_order_relaxed);
+			}
+		}
 		const auto start    = std::chrono::steady_clock::now();
 		const bool complete = submission.queue_id == 0 ? ProcessGraphicsQueue(this, submission)
 		                                               : ProcessComputeQueue(this, submission);
@@ -3380,6 +3495,7 @@ void GuestGpu::PipelineLoop() {
 		Common::LockGuard lock(m_queue_mutex);
 		if (!complete) {
 			submission.blocked = true;
+			if (DiagIdleOn()) submission.diag_enqueue_ns = 0; // [diag] taken up again later
 			m_queues[submission.queue_id].push_front(std::move(submission));
 			m_submission_count++;
 		} else {
