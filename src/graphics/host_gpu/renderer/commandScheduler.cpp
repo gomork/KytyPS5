@@ -36,6 +36,10 @@ namespace Libs::Graphics {
 thread_local uint32_t g_gpu_thread_role = 0;
 // The caller's recorder (render.h): follows the role once the compute-queue thread has its own buffer.
 thread_local uint32_t g_gpu_recorder = 0;
+// The resolve thread of the staged pipeline: it records nothing (role 0, recorder 0) and has a third set of what
+// belongs to "the draw a thread is working on" (bound registers, pipeline-cache lookup state, executor), so role
+// and recorder 1 are the second execution lane's.
+thread_local bool g_gpu_resolve_thread = false;
 // [diag] Early labels that the rule "before the oldest open tick" alone would have released before their
 // own queue's submitted work.
 static std::atomic<uint64_t> g_diag_label_too_early {0};
@@ -902,27 +906,30 @@ void CommandScheduler::EnableRecordingThread() {
 	if (open) Submit();
 	m_deferred         = true;
 	m_command.m_stream = &m_stream;
-	m_recording_thread = std::jthread([this] { RecordingThread(); });
+	m_recording_thread = std::jthread([this] { RecordingThread(0); });
 	if (open) BeginCommand();
 }
 
 // Until the recording thread has given every submission handed to it to the queue.
 void CommandScheduler::WaitRecorded() {
 	if (!m_deferred) return;
-	const auto target = m_recorded_tick.load(std::memory_order_acquire);
-	for (auto done = m_submitted_tick.load(std::memory_order_acquire); done < target;
-	     done = m_submitted_tick.load(std::memory_order_acquire)) {
-		m_submitted_tick.wait(done, std::memory_order_acquire);
+	const auto target = m_submit_seq.load(std::memory_order_acquire);
+	for (auto done = m_queued_seq.load(std::memory_order_acquire); done < target;
+	     done = m_queued_seq.load(std::memory_order_acquire)) {
+		m_queued_seq.wait(done, std::memory_order_acquire);
 	}
 }
 
-void CommandScheduler::RecordingThread() {
-
+// One per recorder (two with a command stream per execution lane): each replays its recorder's stream into Vulkan
+// buffers of its own pool.
+void CommandScheduler::RecordingThread(uint32_t recorder) {
+	auto& pool  = recorder != 0u ? *m_stream_pool : m_command_pool;
+	auto& queue = recorder != 0u ? m_chunk_queue1 : m_chunk_queue;
 	vk::CommandBuffer buffer       = nullptr;
 	size_t            buffer_index = 0;
-	const auto        acquire      = [this, &buffer, &buffer_index] {
+	const auto        acquire      = [&pool, &buffer, &buffer_index] {
 		if (buffer == nullptr) {
-			std::tie(buffer, buffer_index) = m_command_pool.CommitDeferred();
+			std::tie(buffer, buffer_index) = pool.CommitDeferred();
 			vk::CommandBufferBeginInfo begin_info {};
 			begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 			EXIT_NOT_IMPLEMENTED(buffer.begin(&begin_info) != vk::Result::eSuccess);
@@ -930,20 +937,29 @@ void CommandScheduler::RecordingThread() {
 		return buffer;
 	};
 	for (;;) {
-		auto chunk = m_chunk_queue.Pop();
+		auto chunk = queue.Pop();
 		if (chunk == nullptr) break;
 		CommandStream::Replay(*chunk, acquire, [&](const CommandStream::Entry& entry) {
 			EXIT_IF(entry.kind != CommandStream::RecordKind::Submit);
-			SubmitRecorded(buffer, buffer_index, *static_cast<const RecordedSubmit*>(entry.Payload()));
+			SubmitRecorded(recorder, buffer, buffer_index, *static_cast<const RecordedSubmit*>(entry.Payload()));
 		});
-		m_chunk_queue.Recycle(std::move(chunk));
+		queue.Recycle(std::move(chunk));
 	}
 	// A scheduler only stops after its last submission.
 	EXIT_IF(buffer != nullptr);
 }
 
-void CommandScheduler::SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index, const RecordedSubmit& recorded) {
-	if (buffer != nullptr) {
+void CommandScheduler::SubmitRecorded(uint32_t recorder, vk::CommandBuffer& buffer, size_t buffer_index,
+                                      const RecordedSubmit& recorded) {
+	// Two streams: the queue gets the submissions in the order they were made (the scheduler makes them in the
+	// order the GPU has to run them), whichever recording thread reaches its record first.
+	for (auto done = m_queued_seq.load(std::memory_order_acquire); done + 1u != recorded.seq;
+	     done = m_queued_seq.load(std::memory_order_acquire)) {
+		m_queued_seq.wait(done, std::memory_order_acquire);
+	}
+	// (A reserved tick that nothing was recorded with is signalled without ending the buffer being replayed.)
+	const bool with_buffer = buffer != nullptr && !recorded.signal_only;
+	if (with_buffer) {
 		EXIT_NOT_IMPLEMENTED(buffer.end() != vk::Result::eSuccess);
 	}
 	// A submission without commands still signals its tick.
@@ -958,8 +974,8 @@ void CommandScheduler::SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_i
 	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
 	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
 	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-	submit_info.commandBufferCount   = buffer != nullptr ? 1u : 0u;
-	submit_info.pCommandBuffers      = buffer != nullptr ? &buffer : nullptr;
+	submit_info.commandBufferCount   = with_buffer ? 1u : 0u;
+	submit_info.pCommandBuffers      = with_buffer ? &buffer : nullptr;
 	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 	vk::Result result;
@@ -974,13 +990,12 @@ void CommandScheduler::SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_i
 		}
 		EXIT("vkQueueSubmit (recording thread) failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), recorded.tick);
 	}
-	if (buffer != nullptr) {
-		m_command_pool.Retire(buffer_index, recorded.tick);
+	if (with_buffer) {
+		(recorder != 0u ? *m_stream_pool : m_command_pool).Retire(buffer_index, recorded.tick);
 		buffer = nullptr;
 	}
-	// Ticks are submitted in order, by this thread alone.
-	m_submitted_tick.store(recorded.tick, std::memory_order_release);
-	m_submitted_tick.notify_all();
+	m_queued_seq.store(recorded.seq, std::memory_order_release);
+	m_queued_seq.notify_all();
 }
 
 // Begins the caller's command buffer (m_buffer already set) for the open lane.
@@ -1092,6 +1107,10 @@ void CommandScheduler::Shutdown() {
 		// Every recorded submission has completed.
 		m_chunk_queue.Stop();
 		m_recording_thread.join();
+	}
+	if (m_recording_thread1.joinable()) {
+		m_chunk_queue1.Stop();
+		m_recording_thread1.join();
 	}
 	PopPendingOperations();
 	DrainPriorityOperations();
@@ -1743,20 +1762,36 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		// Recording thread: the tick is given here, in submission order; the thread ends the Vulkan
 		// buffer it replayed the stream into and submits it with this record. Waiting for the tick waits
 		// for that too: the timeline only reaches it after the submission.
-		const auto tick = m_master.NextTick();
-		if (g_is_gpu_thread) DiagFrameNoteTick(tick, m_master);
-		submit.AddSignal(m_master.Handle(), tick);
+		uint64_t tick = 0;
+		if (m_reserve) {
+			// A lane per recorder (as below without a recording thread): the tick the buffer reserved.
+			const auto recorder = Recorder();
+			tick                = g_is_gpu_thread ? std::exchange(m_reserved[recorder], 0u) : 0u;
+			if (g_is_gpu_thread) m_first[recorder] = 0u;
+			if (tick == 0u) {
+				EXIT_IF(m_reserved[0] != 0u);
+				tick = m_master.BeginSubmit(static_cast<int>(recorder));
+			}
+			submit.AddSignal(m_master.Handle(static_cast<int>(recorder)), tick);
+			m_last_submitted[recorder] = std::max(m_last_submitted[recorder], tick);
+		} else {
+			tick = m_master.NextTick();
+			submit.AddSignal(m_master.Handle(), tick);
+		}
 		if (g_is_gpu_thread) {
+			DiagFrameNoteTick(tick, m_master);
 			m_master.Refresh();
 			DiagQueue2Sizing(tick, m_master.KnownGpuTick());
 			OverlapSizing(tick, m_master.KnownGpuTick());
 			DiagFrameNoteCategory(OverlapLastCategory());
 		}
-		auto* recorded = m_stream.RecordSpecial<RecordedSubmit>(CommandStream::RecordKind::Submit);
-		recorded->info = submit;
-		recorded->tick = tick;
-		m_recorded_tick.store(tick, std::memory_order_release);
-		m_stream.Publish();
+		auto& stream          = *Cmd().m_stream;
+		auto* recorded        = stream.RecordSpecial<RecordedSubmit>(CommandStream::RecordKind::Submit);
+		recorded->info        = submit;
+		recorded->tick        = tick;
+		recorded->seq         = m_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+		recorded->signal_only = false;
+		stream.Publish();
 		Cmd().m_open = false;
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 		return tick;
@@ -2011,6 +2046,25 @@ void CommandScheduler::SignalReserved(uint32_t recorder) {
 	m_reserved[recorder] = 0u;
 	m_first[recorder]    = 0u;
 	const auto                      semaphore = m_master.Handle(static_cast<int>(recorder));
+	if (m_deferred) {
+		// Recording threads: in line with the recorded submissions, through the recorder's stream.
+		SubmitInfo submit;
+		submit.AddSignal(semaphore, tick);
+		auto& stream          = recorder != 0u ? m_stream1 : m_stream;
+		auto* recorded        = stream.RecordSpecial<RecordedSubmit>(CommandStream::RecordKind::Submit);
+		recorded->info        = submit;
+		recorded->tick        = tick;
+		recorded->seq         = m_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+		recorded->signal_only = true;
+		stream.Publish();
+		{
+			std::lock_guard lock(m_operation_mutex);
+			m_ops_at[recorder] = false;
+		}
+		m_last_submitted[recorder] = std::max(m_last_submitted[recorder], tick);
+		g_diag_reserved_signalled++;
+		return;
+	}
 	vk::TimelineSemaphoreSubmitInfo timeline_info {};
 	timeline_info.signalSemaphoreValueCount = 1;
 	timeline_info.pSignalSemaphoreValues    = &tick;
@@ -2168,6 +2222,13 @@ void CommandScheduler::EnableStreams() {
 	EXIT_IF(m_streams || m_async_pool != nullptr); // not together with the compute lane
 	m_stream_pool = std::make_unique<CommandPool>(m_graphics, m_master, m_graphics.queue_family);
 	m_streams     = true;
+	if (m_deferred) {
+		// With the recording stage: the second recorder has a stream and a recording thread of its own. (Its buffer
+		// is not open yet: nothing begins it before its thread does.)
+		EXIT_IF(!m_command1.IsInvalid());
+		m_command1.m_stream = &m_stream1;
+		m_recording_thread1 = std::jthread([this] { RecordingThread(1); });
+	}
 }
 
 namespace {

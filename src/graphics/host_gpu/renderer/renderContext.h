@@ -59,7 +59,10 @@ public:
 	ResolveCache&       GetResolveCache() { return m_resolve_cache; }
 	// Thread split by guest queue: the compute-queue thread, once it records into its own command
 	// buffer, has an executor of its own (bindings and split-pass state of the dispatch in work).
-	RenderExecutor&     GetRenderExecutor() { return g_gpu_recorder == 1u ? m_render_executor1 : m_render_executor; }
+	// (The resolve thread of the staged pipeline works with a third one.)
+	RenderExecutor&     GetRenderExecutor() {
+		return g_gpu_resolve_thread ? m_render_executor2 : g_gpu_recorder == 1u ? m_render_executor1 : m_render_executor;
+	}
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
@@ -88,6 +91,7 @@ private:
 	Common::Mutex             m_mutex;
 	RenderExecutor            m_render_executor;
 	RenderExecutor            m_render_executor1;
+	RenderExecutor            m_render_executor2;
 	CommandScheduler          m_command_scheduler;
 	DescriptorHeap            m_descriptor_heap;
 	SamplerCache              m_sampler_cache;

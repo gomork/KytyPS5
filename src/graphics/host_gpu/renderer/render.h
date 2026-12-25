@@ -142,6 +142,8 @@ struct UpcomingOperation {
 // The caller's place in the thread split by guest queue: 1 on the thread of the compute queues, 0 on
 // every other thread (commandScheduler.cpp).
 extern thread_local uint32_t g_gpu_thread_role;
+// The resolve thread of the staged pipeline (commandScheduler.cpp): a register binding of its own.
+extern thread_local bool g_gpu_resolve_thread;
 
 class CommandBuffer {
 public:
@@ -176,16 +178,16 @@ public:
 	void FirstUse() const noexcept; // the buffer's first recorder: its scheduler may still change its lane
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
-	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_bound[g_gpu_thread_role].registers; }
-	[[nodiscard]] HW::UserConfig&   GetUserConfig() const noexcept { return *m_bound[g_gpu_thread_role].user_config; }
-	[[nodiscard]] HW::Shader&       GetShaders() const noexcept { return *m_bound[g_gpu_thread_role].shaders; }
+	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_bound[g_gpu_resolve_thread ? 2u : g_gpu_thread_role].registers; }
+	[[nodiscard]] HW::UserConfig&   GetUserConfig() const noexcept { return *m_bound[g_gpu_resolve_thread ? 2u : g_gpu_thread_role].user_config; }
+	[[nodiscard]] HW::Shader&       GetShaders() const noexcept { return *m_bound[g_gpu_resolve_thread ? 2u : g_gpu_thread_role].shaders; }
 
 private:
 	explicit CommandBuffer(CommandScheduler& scheduler);
 	void Bind(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept {
-		m_bound[g_gpu_thread_role] = {&registers, &user_config, &shaders};
+		m_bound[g_gpu_resolve_thread ? 2u : g_gpu_thread_role] = {&registers, &user_config, &shaders};
 	}
-	[[nodiscard]] bool Bound() const noexcept { return m_bound[g_gpu_thread_role].registers != nullptr; }
+	[[nodiscard]] bool Bound() const noexcept { return m_bound[g_gpu_resolve_thread ? 2u : g_gpu_thread_role].registers != nullptr; }
 
 	void Begin();
 	void End() const;
@@ -208,7 +210,7 @@ private:
 		HW::UserConfig* user_config = nullptr;
 		HW::Shader*     shaders     = nullptr;
 	};
-	std::array<Binding, 2> m_bound {};
+	std::array<Binding, 3> m_bound {};
 
 	friend class CommandScheduler;
 };

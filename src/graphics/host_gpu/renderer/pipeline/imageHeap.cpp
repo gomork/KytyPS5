@@ -278,7 +278,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	auto memory = std::ranges::find_if(
 	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
 	// A table follows its descriptor's size, as the first program of a draw acquires it.
-	if (memory == m_memories.end() || ((*memory)->size != size && (*memory)->draw != m_current[g_gpu_recorder])) {
+	if (memory == m_memories.end() || ((*memory)->size != size && (*memory)->draw != m_current[g_gpu_resolve_thread ? 2u : g_gpu_recorder])) {
 		if (!m_context.IsMapped(request.base, size)) return false;
 		if (memory == m_memories.end()) {
 			// The guest republishes tables at new bases; a copy that idled a frame moves there,
@@ -310,10 +310,10 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	}
 	// A draw refreshes a table and a view takes its changes once, so all programs of the draw see
 	// one snapshot and one set of kinds.
-	if ((*memory)->draw != m_current[g_gpu_recorder]) {
+	if ((*memory)->draw != m_current[g_gpu_resolve_thread ? 2u : g_gpu_recorder]) {
 		++g_heap_diag.refreshes;
 		if (!Refresh(**memory)) return false;
-		(*memory)->draw = m_current[g_gpu_recorder];
+		(*memory)->draw = m_current[g_gpu_resolve_thread ? 2u : g_gpu_recorder];
 	}
 	const auto root   = IR::ImageHeapResource(*request.root, 0u);
 	auto&      views  = (*memory)->views;

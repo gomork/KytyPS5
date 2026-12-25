@@ -17,6 +17,8 @@ namespace Libs::Graphics {
 
 // The caller's recorder in the thread split by guest queue (render.h, commandScheduler.cpp).
 extern thread_local uint32_t g_gpu_recorder;
+// The resolve thread of the staged pipeline: a draw number and an active list of its own.
+extern thread_local bool g_gpu_resolve_thread;
 
 class Buffer;
 class CommandBuffer;
@@ -41,7 +43,7 @@ public:
 
 	// Starts a draw or dispatch, before its programs acquire views.
 	// Thread split by guest queue: each recorder is in a draw of its own (a number from one counter).
-	void BeginDraw() { m_current[g_gpu_recorder] = ++m_draw; }
+	void BeginDraw() { m_current[g_gpu_resolve_thread ? 2u : g_gpu_recorder] = ++m_draw; }
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	// Sampler heap (binding IR::SamplerHeapBinding of the heap set): the group of a guest sampler
@@ -146,10 +148,10 @@ private:
 	PageManager&                         m_page_manager;
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
 	std::vector<std::unique_ptr<Memory>> m_memories;
-	std::array<std::vector<View*>, 2>    m_active_by; // Per recorder: acquired since its last commit.
-	[[nodiscard]] std::vector<View*>&    Active() noexcept { return m_active_by[g_gpu_recorder]; }
+	std::array<std::vector<View*>, 3>    m_active_by; // Per recorder: acquired since its last commit.
+	[[nodiscard]] std::vector<View*>&    Active() noexcept { return m_active_by[g_gpu_resolve_thread ? 2u : g_gpu_recorder]; }
 	uint64_t                             m_draw         = 1; // The newest draw number given out.
-	std::array<uint64_t, 2>              m_current {1, 1};   // Per recorder: the draw it is in.
+	std::array<uint64_t, 3>              m_current {1, 1, 1}; // Per recorder: the draw it is in.
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	std::vector<Element>                              m_elements;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;

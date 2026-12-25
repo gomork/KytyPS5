@@ -37,6 +37,8 @@ namespace Libs::Graphics {
 
 // The caller's recorder in the thread split by guest queue (render.h, commandScheduler.cpp).
 extern thread_local uint32_t g_gpu_recorder;
+// The resolve thread of the staged pipeline: lookup state of its own (commandScheduler.cpp).
+extern thread_local bool g_gpu_resolve_thread;
 
 struct GraphicContext;
 struct ShaderParams;
@@ -364,9 +366,11 @@ private:
 		// number, also in the shared Program objects, so the two recorders count in ranges of their own.
 		uint64_t                split_generation = 0;
 	};
-	std::array<PerRecorder, 2>       m_per_recorder {PerRecorder {}, PerRecorder {.split_generation = uint64_t {1} << 62u}};
-	[[nodiscard]] PerRecorder&       Rec() noexcept { return m_per_recorder[g_gpu_recorder]; }
-	[[nodiscard]] const PerRecorder& Rec() const noexcept { return m_per_recorder[g_gpu_recorder]; }
+	// (The third set is the resolve thread's.)
+	std::array<PerRecorder, 3>       m_per_recorder {PerRecorder {}, PerRecorder {.split_generation = uint64_t {1} << 62u},
+	                                                PerRecorder {.split_generation = uint64_t {1} << 61u}};
+	[[nodiscard]] PerRecorder&       Rec() noexcept { return m_per_recorder[g_gpu_resolve_thread ? 2u : g_gpu_recorder]; }
+	[[nodiscard]] const PerRecorder& Rec() const noexcept { return m_per_recorder[g_gpu_resolve_thread ? 2u : g_gpu_recorder]; }
 	// Draw look-ahead walks. The array never moves or resizes: workers reach a job by index and own
 	// it only between winning its state (Pending -> Running) and storing Done.
 	static constexpr size_t DrawWalkJobsMax = 384;

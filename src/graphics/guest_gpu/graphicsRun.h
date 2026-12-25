@@ -255,6 +255,10 @@ private:
 	void                                 PublishPrefix();
 	[[nodiscard]] bool                   WriteExecuted(const GuestWrite& write) const;
 	bool                                 m_exec2 = false;
+	// Two command streams (start-up: KYTY_EXEC2_STREAMS=1, or 2 = with reserved ticks; the file
+	// C:/Dev/kyty_exec2streams_on = 2): lane 1 is the renderer's second recorder and records into a command buffer
+	// of its own. Still one renderer lock: this is the stream machinery under the pipeline, not yet side by side.
+	bool                                 m_exec_streams = false;
 	Common::SpscQueue<GpuOperation>      m_resolved1 {ResolvedQueueSize}; // lane 1
 	std::atomic<uint32_t>                m_exec_handover {0};             // lanes waiting for the other sleep on it
 	std::atomic<uint32_t>                m_exec_sleepers {0};

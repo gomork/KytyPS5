@@ -259,15 +259,21 @@ private:
 	struct RecordedSubmit {
 		SubmitInfo info;
 		uint64_t   tick = 0;
+		uint64_t   seq  = 0;           // its place in the order of all submissions (both streams)
+		bool       signal_only = false; // a reserved tick nothing was recorded with: the buffer being replayed goes on
 	};
-	void RecordingThread();
-	void SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index, const RecordedSubmit& recorded);
+	void RecordingThread(uint32_t recorder);
+	void SubmitRecorded(uint32_t recorder, vk::CommandBuffer& buffer, size_t buffer_index, const RecordedSubmit& recorded);
 	bool                  m_deferred = false;
 	CommandChunkQueue     m_chunk_queue;
 	CommandStream         m_stream {&m_chunk_queue};
-	std::atomic<uint64_t> m_recorded_tick {0};  // the newest tick handed to the recording thread
-	std::atomic<uint64_t> m_submitted_tick {0}; // the newest tick it gave to vkQueueSubmit
-	std::jthread          m_recording_thread;   // declared last: it stops first
+	// The second recorder's stream (two execution lanes with a command stream each).
+	CommandChunkQueue     m_chunk_queue1;
+	CommandStream         m_stream1 {&m_chunk_queue1};
+	std::atomic<uint64_t> m_submit_seq {0}; // submissions handed to the recording threads so far
+	std::atomic<uint64_t> m_queued_seq {0}; // ... and given to vkQueueSubmit, in that order
+	std::jthread          m_recording_thread;  // declared last: they stop first
+	std::jthread          m_recording_thread1;
 };
 
 } // namespace Libs::Graphics

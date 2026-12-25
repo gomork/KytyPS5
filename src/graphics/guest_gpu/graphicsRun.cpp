@@ -163,6 +163,18 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 					std::fprintf(stderr, "[exec2] two execution threads ON, stage 1: lane 0 executes the graphics queue's "
 					                     "operations, lane 1 the compute queues', in strict order unless C:/Dev/kyty_exec2free_on exists "
 					                     "(nothing side by side yet)\n");
+					int streams = std::filesystem::exists("C:/Dev/kyty_exec2streams_on") ? 2 : 0;
+					if (const char* value = std::getenv("KYTY_EXEC2_STREAMS"); value != nullptr && value[0] >= '1' && value[0] <= '2')
+						streams = value[0] - '0';
+					if (streams != 0) {
+						auto& scheduler = renderer.GetCommandScheduler();
+						scheduler.EnableStreams();
+						if (streams >= 2) scheduler.EnableReservedTicks();
+						m_exec_streams = true;
+						std::fprintf(stderr, "[exec2] two command streams ON%s: lane 1 records into a command buffer of its own "
+						                     "(recording thread %s)\n", streams >= 2 ? " with reserved ticks" : "",
+						             scheduler.RecordingThreadOn() ? "per stream" : "off");
+					}
 				}
 				m_resolver = std::jthread([this] { ResolveThread(); });
 			}
@@ -3537,6 +3549,12 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 	g_gpu_state          = this;
 	t_pipeline_execution = true;
 	t_exec_lane          = lane;
+	if (lane == 1u) {
+		// The compute lane is the renderer's second guest queue thread: a register binding of its own, and with two
+		// command streams its second recorder (command buffer, executor, lookup state, programs).
+		g_gpu_thread_role = 1;
+		g_gpu_recorder    = m_exec_streams ? 1u : 0u;
+	}
 	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
 	DiagMarkGpuThread();
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
@@ -3601,7 +3619,10 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 		if ((m_urgent_pending.load(std::memory_order_acquire) != 0 || m_pending_fast.load(std::memory_order_relaxed) != 0) &&
 		    m_turn.TryLock()) {
 			const auto begin = TraceNs();
+			if (m_exec_streams) m_renderer.GetCommandScheduler().FlushOtherStream();
 			serve();
+			// (What the commands recorded does not stay behind in a recorder whose lane may go idle.)
+			if (m_exec_streams) m_renderer.GetCommandScheduler().SettleRecorder();
 			const auto end = TraceNs();
 			DiagAddGpuThreadWork(end - begin);
 			m_turn.Unlock();
@@ -3639,6 +3660,8 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 		m_turn.LockPatient();
 		const auto hold_begin = TraceNs();
 		diag_lock_ns += hold_begin - lock_begin;
+		// Two command streams: a lane that takes the renderer settles the order with the other recorder's buffer.
+		if (m_exec_streams) m_renderer.GetCommandScheduler().FlushOtherStream();
 		uint32_t unnotified = 0, since_check = 0;
 		for (;;) {
 			serve();
@@ -3685,6 +3708,8 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 		next = operations.TryPeek();
 		m_lane_next[lane].store(next != nullptr ? next->sequence : 0u, std::memory_order_seq_cst);
 		PublishPrefix();
+		// Two command streams: a lane with nothing more to do leaves no reserved tick or recorded work behind.
+		if (m_exec_streams && next == nullptr) m_renderer.GetCommandScheduler().SettleRecorder();
 		const auto hold_end = TraceNs();
 		DiagAddGpuThreadWork(hold_end - hold_begin);
 		m_turn.Unlock();
@@ -3703,9 +3728,9 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 // and forwards every operation in order.
 void GuestGpu::ResolveThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuResolve");
-	// A role and a recorder of its own: its register bindings and per-lookup state are apart from the GPU thread's.
-	g_gpu_thread_role = 1;
-	g_gpu_recorder    = 1;
+	// A set of per-thread state of its own (register bindings, lookup state, executor), apart from the execution
+	// lanes': it records nothing, so it has no role or recorder among them.
+	g_gpu_resolve_thread = true;
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(
 		    fmt::format("GPU: resolve thread assigned to the core of logical processor {}.\n", processor));
