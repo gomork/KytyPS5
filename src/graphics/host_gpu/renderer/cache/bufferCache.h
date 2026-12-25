@@ -340,6 +340,10 @@ private:
 	// download whose bytes are published but whose thread has not got the renderer back yet.
 	void SettleDownloaded(uint64_t start, uint64_t end);
 	void SettleOtherDownload(uint64_t vaddr, uint64_t size);
+	// Walker window batch (bufferCache.cpp, WalkerBatchOn): a walk's window download shares its GPU round trip
+	// with the other windows walks downloaded lately.
+	bool BeginWalkerBatch(uint64_t start, uint64_t end);
+	void FinishWalkerBatch(uint64_t start, uint64_t end);
 	uint32_t m_fast_fault_blocked   = 0;                           // operations that wait mid-change
 	void MigrateSharedGranules();
 	void ExpireHot(); // drops every hot mark, protecting the pages again

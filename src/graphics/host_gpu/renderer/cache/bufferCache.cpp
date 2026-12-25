@@ -485,6 +485,57 @@ struct LazyDownload {
 };
 thread_local LazyDownload t_lazy_download;
 
+// Walker window batch. Opt-in for now: polled file C:/Dev/kyty_windowbatch_on, or KYTY_WINDOW_BATCH=1.
+// A resource walk that meets GPU-written memory downloads its 512 KB window: copy, submit, wait. A run of dispatches
+// walks one object each, the objects lie in windows of their own, and the run's writers have all finished before it
+// starts: ~40 GPU round trips a frame in Wolverine, none of them waiting for GPU work. With the batch, the windows
+// walks had bytes copied from are remembered; a walk's download that has bytes to copy also records the copies of
+// every remembered window that is GPU-written now and whose large marks are all in submitted command buffers, and
+// one wait serves them all. Every window goes through DownloadBufferMemory as an access at that moment would send
+// it: the same bytes, the same bit rule, the same settle granularity. Nothing is reordered; the copies of one frame
+// are recorded together instead of one command buffer each.
+// (One execution thread: not with the thread split's download hand-over.)
+bool WalkerBatchOn() {
+	static const bool forced = [] {
+		const char* value = std::getenv("KYTY_WINDOW_BATCH");
+		return value != nullptr && value[0] == '1';
+	}();
+	static int64_t checked = 0;
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = std::filesystem::exists("C:/Dev/kyty_windowbatch_on"); // (safe to change at run time)
+	}
+	return forced || on;
+}
+// A sync download leaves its publish in this list instead of waiting for its copy (taken by DownloadBufferMemory
+// on entry, as t_lazy_download is, so that nothing running inside it meets the list).
+thread_local std::vector<Common::UniqueFunction<void>>* t_defer_publish = nullptr;
+struct WalkerBatch {
+	bool                                       active = false;
+	uint64_t                                   main_begin = 0, main_end = 0; // the walk's own window
+	std::vector<Common::UniqueFunction<void>>  publishes;                    // copies recorded, bytes not in guest memory yet
+	std::vector<std::pair<uint64_t, uint64_t>> windows;                      // the remembered windows that joined
+} g_walker_batch; // execution thread
+struct WalkerWindow {
+	int64_t walked = 0; // a walk's own download last had bytes to copy from it
+};
+std::unordered_map<uint64_t, WalkerWindow> g_walker_windows; // by window start; execution thread
+struct DiagWalkerBatch {
+	uint64_t batches = 0, added = 0, with_bytes = 0, not_submitted = 0, forgotten = 0;
+	double   wait_ms = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+} g_diag_walker_batch;
+// Pages of a window whose copy is recorded and whose bytes are not published yet keep their GPU-written mark.
+bool WalkerBatchHolds(uint64_t vaddr, uint64_t size) {
+	const auto& batch = g_walker_batch;
+	if (!batch.active) return false;
+	if (batch.main_begin < vaddr + size && vaddr < batch.main_end) return true;
+	for (const auto& [begin, end]: batch.windows)
+		if (begin < vaddr + size && vaddr < end) return true;
+	return false;
+}
+
 bool LazyReadbackOn() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_LAZY_READBACK");
@@ -1693,7 +1744,8 @@ void BufferCache::PublishReadback(uint64_t id) {
 	for (const auto page: touched_pages) {
 		const auto vaddr = page << CACHING_PAGEBITS;
 		if (!m_gpu_modified_ranges.Intersects(vaddr, CACHING_PAGESIZE) &&
-		    m_memory_tracker.IsRegionGpuModified(vaddr, CACHING_PAGESIZE)) {
+		    m_memory_tracker.IsRegionGpuModified(vaddr, CACHING_PAGESIZE) &&
+		    !WalkerBatchHolds(vaddr, CACHING_PAGESIZE)) { // (its bytes are not published yet; settled after that)
 			DiagNoteUnmark(vaddr, CACHING_PAGESIZE, 5u, m_scheduler.CurrentTick());
 			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, CACHING_PAGESIZE);
 			g_diag_readback.released_pages++;
@@ -1769,6 +1821,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	// calls meets it. What was left is reported through t_lazy_download.left before any wait.)
 	const LazyDownload lazy = t_lazy_download;
 	t_lazy_download.active  = false;
+	// (Walker window batch: the same for the list this download's publish is to be left in.)
+	auto* const defer_publish = t_defer_publish;
+	t_defer_publish           = nullptr;
+	(void)defer_publish;
 	WaitOtherDownload(vaddr, size);
 	SettleOtherDownload(vaddr, size);
 	const CommandBufferPlainScope overlap_scope; // a copy of a known range, then a wait
@@ -2048,7 +2104,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	if constexpr (!async) {
 		// All pages last written in a submitted command buffer: copy them on the side.
 		const auto current = m_scheduler.CurrentTick();
-		bool       side    = SideCopyEnabled();
+		bool       side    = SideCopyEnabled() && defer_publish == nullptr;
 		const auto large = NewestLargeMark(vaddr, vaddr + size);
 		side             = side && large < current;
 		for (uint64_t page = vaddr >> 12u; side && page <= (vaddr + size - 1u) >> 12u; ++page) {
@@ -2197,6 +2253,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	if constexpr (async) {
 		m_scheduler.DeferPriorityOperation(std::move(publish));
 	} else {
+		if (defer_publish != nullptr) {
+			// Walker window batch: the copy is recorded; the caller waits once for all of them, then publishes.
+			defer_publish->emplace_back(std::move(publish));
+			return true;
+		}
 		const auto tick = m_scheduler.CurrentTick();
 		struct DiagWaitKindScope { // [diag] sync trace: this download's waits by cause
 			explicit DiagWaitKindScope(const char* kind) { DiagSetWaitKind(kind); }
@@ -2716,6 +2777,116 @@ void DiagWriteFaultsTick() {
 }
 } // namespace
 
+bool BufferCache::BeginWalkerBatch(uint64_t start, uint64_t end) {
+	auto& batch = g_walker_batch;
+	if (batch.active || !WalkerBatchOn() || DownloadPauseOn()) return false;
+	batch.active     = true;
+	batch.main_begin = start;
+	batch.main_end   = end;
+	++m_fast_fault_blocked; // windows are clean in the books before their bytes are in guest memory
+	t_defer_publish = &batch.publishes;
+	return true;
+}
+
+void BufferCache::FinishWalkerBatch(uint64_t start, uint64_t end) {
+	auto& batch     = g_walker_batch;
+	auto& diag      = g_diag_walker_batch;
+	t_defer_publish = nullptr;
+	// (The walk's own download had nothing to copy: no round trip to share.)
+	if (!batch.publishes.empty()) {
+		constexpr uint64_t word_bytes = uint64_t {32} << 12u; // guest bytes of one word of the write-track bitmap
+		constexpr size_t   MaxWindows = 128;
+		const auto         now        = Common::CoarseNowNs();
+		if (g_walker_windows.size() >= 1024u) g_walker_windows.clear();
+		g_walker_windows[start].walked = now;
+		std::vector<uint64_t> candidates;
+		for (auto it = g_walker_windows.begin(); it != g_walker_windows.end();) {
+			// Forgotten when no walk downloaded it for a minute or two (a window that joins batches is clean when
+			// its walk arrives, so this also asks, one window at a time, whether walks still read it).
+			const auto lifetime = (60 + static_cast<int64_t>((it->first >> 19u) & 63u)) * 1'000'000'000ll;
+			if (now - it->second.walked > lifetime) {
+				it = g_walker_windows.erase(it);
+				diag.forgotten++;
+				continue;
+			}
+			if (it->first != start) candidates.push_back(it->first);
+			++it;
+		}
+		std::ranges::sort(candidates);
+		// Windows of one batch share no word of the bitmap: each reads its words from the device and has the GPU
+		// write them back, which the next would not see yet.
+		std::vector<std::pair<uint64_t, uint64_t>> taken {
+		    {Common::AlignDown(start, word_bytes), Common::AlignUp(end, word_bytes)}};
+		const bool lazy       = LazyReadbackOn() && LazyWindowsOn();
+		const auto lazy_outer = t_lazy_download;
+		const auto current    = m_scheduler.CurrentTick();
+		for (const auto anchor: candidates) {
+			if (batch.windows.size() >= MaxWindows) break;
+			const auto* owner = m_page_table.Find(anchor >> PageTable::kPageBits);
+			if (owner == nullptr || !*owner) continue;
+			auto& buffer = m_slot_buffers[*owner];
+			if (buffer.shared) continue;
+			const auto begin = std::max(Common::AlignDown(anchor, DownloadWindowSize), buffer.CpuAddress());
+			const auto stop  = std::min(begin + DownloadWindowSize, buffer.CpuAddress() + buffer.Size());
+			if (anchor < begin || anchor >= stop) continue;
+			if (!m_memory_tracker.IsRegionGpuModified(begin, stop - begin) || !m_gpu_modified_ranges.Intersects(begin, stop - begin))
+				continue;
+			const auto word_begin = Common::AlignDown(begin, word_bytes);
+			const auto word_end   = Common::AlignUp(stop, word_bytes);
+			if (std::ranges::any_of(taken, [&](const auto& range) { return range.first < word_end && word_begin < range.second; }))
+				continue;
+			// A window with a large written range recorded in the current command buffer has no settled bits: all
+			// of it would be copied. It is left for its own download.
+			if (NewestLargeMark(word_begin, word_end) >= current) {
+				diag.not_submitted++;
+				continue;
+			}
+			const auto before = batch.publishes.size();
+			t_lazy_download   = {lazy, false, 0, 0}; // (no access of its own: only what was asked for lately)
+			t_defer_publish   = &batch.publishes;
+			const bool downloaded = DownloadBufferMemory<false>(buffer, begin, stop - begin);
+			t_defer_publish       = nullptr;
+			if (batch.publishes.size() != before) diag.with_bytes++;
+			if (downloaded) {
+				batch.windows.emplace_back(begin, stop);
+				taken.emplace_back(word_begin, word_end);
+				diag.added++;
+			}
+		}
+		t_lazy_download = lazy_outer;
+		// Every copy is in a command buffer up to the current one.
+		const auto tick       = m_scheduler.CurrentTick();
+		const auto wait_start = std::chrono::steady_clock::now();
+		DiagSetWaitKind(g_diag_download_site);
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+		DiagSetWaitKind(nullptr);
+		for (const auto& publish: batch.publishes) publish();
+		diag.batches++;
+		diag.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
+		// (The walk's own window is settled by ReadMemory.)
+		for (const auto& [begin, stop]: batch.windows) SettleDownloaded(begin, stop);
+	}
+	batch.publishes.clear();
+	batch.windows.clear();
+	batch.main_begin = batch.main_end = 0;
+	batch.active                      = false;
+	--m_fast_fault_blocked;
+	if (const auto now = std::chrono::steady_clock::now(); now - diag.last > std::chrono::seconds(2)) {
+		std::fprintf(stderr,
+		             "[diag] walker window batch 2s: %llu walk downloads with bytes to copy = %llu GPU round trips (%.0f ms); "
+		             "%llu remembered windows joined them (%llu with bytes to copy), %llu left for their own download (written "
+		             "in the current command buffer); %zu windows remembered, %llu forgotten\n",
+		             static_cast<unsigned long long>(diag.batches), static_cast<unsigned long long>(diag.batches), diag.wait_ms,
+		             static_cast<unsigned long long>(diag.added), static_cast<unsigned long long>(diag.with_bytes),
+		             static_cast<unsigned long long>(diag.not_submitted), g_walker_windows.size(),
+		             static_cast<unsigned long long>(diag.forgotten));
+		diag.batches = diag.added = diag.with_bytes = diag.not_submitted = diag.forgotten = 0;
+		diag.wait_ms = 0;
+		diag.last    = now;
+	}
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
@@ -2848,10 +3019,14 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				t_nest_allowed = false;
 				g_diag_nest_kept.fetch_add(1, std::memory_order_relaxed);
 			}
+			// Walker window batch: a walk's download leaves its publish in the batch, the other windows walks
+			// downloaded lately join it, and one wait serves them all.
+			const bool batching   = walker_read && window == DownloadWindowSize && BeginWalkerBatch(start, end);
 			const bool downloaded = DownloadBufferMemory<false>(buffer, start, end - start);
 			const bool lazy_left  = t_lazy_download.left;
 			t_lazy_download       = lazy_outer;
 			t_nest_allowed        = false;
+			if (batching) FinishWalkerBatch(start, end);
 			// (Operations executed inside the download are over: nothing meets its window as a pending one now.)
 			if (!g_nested_download.active) g_nested_settle = {};
 			if (downloaded) {
