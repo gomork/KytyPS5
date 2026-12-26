@@ -1124,6 +1124,8 @@ T ReadLabel(const T* addr) {
 template <typename T>
 T CommandProcessor::ReadDecision(const T* addr) {
 	if (m_pipeline != nullptr) {
+		// (Two lanes: what the queue emits next was decided on this memory - see GpuOperation::sync_point.)
+		m_pipeline->NoteDecision(IsAsyncComputeQueue() ? 1u : 0u);
 		T value {};
 		if (m_pipeline->PendingWriteValue(reinterpret_cast<uint64_t>(addr), &value, sizeof(T), IsAsyncComputeQueue() ? 1u : 0u)) {
 			return value;
@@ -3034,6 +3036,8 @@ static bool Exec2Free() {
 	return on;
 }
 static std::atomic<uint64_t> g_diag_exec2_free_ops {0}, g_diag_exec2_synced {0};
+// [diag] "sync points 2s": by what CommandScheduler::DiagOpenWork said when the sync point reached its lane.
+static std::array<std::atomic<uint64_t>, 4> g_diag_sync_points {};
 
 uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	const auto sequence = ++m_emitted;
@@ -3042,10 +3046,16 @@ uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 		const uint32_t lane = operation.processor == m_gfx_cp.get() ? 0u : 1u;
 		if (operation.barrier || !Exec2Free()) {
 			operation.after = m_last_emitted[1u - lane];
+			// (A host command acts on everything emitted before it.)
+			operation.sync_point = operation.barrier;
 		} else {
 			operation.after = m_sync_after[lane];
+			// The first operation after a guest synchronisation with the other queue.
+			operation.sync_point = m_sync_after[lane] != m_sync_emitted[lane] || m_sync_decided[lane];
+			m_sync_emitted[lane] = m_sync_after[lane];
 			g_diag_exec2_free_ops.fetch_add(1, std::memory_order_relaxed);
 		}
+		m_sync_decided[lane] = false;
 		m_last_emitted[lane] = sequence;
 	}
 	if (DiagIdleOn()) {
@@ -3669,6 +3679,16 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 			             "operation of the other lane by a guest synchronisation\n",
 			             static_cast<unsigned long long>(g_diag_exec2_free_ops.exchange(0)),
 			             static_cast<unsigned long long>(g_diag_exec2_synced.exchange(0)));
+			{
+				uint64_t at[4];
+				for (uint32_t i = 0; i < 4u; ++i) at[i] = g_diag_sync_points[i].exchange(0);
+				std::fprintf(stderr,
+				             "[diag] sync points 2s: %llu operations that follow a guest synchronisation with the other queue (or are "
+				             "host commands) reached a lane; the other lane's command buffer still held unsubmitted work at %llu "
+				             "of them (at %llu of those this lane's buffer held work too)\n",
+				             static_cast<unsigned long long>(at[0] + at[1] + at[2] + at[3]),
+				             static_cast<unsigned long long>(at[1] + at[3]), static_cast<unsigned long long>(at[3]));
+			}
 		}
 		diag_ops = diag_turns = diag_hold_ns = diag_wait_ns = diag_waits = diag_command_turns = diag_ahead = diag_yields = 0;
 		diag_lock_ns = diag_empty_ns = 0;
@@ -3732,6 +3752,16 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 			if (next == nullptr || m_lane_done[other].load(std::memory_order_acquire) < next->after) break;
 			if (const auto older = m_lane_next[other].load(std::memory_order_relaxed); older != 0u && older < next->sequence) {
 				++diag_ahead;
+			}
+			if (next->sync_point && m_exec_streams) {
+				// A guest synchronisation of the two queues: what this lane records from here on comes after the other
+				// lane's work up to `after` - which that lane has executed (the wait above), but which may still sit in
+				// its command buffer. In the "first" policy the tick order sends that buffer ahead. Ordered by conflict
+				// nothing did (shader accesses of the two queues do not conflict; that is left to the game's waits, and
+				// this IS the game's wait): the buffer is submitted now.
+				auto& scheduler = m_renderer.GetCommandScheduler();
+				g_diag_sync_points[scheduler.DiagOpenWork() & 3u].fetch_add(1, std::memory_order_relaxed);
+				if (scheduler.OverlapPolicy()) scheduler.Conflict("a guest synchronisation");
 			}
 			auto operation = operations.TryPop();
 			const bool     trace_op    = TraceOn();

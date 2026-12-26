@@ -144,6 +144,8 @@ public:
 	[[nodiscard]] bool     OverlapPolicy();
 	[[nodiscard]] uint64_t OtherOpenFirst() const noexcept { return m_first[1u - Recorder()]; }
 	void                   Conflict(const char* why);
+	// [diag] Bit 0: the other recorder's command buffer holds recorded work that is not submitted; bit 1: the caller's.
+	[[nodiscard]] uint32_t DiagOpenWork() const noexcept;
 	void                   NoteSideBySide();
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();

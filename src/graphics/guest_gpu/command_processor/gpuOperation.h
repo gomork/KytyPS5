@@ -104,6 +104,10 @@ struct GpuOperation {
 	// one starts (0: none); a host command comes after every operation emitted before it.
 	uint64_t after   = 0;
 	bool     barrier = false;
+	// Two execution lanes, free order: the first operation its queue emitted after a guest synchronisation with the
+	// other queue (`after` names a newer operation than before). What it and its successors record must reach the
+	// GPU after the other lane's work up to `after` - see GuestGpu::ExecutionLane.
+	bool sync_point = false;
 	// [diag] KYTY_DIAG_IDLE=1: when the guest enqueued the operation's submission (0: a submission taken up again
 	// after it waited for guest memory), when the command processor took it, and when it emitted the operation.
 	uint64_t diag_enqueue_ns = 0, diag_pick_ns = 0, diag_emit_ns = 0;

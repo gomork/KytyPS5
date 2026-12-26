@@ -247,6 +247,12 @@ private:
 	// The lane that executes holds the renderer (m_turn); commands from other threads run on whichever lane holds
 	// it, in their order. Nothing runs side by side yet.
 	void ExecutionLane(uint32_t lane);
+
+public:
+	// Command processor thread: a wait or condition of the lane's queue was decided on guest memory.
+	void NoteDecision(uint32_t lane) noexcept { m_sync_decided[lane & 1u] = true; }
+
+private:
 	// A lane that handed the renderer over inside an operation (PauseRelease) wants it back: the lane that holds it
 	// lets it in after its current operation.
 	std::atomic<uint32_t> m_pause_back {0};
@@ -271,6 +277,11 @@ private:
 	// lane a guest synchronisation of its queues named.
 	std::array<uint64_t, 2> m_last_emitted {};
 	std::array<uint64_t, 2> m_sync_after {};
+	std::array<uint64_t, 2> m_sync_emitted {}; // the m_sync_after the lane's last emitted operation carried
+	// A wait or condition of the queue read guest memory (CommandProcessor::ReadDecision): its next operation is a
+	// sync point whoever wrote that memory - a label of the other queue that executed already is read from the
+	// queued labels (ReadLabel) and leaves no trace in m_sync_after.
+	std::array<bool, 2> m_sync_decided {};
 	std::jthread                    m_executor1;
 	std::jthread                              m_resolver;
 	std::jthread    m_thread;

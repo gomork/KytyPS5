@@ -2010,6 +2010,13 @@ void CommandScheduler::Bump() {
 	g_diag_bumps++;
 }
 
+uint32_t CommandScheduler::DiagOpenWork() const noexcept {
+	if (!m_reserve || !g_is_gpu_thread) return 0u;
+	const auto& mine   = Cmd();
+	const auto& theirs = OnStream1() ? m_command : m_command1;
+	return (!theirs.IsInvalid() && theirs.Recorded() ? 1u : 0u) | (!mine.IsInvalid() && mine.Recorded() ? 2u : 0u);
+}
+
 void CommandScheduler::Conflict(const char* why) {
 	if (!m_reserve || !g_is_gpu_thread) return;
 	const auto me = Recorder(), other = 1u - me;
