@@ -1307,6 +1307,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const bool      diag_timed  = (++diag_sample & 15u) == 0u;
 	const auto      diag_start  = diag_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	// Second host queue, overlap: what this stage's shader touches.
+	OverlapNoteProgram(program.shader_hash);
 	if (program.info.uses_dma) OverlapNoteAnywhere(false);
 	if (program.has_address_writes) OverlapNoteAnywhere(true);
 	for (const auto& resource: program.info.buffers) {

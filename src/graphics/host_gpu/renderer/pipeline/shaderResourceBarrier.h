@@ -101,6 +101,7 @@ void OverlapNoteBuffer(uint64_t vaddr, uint64_t size, bool write); // bound to a
 void OverlapNoteCopy(uint64_t vaddr, uint64_t size, bool write);   // copied by the emulator
 void OverlapNoteCopyAs(uint64_t vaddr, uint64_t size, bool write, const char* why); // [diag] with a named reason
 void OverlapNoteAnywhere(bool write);
+void OverlapNoteProgram(uint64_t shader_hash); // [diag] KYTY_DIAG_ORDER: the shader the next notes belong to
 void OverlapNoteReadsEverything();
 void OverlapNoteImmediateLabel();
 // The image heap: its users sample images that are not transited per use, through index tables the
