@@ -1202,7 +1202,9 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 bool CommandScheduler::SubmitForHandOver(uint64_t tick) {
-	if (!m_reserve || !g_is_gpu_thread || !OverlapPolicy()) return false;
+	// (Two execution lanes: also without the conflict order. The caller's buffer is submitted here, and the other
+	// lane's before the caller records again - CurrentTick - so the two buffers never both hold work.)
+	if (!m_reserve || !g_is_gpu_thread || !(OverlapPolicy() || GpuExecStreams())) return false;
 	if (tick >= m_master.CurrentTick()) (void)CurrentTick();
 	EXIT_IF(tick >= m_master.CurrentTick());
 	const auto me = Recorder();

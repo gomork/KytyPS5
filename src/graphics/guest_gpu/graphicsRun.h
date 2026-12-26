@@ -247,6 +247,9 @@ private:
 	// The lane that executes holds the renderer (m_turn); commands from other threads run on whichever lane holds
 	// it, in their order. Nothing runs side by side yet.
 	void ExecutionLane(uint32_t lane);
+	// A lane that handed the renderer over inside an operation (PauseRelease) wants it back: the lane that holds it
+	// lets it in after its current operation.
+	std::atomic<uint32_t> m_pause_back {0};
 	// Lane thread: waits until the other lane executed `after`; false to look at commands from other threads first.
 	bool WaitForLane(uint32_t other, uint64_t after);
 	// Raises m_executed to the sequence up to which EVERY operation has executed.

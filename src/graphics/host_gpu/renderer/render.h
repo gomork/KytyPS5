@@ -136,6 +136,8 @@ struct UpcomingOperation {
 [[nodiscard]] bool GpuPeekOperation(uint32_t n, UpcomingOperation& out);
 // The sequence of the operation being executed (0: none, or no pipelined GPU).
 [[nodiscard]] uint64_t GpuOperationSequence();
+// Two execution lanes with a command stream each (KYTY_EXEC2 + KYTY_EXEC2_STREAMS).
+[[nodiscard]] bool GpuExecStreams();
 // A pipelined GPU (command processor thread + execution thread) was started.
 [[nodiscard]] bool GpuPipelined();
 

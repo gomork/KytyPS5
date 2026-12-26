@@ -49,6 +49,7 @@ static thread_local bool          t_pipeline_execution = false; // the execution
 static thread_local uint64_t      t_operation_sequence = 0;     // of the operation it is executing
 static thread_local uint32_t      t_exec_lane          = 0;     // two execution threads: 1 on the compute lane
 static std::atomic<bool>          g_gpu_pipelined {false};      // a pipelined GPU was started (GpuPipelined)
+static std::atomic<bool>          g_gpu_exec_streams {false};   // two execution lanes with a command stream each
 
 // A stage of the staged pipeline is on unless its file exists or its environment variable is 0.
 static bool StageOn(const char* off_file, const char* variable) {
@@ -171,6 +172,7 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 						scheduler.EnableStreams();
 						if (streams >= 2) scheduler.EnableReservedTicks();
 						m_exec_streams = true;
+						g_gpu_exec_streams.store(true, std::memory_order_relaxed);
 						std::fprintf(stderr, "[exec2] two command streams ON%s: lane 1 records into a command buffer of its own "
 						                     "(recording thread %s)\n", streams >= 2 ? " with reserved ticks" : "",
 						             scheduler.RecordingThreadOn() ? "per stream" : "off");
@@ -271,7 +273,12 @@ bool PauseOn() {
 
 bool GuestGpu::PauseRelease() {
 	auto* gpu = g_gpu_state;
-	if (gpu == nullptr || !gpu->m_split || !PauseOn()) return false;
+	if (gpu == nullptr || !PauseOn()) return false;
+	if (!gpu->m_split) {
+		// Two execution lanes: a lane inside one of its own operations (a command of another thread keeps the renderer -
+		// the lanes share what runs those).
+		if (!gpu->m_exec_streams || !t_pipeline_execution || gpu->m_urgent_running || gpu->m_executing_nested) return false;
+	}
 	t_pause_begin = std::chrono::steady_clock::now();
 	gpu->m_turn.Unlock();
 	return true;
@@ -279,7 +286,9 @@ bool GuestGpu::PauseRelease() {
 
 void GuestGpu::PauseAcquire() {
 	auto* gpu = g_gpu_state;
+	gpu->m_pause_back.fetch_add(1, std::memory_order_relaxed);
 	gpu->m_turn.Lock();
+	gpu->m_pause_back.fetch_sub(1, std::memory_order_relaxed);
 	gpu->m_renderer.GetCommandScheduler().FlushOtherStream();
 	const auto ns = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_pause_begin).count());
@@ -3207,6 +3216,10 @@ uint64_t GpuOperationSequence() {
 	return t_pipeline_execution ? t_operation_sequence : 0u;
 }
 
+bool GpuExecStreams() {
+	return g_gpu_exec_streams.load(std::memory_order_relaxed);
+}
+
 bool GpuPipelined() {
 	return g_gpu_pipelined.load(std::memory_order_relaxed);
 }
@@ -3567,6 +3580,7 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 		g_gpu_recorder    = m_exec_streams ? 1u : 0u;
 	}
 	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
+	if (m_exec_streams) SetRendererPause(&GuestGpu::PauseRelease, &GuestGpu::PauseAcquire);
 	DiagMarkGpuThread();
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(
@@ -3711,6 +3725,10 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
 				PublishPrefix();
 				m_executed.Notify();
 				unnotified = 0;
+			}
+			if (m_pause_back.load(std::memory_order_relaxed) != 0u) {
+				++diag_yields;
+				break;
 			}
 			if ((++since_check & 7u) == 0u && m_turn.HasWaiter() && TraceNs() - hold_begin > slice_ns) {
 				++diag_yields;
