@@ -3585,7 +3585,7 @@ void GuestGpu::PublishPrefix() {
 		} else {
 			// Its queue was empty when it last looked. If it executed the last operation handed to it, all of its
 			// operations among those handed out have executed. (Read in this order - the resolve thread stores
-			// "handed to the lane" before the push and "handed out" after it.)
+			// "handed to the lane", then "handed out", then pushes.)
 			const auto routed = m_routed.load(std::memory_order_acquire);
 			const auto pushed = m_lane_pushed[lane].load(std::memory_order_acquire);
 			const auto done   = m_lane_done[lane].load(std::memory_order_acquire);
@@ -3798,6 +3798,12 @@ void GuestGpu::ResolveThread() {
 	for (;;) {
 		auto operation = m_operations.TryPop();
 		if (!operation) {
+			if (m_exec2) {
+				// Out of operations: whatever the lanes saw of the routing while they went idle, the prefix is published
+				// once more from the final state before this thread sleeps.
+				PublishPrefix();
+				m_executed.Notify();
+			}
 			operation = m_operations.Pop();
 			if (!operation) {
 				if (m_operations.IsStopped()) {
@@ -3886,12 +3892,15 @@ void GuestGpu::ResolveThread() {
 			default: break;
 		}
 		if (m_exec2) {
-			// (In this order: PublishPrefix reads them against each other.)
+			// "Handed to the lane", then "handed out", THEN the push (PublishPrefix reads them against each other). With
+			// "handed out" stored after the push, a lane that executed the operation at once computed its frontier from
+			// the old value, published a prefix one operation short and went to sleep: nobody published again, and a
+			// command processor that waited for this operation waited for ever (the loading deadlock, 2026-12-26).
 			const auto     sequence = operation->sequence;
 			const uint32_t lane     = operation->processor != m_gfx_cp.get() ? 1u : 0u;
 			m_lane_pushed[lane].store(sequence, std::memory_order_seq_cst);
-			(lane != 0u ? m_resolved1 : m_resolved).Push(std::move(*operation));
 			m_routed.store(sequence, std::memory_order_seq_cst);
+			(lane != 0u ? m_resolved1 : m_resolved).Push(std::move(*operation));
 		} else {
 			m_resolved.Push(std::move(*operation));
 		}
