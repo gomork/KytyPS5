@@ -1203,6 +1203,24 @@ std::array<DownloadWindow, 2> g_download_windows; // by g_gpu_thread_role
 // Published, but its thread has not got the renderer back to settle the pages: whoever meets the window
 // first settles it (the bytes are there; only the tracker still calls the pages GPU-written).
 std::array<DownloadWindow, 2> g_download_settle;
+// The same for a walker window batch that handed the renderer over for its wait (two execution lanes; run-time file
+// C:/Dev/kyty_exec2_batchpause): every window of the batch. Written by the batch's lane - the entries, then the count -
+// before it gives up the renderer; read by the other lane while it holds the renderer.
+struct DownloadWindowSet {
+	static constexpr uint32_t Max = 130; // the walk's own window + the batch's (MaxWindows)
+	std::atomic<uint32_t>                  count {0};
+	std::array<std::atomic<uint64_t>, Max> begin {}, end {};
+	[[nodiscard]] bool Covers(uint64_t vaddr, uint64_t size) const {
+		const auto n = count.load(std::memory_order_acquire);
+		for (uint32_t i = 0; i < n; ++i) {
+			if (begin[i].load(std::memory_order_relaxed) < vaddr + size && vaddr < end[i].load(std::memory_order_relaxed)) return true;
+		}
+		return false;
+	}
+};
+std::array<DownloadWindowSet, 2> g_batch_windows; // waiting: the other lane keeps off
+std::array<DownloadWindowSet, 2> g_batch_settle;  // published, not settled (an entry's end is 0 once somebody settled it)
+std::atomic<uint64_t>            g_diag_batch_handed {0}, g_diag_batch_handed_ns {0}, g_diag_batch_settled_by_other {0};
 thread_local bool             t_fault_command   = false; // the running ReadMemory serves another thread's fault
 // The running ReadMemory serves this thread's own resource walk (a draw or dispatch is being prepared: its
 // programs are looked up before it binds or records anything of its own).
@@ -1290,9 +1308,20 @@ bool DownloadPauseOn() {
 	}
 	return on;
 }
+// Two execution lanes: the walker window batch stays on and hands the renderer over for its wait.
+bool BatchPauseOn() {
+	static int64_t checked = 0; // read and written with the renderer
+	static bool    on      = false;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		on      = GpuExecStreams() && std::filesystem::exists("C:/Dev/kyty_exec2_batchpause");
+	}
+	return on;
+}
 
 // The other guest queue thread's waiting download covers part of the range?
 bool OtherDownloadCovers(uint64_t vaddr, uint64_t size) {
+	if (g_batch_windows[1u - g_gpu_thread_role].Covers(vaddr, size)) return true;
 	const auto& window = g_download_windows[1u - g_gpu_thread_role];
 	const auto  end    = window.end.load(std::memory_order_acquire);
 	return end != 0u && window.begin.load(std::memory_order_acquire) < vaddr + size && vaddr < end;
@@ -1306,7 +1335,9 @@ void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
 		(*g_nested_download.complete)();
 		g_diag_nest_early.fetch_add(1, std::memory_order_relaxed);
 	}
-	if (g_download_windows[1u - g_gpu_thread_role].end.load(std::memory_order_relaxed) == 0u) return;
+	if (g_download_windows[1u - g_gpu_thread_role].end.load(std::memory_order_relaxed) == 0u &&
+	    g_batch_windows[1u - g_gpu_thread_role].count.load(std::memory_order_relaxed) == 0u)
+		return;
 	if (!GuestGpu::IsGpuThread() || RendererPaused() || !OtherDownloadCovers(vaddr, size)) return;
 	const auto start = std::chrono::steady_clock::now();
 	SplitMark(g_gpu_thread_role, 5u);
@@ -1364,6 +1395,17 @@ void BufferCache::SettleOtherDownload(uint64_t vaddr, uint64_t size) {
 	if (!GuestGpu::IsGpuThread() || RendererPaused()) return;
 	if (g_nested_settle.end != 0u && g_nested_settle.begin < vaddr + size && vaddr < g_nested_settle.end)
 		SettleDownloaded(g_nested_settle.begin, g_nested_settle.end);
+	if (auto& set = g_batch_settle[1u - g_gpu_thread_role]; set.count.load(std::memory_order_acquire) != 0u) {
+		const auto n = set.count.load(std::memory_order_acquire);
+		for (uint32_t i = 0; i < n; ++i) {
+			const auto window_begin = set.begin[i].load(std::memory_order_relaxed);
+			const auto window_end   = set.end[i].load(std::memory_order_relaxed);
+			if (window_end == 0u || window_begin >= vaddr + size || vaddr >= window_end) continue;
+			if (set.end[i].exchange(0u, std::memory_order_acq_rel) == 0u) continue;
+			SettleDownloaded(window_begin, window_end);
+			g_diag_batch_settled_by_other.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	const auto& pending = g_download_settle[1u - g_gpu_thread_role];
 	const auto  end     = pending.end.load(std::memory_order_acquire);
 	if (end == 0u) return;
@@ -1389,6 +1431,10 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
 	}
 	// Nor the window of a fault's download inside which operations are being executed.
 	if (g_nested_download.active && g_nested_download.begin < end && start < g_nested_download.end) return false;
+	// Nor a window of a walker batch whose lane handed the renderer over (either lane's).
+	for (const auto& set: g_batch_windows) {
+		if (set.Covers(start, end - start)) return false;
+	}
 	// Nor the window of a download whose thread handed the renderer over (either thread's).
 	for (const auto& window: g_download_windows) {
 		if (const auto window_end = window.end.load(std::memory_order_acquire);
@@ -2422,6 +2468,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				             (unsigned long long)nested, static_cast<double>(g_diag_nest_ns.exchange(0)) / 1e6,
 				             (unsigned long long)g_diag_nest_early.exchange(0), (unsigned long long)g_diag_nest_again.exchange(0),
 				             (unsigned long long)g_diag_nest_kept.exchange(0));
+			if (BatchPauseOn())
+				std::fprintf(stderr, "[diag] batch hand-over 2s: %llu walker batches waited with the renderer handed over (%.0f ms); "
+				             "the other lane kept off a window %llu times (%.1f ms) and settled %llu published windows itself\n",
+				             (unsigned long long)g_diag_batch_handed.exchange(0),
+				             static_cast<double>(g_diag_batch_handed_ns.exchange(0)) / 1e6,
+				             (unsigned long long)g_diag_dl_window_waits.exchange(0),
+				             static_cast<double>(g_diag_dl_window_wait_ns.exchange(0)) / 1e6,
+				             (unsigned long long)g_diag_batch_settled_by_other.exchange(0));
 			if (DownloadPauseOn())
 				std::fprintf(stderr, "[diag] download hand-over 2s: %llu downloads waited with the renderer handed over (%.0f ms); the "
 				             "other thread kept off a window %llu times (%.1f ms); %llu write faults handled again because the "
@@ -2781,7 +2835,7 @@ void DiagWriteFaultsTick() {
 
 bool BufferCache::BeginWalkerBatch(uint64_t start, uint64_t end) {
 	auto& batch = g_walker_batch;
-	if (batch.active || !WalkerBatchOn() || DownloadPauseOn()) return false;
+	if (batch.active || !WalkerBatchOn() || (DownloadPauseOn() && !BatchPauseOn())) return false;
 	batch.active     = true;
 	batch.main_begin = start;
 	batch.main_end   = end;
@@ -2860,14 +2914,65 @@ void BufferCache::FinishWalkerBatch(uint64_t start, uint64_t end) {
 		const auto tick       = m_scheduler.CurrentTick();
 		const auto wait_start = std::chrono::steady_clock::now();
 		DiagSetWaitKind(g_diag_download_site);
-		m_scheduler.Wait(tick);
-		m_scheduler.WaitPriorityOperations(tick);
+		bool handed = false;
+		if (BatchPauseOn() && !t_no_handover && batch.windows.size() + 1u <= DownloadWindowSet::Max &&
+		    m_scheduler.SubmitForHandOver(tick)) {
+			// Two execution lanes: every copy is submitted and this lane's command buffer holds nothing, so the other
+			// lane may have the renderer while the GPU copies. It keeps off the batch's windows (they are clean in the
+			// books, their bytes are not in guest memory yet) until the publish, which needs no renderer.
+			const auto role = g_gpu_thread_role;
+			auto&      set  = g_batch_windows[role];
+			uint32_t   n    = 0;
+			set.begin[n].store(start, std::memory_order_relaxed);
+			set.end[n++].store(end, std::memory_order_relaxed);
+			for (const auto& [begin, stop]: batch.windows) {
+				set.begin[n].store(begin, std::memory_order_relaxed);
+				set.end[n++].store(stop, std::memory_order_relaxed);
+			}
+			set.count.store(n, std::memory_order_release);
+			// (In the middle of a draw or dispatch the context mutex is held.)
+			const auto context_depth = ReleaseContextLocks(m_scheduler.Context());
+			if (RendererPauseRelease()) {
+				m_scheduler.GetMasterSemaphore().Wait(tick);
+				m_scheduler.WaitPriorityOperationsRaw(tick);
+				for (const auto& publish: batch.publishes) publish();
+				// Published, the tracker not settled: whoever meets a window first settles it. (This list first, then
+				// the end of the keep-off: a lane that leaves the keep-off finds the window here.)
+				auto& settle = g_batch_settle[role];
+				for (uint32_t i = 0; i < n; ++i) {
+					settle.begin[i].store(set.begin[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+					settle.end[i].store(set.end[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+				}
+				settle.count.store(n, std::memory_order_release);
+				set.count.store(0u, std::memory_order_release);
+				RendererPauseAcquire();
+				RestoreContextLocks(m_scheduler.Context(), context_depth);
+				handed = true;
+				g_diag_batch_handed.fetch_add(1, std::memory_order_relaxed);
+				g_diag_batch_handed_ns.fetch_add(
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count()),
+				    std::memory_order_relaxed);
+			} else {
+				set.count.store(0u, std::memory_order_release);
+				RestoreContextLocks(m_scheduler.Context(), context_depth);
+			}
+		}
+		if (!handed) {
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+			for (const auto& publish: batch.publishes) publish();
+		}
 		DiagSetWaitKind(nullptr);
-		for (const auto& publish: batch.publishes) publish();
 		diag.batches++;
 		diag.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
 		// (The walk's own window is settled by ReadMemory.)
+		// (With the renderer again. The other lane may have recorded GPU writes into a window meanwhile, or settled
+		// it: SettleDownloaded settles what is left. The walk's own window: ReadMemory, told by t_download_handed.)
 		for (const auto& [begin, stop]: batch.windows) SettleDownloaded(begin, stop);
+		if (handed) {
+			g_batch_settle[g_gpu_thread_role].count.store(0u, std::memory_order_release);
+			t_download_handed = true;
+		}
 	}
 	batch.publishes.clear();
 	batch.windows.clear();
