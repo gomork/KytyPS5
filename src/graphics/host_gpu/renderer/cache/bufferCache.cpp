@@ -1230,7 +1230,7 @@ bool WalkPauseOn() {
 	static bool    on      = false;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
-		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_pause_walk");
+		on      = GpuLanesHandOver() || std::filesystem::exists("C:/Dev/kyty_threadsplit_pause_walk");
 	}
 	return on;
 }
@@ -1304,7 +1304,7 @@ bool DownloadPauseOn() {
 	static bool    on      = false;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
-		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_pause_dl");
+		on      = GpuLanesHandOver() || std::filesystem::exists("C:/Dev/kyty_threadsplit_pause_dl");
 	}
 	return on;
 }

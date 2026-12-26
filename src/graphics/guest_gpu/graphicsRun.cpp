@@ -160,11 +160,17 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 				std::fprintf(stderr, "[pipeline] resolve thread ON: the resources of draws are walked ahead of their execution\n");
 				m_exec2 = std::filesystem::exists("C:/Dev/kyty_exec2_on");
 				if (const char* value = std::getenv("KYTY_EXEC2"); value != nullptr && value[0] == '1') m_exec2 = true;
+				if (GpuLanesPreset()) {
+					m_exec2 = true;
+					std::fprintf(stderr, "[exec2] LANES preset (KYTY_LANES / C:/Dev/kyty_lanes_on): two lanes, two command streams with "
+					                     "reserved ticks, pipeline depth 8192, free order, renderer handed over during download waits "
+					                     "(off at run time: C:/Dev/kyty_lanes_handover_off)\n");
+				}
 				if (m_exec2) {
 					std::fprintf(stderr, "[exec2] two execution threads ON, stage 1: lane 0 executes the graphics queue's "
 					                     "operations, lane 1 the compute queues', in strict order unless C:/Dev/kyty_exec2free_on exists "
 					                     "(nothing side by side yet)\n");
-					int streams = std::filesystem::exists("C:/Dev/kyty_exec2streams_on") ? 2 : 0;
+					int streams = std::filesystem::exists("C:/Dev/kyty_exec2streams_on") || GpuLanesPreset() ? 2 : 0;
 					if (const char* value = std::getenv("KYTY_EXEC2_STREAMS"); value != nullptr && value[0] >= '1' && value[0] <= '2')
 						streams = value[0] - '0';
 					if (streams != 0) {
@@ -265,7 +271,7 @@ bool PauseOn() {
 	static bool    on      = false;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
-		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_pause");
+		on      = GpuLanesHandOver() || std::filesystem::exists("C:/Dev/kyty_threadsplit_pause");
 	}
 	return on;
 }
@@ -655,6 +661,7 @@ void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operatio
 size_t GpuPipelineDepth() noexcept {
 	static const size_t depth = [] {
 		size_t value = 256;
+		if (GpuLanesPreset()) value = 8192; // (both lanes are to have work at once)
 		if (const char* text = std::getenv("KYTY_PIPE_DEPTH"); text != nullptr) value = std::strtoull(text, nullptr, 10);
 		value = std::bit_ceil(std::min<size_t>(std::max<size_t>(value, 256u), 65536u));
 		if (value != 256u) std::fprintf(stderr, "[pipeline] depth %zu operations (KYTY_PIPE_DEPTH)\n", value);
@@ -3022,7 +3029,7 @@ static bool Exec2Free() {
 	static bool    on      = false;
 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
 		checked = now;
-		on      = std::filesystem::exists("C:/Dev/kyty_exec2free_on");
+		on      = GpuLanesPreset() || std::filesystem::exists("C:/Dev/kyty_exec2free_on");
 	}
 	return on;
 }
@@ -3214,6 +3221,27 @@ bool GpuPeekOperation(uint32_t n, UpcomingOperation& out) {
 
 uint64_t GpuOperationSequence() {
 	return t_pipeline_execution ? t_operation_sequence : 0u;
+}
+
+bool GpuLanesPreset() {
+	static const bool on = [] {
+		const char*     value = std::getenv("KYTY_LANES");
+		std::error_code ec;
+		return value != nullptr ? value[0] == '1' : std::filesystem::exists("C:/Dev/kyty_lanes_on", ec);
+	}();
+	return on;
+}
+
+bool GpuLanesHandOver() {
+	if (!GpuLanesPreset()) return false;
+	static int64_t checked = 0; // read and written with the renderer
+	static bool    on      = true;
+	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+		checked = now;
+		std::error_code ec;
+		on = !std::filesystem::exists("C:/Dev/kyty_lanes_handover_off", ec);
+	}
+	return on;
 }
 
 bool GpuExecStreams() {

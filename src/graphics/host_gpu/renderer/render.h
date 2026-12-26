@@ -136,6 +136,11 @@ struct UpcomingOperation {
 [[nodiscard]] bool GpuPeekOperation(uint32_t n, UpcomingOperation& out);
 // The sequence of the operation being executed (0: none, or no pipelined GPU).
 [[nodiscard]] uint64_t GpuOperationSequence();
+// The lane set as one start-up switch (KYTY_LANES=1 or the file C:/Dev/kyty_lanes_on): two execution lanes, a command
+// stream each with reserved ticks, pipeline depth 8192, free order, and the renderer handed over during download waits.
+[[nodiscard]] bool GpuLanesPreset();
+// Its hand-over part (run-time off: the file C:/Dev/kyty_lanes_handover_off). Call with the renderer.
+[[nodiscard]] bool GpuLanesHandOver();
 // Two execution lanes with a command stream each (KYTY_EXEC2 + KYTY_EXEC2_STREAMS).
 [[nodiscard]] bool GpuExecStreams();
 // A pipelined GPU (command processor thread + execution thread) was started.
