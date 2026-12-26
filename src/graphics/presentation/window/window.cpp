@@ -24,8 +24,12 @@
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
+#include <fstream>
 #include <fmt/format.h>
 #include <memory>
 #include <string>
@@ -753,8 +757,58 @@ void WindowContext::ProcessEvent(double time_s) {
 	}
 }
 
+// [diag] Scripted keys (test scripts): the file C:/Dev/kyty_keys.txt holds lines "<SDL key name> <hold ms>" (J 3000,
+// Return 200, Up 100). The window loop takes the file - and removes it, which tells the script the keys were taken -
+// and presses them one after the other through the host input, as the keyboard would. No window focus is needed,
+// and nothing is typed into another window.
+namespace {
+struct ScriptedKeys {
+	std::deque<std::pair<SDL_Keycode, uint64_t>> queue; // key, hold in ms
+	SDL_Keycode held    = SDLK_UNKNOWN;
+	uint64_t    until   = 0; // the held key is released then
+	uint64_t    next_at = 0; // the next key is pressed no earlier
+	uint64_t    checked = 0;
+};
+// True while a key is held or waits: the loop then wakes soon.
+bool ScriptedKeysStep(ScriptedKeys& keys, uint64_t now_ms) {
+	if (keys.held != SDLK_UNKNOWN && now_ms >= keys.until) {
+		HostInputKey(keys.held, false);
+		keys.held    = SDLK_UNKNOWN;
+		keys.next_at = now_ms + 150u;
+	}
+	if (keys.held == SDLK_UNKNOWN && !keys.queue.empty() && now_ms >= keys.next_at) {
+		const auto [key, hold] = keys.queue.front();
+		keys.queue.pop_front();
+		HostInputKey(key, true);
+		keys.held  = key;
+		keys.until = now_ms + hold;
+	}
+	if (now_ms - keys.checked >= 200u) {
+		keys.checked = now_ms;
+		const char*     path = "C:/Dev/kyty_keys.txt";
+		std::error_code ec;
+		if (std::filesystem::exists(path, ec)) {
+			{
+				std::ifstream file(path);
+				std::string   name;
+				uint64_t      hold = 0;
+				while (file >> name >> hold) {
+					const auto key = SDL_GetKeyFromName(name.c_str());
+					std::fprintf(stderr, "[input] scripted key %s for %llu ms%s\n", name.c_str(), static_cast<unsigned long long>(hold),
+					             key == SDLK_UNKNOWN ? " - UNKNOWN KEY NAME, skipped" : "");
+					if (key != SDLK_UNKNOWN) keys.queue.emplace_back(key, std::min<uint64_t>(std::max<uint64_t>(hold, 20u), 60000u));
+				}
+			}
+			std::filesystem::remove(path, ec);
+		}
+	}
+	return keys.held != SDLK_UNKNOWN || !keys.queue.empty();
+}
+} // namespace
+
 void WindowContext::Run() {
 	Common::Timer timer;
+	ScriptedKeys  scripted_keys;
 
 	loop.event     = {};
 	loop.need_exit = false;
@@ -776,7 +830,9 @@ void WindowContext::Run() {
 			title_time   = now;
 			title_frames = frames;
 		}
-		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		// (Scripted keys: the file is looked for every 200 ms, a held key is released on time.)
+		const bool scripted = ScriptedKeysStep(scripted_keys, now);
+		const auto wait_ms  = std::min(static_cast<int>(title_interval_ms - (now - title_time)), scripted ? 20 : 200);
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
 			continue;
 		}
