@@ -65,6 +65,8 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+	// A game write met GPU-written memory (called by the memory tracker on the faulting thread).
+	void                   FlushWriteFault(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// [diag] Names the caller of the next ReadMemory calls on this thread (flush causes).
 	struct DiagReadSite {
