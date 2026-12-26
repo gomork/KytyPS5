@@ -2192,8 +2192,22 @@ bool WindowBoundFor(uint64_t shader_hash, uint32_t source, uint32_t site, uint64
 		return false;
 	}
 	auto&      extent = found->second;
-	const auto below  = extent.lo < 0 ? static_cast<uint64_t>(-extent.lo) * 2u + 65536u : 0u;
-	const auto above  = static_cast<uint64_t>(std::max<int64_t>(extent.hi, 0)) * 2u + (uint64_t {1} << 20u);
+	// The margin around what was seen: KYTY_WINDOW_MARGIN_PCT percent of the extent (default 100) plus
+	// KYTY_WINDOW_MARGIN_KB (default 1024) above it. The host marks, protects and reads back the whole bound for
+	// every dispatch, so its size is what the path costs; a store outside it is dropped and sends the shader back
+	// to waiting.
+	static const uint64_t margin_pct = [] {
+		const char* value = std::getenv("KYTY_WINDOW_MARGIN_PCT");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : 100u;
+	}();
+	static const uint64_t margin_bytes = [] {
+		const char* value = std::getenv("KYTY_WINDOW_MARGIN_KB");
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 1024u) << 10u;
+	}();
+	const auto seen_below = extent.lo < 0 ? static_cast<uint64_t>(-extent.lo) : 0u;
+	const auto seen_above = static_cast<uint64_t>(std::max<int64_t>(extent.hi, 0));
+	const auto below      = seen_below != 0u ? seen_below + seen_below * margin_pct / 100u + 65536u : 0u;
+	const auto above      = seen_above + seen_above * margin_pct / 100u + margin_bytes;
 	if (!extent.announced) {
 		extent.announced = true;
 		std::fprintf(stderr, "[window] shader 0x%016llx source %u load at +%u: it stops waiting; the buffer lay in [%lld, %lld) "
