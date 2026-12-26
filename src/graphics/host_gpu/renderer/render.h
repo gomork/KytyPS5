@@ -136,8 +136,9 @@ struct UpcomingOperation {
 [[nodiscard]] bool GpuPeekOperation(uint32_t n, UpcomingOperation& out);
 // The sequence of the operation being executed (0: none, or no pipelined GPU).
 [[nodiscard]] uint64_t GpuOperationSequence();
-// The lane set as one start-up switch (KYTY_LANES=1 or the file C:/Dev/kyty_lanes_on): two execution lanes, a command
-// stream each with reserved ticks, pipeline depth 8192, free order, and the renderer handed over during download waits.
+// The lane set, ON BY DEFAULT (off at start-up: KYTY_LANES=0 or the file C:/Dev/kyty_lanes_off): two execution lanes, a
+// command stream each with reserved ticks, pipeline depth 8192, free order, and the renderer handed over during download
+// waits. Only where the recording thread, the pipeline and the resolve thread are on.
 [[nodiscard]] bool GpuLanesPreset();
 // Its hand-over part (run-time off: the file C:/Dev/kyty_lanes_handover_off). Call with the renderer.
 [[nodiscard]] bool GpuLanesHandOver();

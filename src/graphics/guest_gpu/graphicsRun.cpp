@@ -162,9 +162,9 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 				if (const char* value = std::getenv("KYTY_EXEC2"); value != nullptr && value[0] == '1') m_exec2 = true;
 				if (GpuLanesPreset()) {
 					m_exec2 = true;
-					std::fprintf(stderr, "[exec2] LANES preset (KYTY_LANES / C:/Dev/kyty_lanes_on): two lanes, two command streams with "
-					                     "reserved ticks, pipeline depth 8192, free order, renderer handed over during download waits "
-					                     "(off at run time: C:/Dev/kyty_lanes_handover_off)\n");
+					std::fprintf(stderr, "[exec2] LANES ON (default; off: KYTY_LANES=0 or C:/Dev/kyty_lanes_off): two lanes, two command "
+					                     "streams with reserved ticks, pipeline depth 8192, free order, renderer handed over during "
+					                     "download waits (that part off at run time: C:/Dev/kyty_lanes_handover_off)\n");
 				}
 				if (m_exec2) {
 					std::fprintf(stderr, "[exec2] two execution threads ON, stage 1: lane 0 executes the graphics queue's "
@@ -3225,9 +3225,14 @@ uint64_t GpuOperationSequence() {
 
 bool GpuLanesPreset() {
 	static const bool on = [] {
-		const char*     value = std::getenv("KYTY_LANES");
+		// On by default (user, 2026-12-26; the old file C:/Dev/kyty_lanes_on is not needed any more). It stands on the
+		// recording thread, the pipeline and the resolve thread, and does not go with the old thread split by guest
+		// queue or the shared async queue (which turn those off).
+		if (!StageOn("C:/Dev/kyty_lanes_off", "KYTY_LANES")) return false;
 		std::error_code ec;
-		return value != nullptr ? value[0] == '1' : std::filesystem::exists("C:/Dev/kyty_lanes_on", ec);
+		return StageOn("C:/Dev/kyty_recordthread_off", "KYTY_RECORD_THREAD") && StageOn("C:/Dev/kyty_pipeline_off", "KYTY_PIPELINE") &&
+		       StageOn("C:/Dev/kyty_resolve_off", "KYTY_RESOLVE") && !std::filesystem::exists("C:/Dev/kyty_threadsplit_on", ec) &&
+		       !std::filesystem::exists("C:/Dev/kyty_asyncqueue_on", ec);
 	}();
 	return on;
 }
