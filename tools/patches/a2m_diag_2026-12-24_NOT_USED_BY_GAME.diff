@@ -1,0 +1,86 @@
+diff --git a/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp b/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp
+index 077d2341..fc135312 100644
+--- a/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp
++++ b/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp
+@@ -8,6 +8,10 @@
+ #include "libs/agc.h"
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <vector>
+ #include <array>
+ #include <atomic>
+ #include <bit>
+@@ -2156,6 +2160,25 @@ static constexpr auto MakeContextIndirectTable() {
+ 	};
+ 
+ 	table[Pm4::DB_ALPHA_TO_MASK] = [](KYTY_HW_REG_ARGS) {
++		{
++			// [diag] KYTY_DIAG_A2M=1: every distinct value the game writes (enable bit 0, dither offsets of the four
++			// pixels of a quad in bits 8-15, round bit 16), once.
++			static const bool diag = [] {
++				const char* env = std::getenv("KYTY_DIAG_A2M");
++				return env != nullptr && env[0] == '1';
++			}();
++			if (diag) {
++				static std::mutex            mutex;
++				static std::vector<uint32_t> seen;
++				std::scoped_lock             lock(mutex);
++				if (seen.size() < 32u && std::find(seen.begin(), seen.end(), value) == seen.end()) {
++					seen.push_back(value);
++					std::fprintf(stderr, "[a2m] DB_ALPHA_TO_MASK = 0x%08x: enable %u, offsets %u %u %u %u, round %u\n", value,
++					             value & 1u, value >> 8u & 3u, value >> 10u & 3u, value >> 12u & 3u, value >> 14u & 3u,
++					             value >> 16u & 1u);
++				}
++			}
++		}
+ 		cp.GetCtx().SetAlphaToMaskEnable(
+ 		    KYTY_PM4_GET(value, DB_ALPHA_TO_MASK, ALPHA_TO_MASK_ENABLE) != 0);
+ 	};
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 74aefdac..7173ecf0 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -2109,6 +2109,40 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
+ 	static_params.sample_shading_enable =
+ 	    ps_active && attachment_samples > 1 && ps_input_info.ps_sample_shading;
+ 	static_params.alpha_to_coverage_enable = ps_active && ctx.GetShaderRegisters().AlphaToMask();
++	{
++		// [diag] KYTY_DIAG_A2M=1: draws with alpha-to-mask per 2 s, by sample count of their targets. The file
++		// C:/Dev/kyty_a2m_off (polled) draws them without alpha-to-coverage (experiment: what does it do to hair?).
++		static const bool diag = [] {
++			const char* env = std::getenv("KYTY_DIAG_A2M");
++			return env != nullptr && env[0] == '1';
++		}();
++		static std::atomic<int64_t> checked {0};
++		static std::atomic<bool>    off {false};
++		const auto                  now = Common::CoarseNowNs();
++		if (now - checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
++			checked.store(now, std::memory_order_relaxed);
++			off.store(std::filesystem::exists("C:/Dev/kyty_a2m_off"), std::memory_order_relaxed);
++		}
++		if (diag) {
++			static std::atomic<uint64_t> all {0}, with {0}, multi {0};
++			static std::atomic<int64_t>  reported {0};
++			all.fetch_add(1, std::memory_order_relaxed);
++			if (static_params.alpha_to_coverage_enable) {
++				with.fetch_add(1, std::memory_order_relaxed);
++				if (attachment_samples > 1) multi.fetch_add(1, std::memory_order_relaxed);
++			}
++			if (now - reported.load(std::memory_order_relaxed) > 2'000'000'000ll) {
++				reported.store(now, std::memory_order_relaxed);
++				std::fprintf(stderr, "[a2m] 2s: %llu of %llu draw states with alpha-to-mask (%llu on multisampled targets); "
++				             "EQAA alpha-to-mask samples field %u; switch %s\n",
++				             (unsigned long long)with.exchange(0), (unsigned long long)all.exchange(0),
++				             (unsigned long long)multi.exchange(0),
++				             static_cast<unsigned>(ctx.GetEqaaControl().alpha_to_mask_num_samples),
++				             off.load(std::memory_order_relaxed) ? "OFF (no alpha-to-coverage)" : "on");
++			}
++		}
++		if (off.load(std::memory_order_relaxed)) static_params.alpha_to_coverage_enable = false;
++	}
+ 	const bool rect_list = Prospero::IsRectList(command.GetUserConfig().GetPrimType());
+ 	static_params.provoking_vtx_last = mc.provoking_vtx_last;
+ 	static_params.polygon_mode =

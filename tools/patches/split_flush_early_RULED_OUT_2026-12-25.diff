@@ -1,0 +1,101 @@
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 71987b03..c7444993 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -499,6 +499,10 @@ struct DiagGpuTimer {
+ 	static constexpr std::array<double, 6>  Edges {0.02, 0.05, 0.1, 0.2, 0.5, 1.0};
+ 	std::array<uint64_t, 7>                 bucket_count {};
+ 	std::array<double, 7>                   bucket_ms {};
++	// The same for the passes 1..N of split dispatches (kind 4): passes whose function no workgroup asked for
++	// return at once in every workgroup, and still cost their launch.
++	std::array<uint64_t, 7>                 split_count {};
++	std::array<double, 7>                   split_ms {};
+ 	std::chrono::steady_clock::time_point   last = std::chrono::steady_clock::now();
+ };
+ DiagGpuTimer* g_gpu_timer = nullptr;
+@@ -547,6 +551,12 @@ bool DiagCollect(DiagGpuTimer& t, uint32_t pair) {
+ 			t.bucket_count[b]++;
+ 			t.bucket_ms[b] += ms;
+ 		}
++		if (t.kinds[pair] == 4) {
++			size_t b = 0;
++			while (b < DiagGpuTimer::Edges.size() && ms >= DiagGpuTimer::Edges[b]) ++b;
++			t.split_count[b]++;
++			t.split_ms[b] += ms;
++		}
+ 	} else if (data[1] == 0u || data[3] == 0u) {
+ 		return false;
+ 	}
+@@ -618,6 +628,12 @@ int DiagGpuTimerBegin(RenderContext& context, CommandRecorder buffer, int kind,
+ 		for (size_t b = 0; b < t.bucket_count.size(); ++b)
+ 			buckets += fmt::format(" {}ms:{}/{:.0f}ms", names[b], t.bucket_count[b], t.bucket_ms[b]);
+ 		std::fprintf(stderr, "[diag] material pass times (count/total over %.1f s):%s\n", seconds, buckets.c_str());
++		std::string split_buckets;
++		for (size_t b = 0; b < t.split_count.size(); ++b)
++			split_buckets += fmt::format(" {}ms:{}/{:.0f}ms", names[b], t.split_count[b], t.split_ms[b]);
++		std::fprintf(stderr, "[diag] split pass 1..N times (count/total over %.1f s):%s\n", seconds, split_buckets.c_str());
++		t.split_count = {};
++		t.split_ms    = {};
+ 		std::vector<std::pair<double, uint64_t>> top;
+ 		for (const auto& [hash, entry]: t.by_program) top.emplace_back(entry.first, hash);
+ 		std::sort(top.begin(), top.end(), std::greater<>());
+@@ -823,6 +839,26 @@ static bool SplitNoWaitOn(bool pipelined) {
+ 	}
+ 	return on || (pipelined && !off);
+ }
++// Opt-in (polled file C:/Dev/kyty_splitflush_on, or KYTY_SPLIT_FLUSH=1): a split dispatch's work is submitted as it
++// is recorded - after pass 0 with its census, and then every SplitFlushPasses passes - instead of with whatever
++// comes after it. A used pass costs the GPU ~1 ms and the CPU ~0.1 ms to record, and the passes of a frame's
++// split dispatches were recorded for ~5 ms into ONE command buffer while the GPU had nothing to do; that buffer
++// (15-25 ms on the GPU) then ends the frame: the frame's last label waits for it (2026-12-25, frame_end.py).
++// Only where command buffers end changes: the commands and their order stay as they are.
++static constexpr uint32_t SplitFlushPasses = 4;
++static bool SplitFlushOn() {
++	static const bool forced = [] {
++		const char* value = std::getenv("KYTY_SPLIT_FLUSH");
++		return value != nullptr && value[0] == '1';
++	}();
++	static int64_t checked = 0;
++	static bool    on      = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = std::filesystem::exists("C:/Dev/kyty_splitflush_on");
++	}
++	return forced || on;
++}
+ namespace {
+ // [diag] "[diag] split census no-wait 2s", per thread.
+ struct DiagNoWait {
+@@ -1192,6 +1228,8 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass)
+ 			if (nowait) {
+ 				pending.tick = census_tick;
+ 				m_fp_pending.push_back(pending);
++				// (Pass 0 starts on the GPU while its passes are recorded.)
++				if (SplitFlushOn()) scheduler.Flush();
+ 			} else {
+ 				scheduler.Flush();
+ 			}
+@@ -1214,6 +1252,8 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass)
+ 		}
+ 	}
+ 	m_split_fp = {};
++	const bool flush_passes = SplitFlushOn();
++	uint32_t   unflushed    = 0;
+ 	// Records the passes of `want` that are not recorded yet.
+ 	const auto record = [&](const std::vector<uint8_t>& want) {
+ 		const auto wanted = [&](uint32_t pass) { return want[pass] != 0u && done[pass] == 0u; };
+@@ -1256,6 +1296,14 @@ void RenderExecutor::RunSplitPasses(const std::function<void()>& dispatch_pass)
+ 				dispatch_pass();
+ 			}
+ 			done[pass] = 1u;
++			if (flush_passes && ++unflushed >= SplitFlushPasses) {
++				scheduler.Flush();
++				unflushed = 0;
++			}
++		}
++		if (flush_passes && unflushed != 0u) {
++			scheduler.Flush();
++			unflushed = 0;
+ 		}
+ 	};
+ 	if (nowait) {

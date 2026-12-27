@@ -1,0 +1,1108 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b552c64b..8a9a76a0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -372,6 +372,7 @@ add_gpu_blit_shader(gpu_dispatch_threads gpu_dispatch_threads.comp)
+ add_gpu_blit_shader(gpu_queue_probe gpu_queue_probe.comp)
+ add_gpu_blit_shader(gpu_fingerprint_or gpu_fingerprint_or.comp)
+ add_gpu_blit_shader(gpu_tracked_collect gpu_tracked_collect.comp)
++add_gpu_blit_shader(gpu_bound_collect gpu_bound_collect.comp)
+ add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
+ add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
+ # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 7428555b..1a76ca56 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -2791,18 +2791,21 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
+ 			                        : data_sel == 2 ? data : Sync::ReadReferenceClock();
+ 			const auto     batch  = buffers.RecordReadback();
+ 			const auto     collect = buffers.RecordTrackedCollect(); // 0 unless phase 3b is on
++			buffers.RecordBoundCollect();                            // nothing unless bounds are bound tracked
++			const auto     bounds = buffers.BoundCollectSerial();
+ 			const auto     lazy   = buffers.RecordLazyScan();        // 0 unless lazy protection is on
+ 			const auto     serial = ++g_queued_label_serial;
+ 			QueuedLabelSet(vaddr, value, size, serial);
+ 			DiagLabelEventNote('Q', vaddr, value, size, serial);
+ 			GetScheduler().DeferLabelOperation(
+-			    [&renderer = m_renderer, batch, collect, lazy, vaddr, size, value, data_sel, serial, interrupt,
++			    [&renderer = m_renderer, batch, collect, bounds, lazy, vaddr, size, value, data_sel, serial, interrupt,
+ 			     event_id = m_interrupt_event_id, interrupt_context_id] {
+ 				    auto& gpu = renderer.GetGpu();
+ 				    if (gpu.IsStopping()) return;
+ 				    if (TraceOn()) TraceLine(fmt::format("D {:x} {}", vaddr, TraceNs()));
+-				    gpu.SendCommand([&renderer, batch, collect, lazy, vaddr, size, value, data_sel, serial, interrupt,
++				    gpu.SendCommand([&renderer, batch, collect, bounds, lazy, vaddr, size, value, data_sel, serial, interrupt,
+ 				                     event_id, interrupt_context_id] {
++					    renderer.GetBufferCache().PublishBoundCollectsUpTo(bounds); // (older bytes than a later readback's)
+ 					    renderer.GetBufferCache().PublishReadback(batch);
+ 					    renderer.GetBufferCache().PublishTrackedCollect(collect);
+ 					    renderer.GetBufferCache().PublishLazyScan(lazy);
+@@ -2872,10 +2875,12 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, uint32_t interrupt_s
+ 		if (const auto lazy = data_sel == 0 ? m_renderer.GetBufferCache().RecordLazyScan() : 0; lazy != 0) {
+ 			// Lazy protection: the pages the work wrote are protected before the interrupt.
+ 			GetScheduler().DeferLabelOperation(
+-			    [&renderer = m_renderer, lazy, event_id = m_interrupt_event_id, interrupt_context_id] {
++			    [&renderer = m_renderer, lazy, bounds = m_renderer.GetBufferCache().BoundCollectSerial(),
++			     event_id = m_interrupt_event_id, interrupt_context_id] {
+ 				    auto& gpu = renderer.GetGpu();
+ 				    if (gpu.IsStopping()) return;
+-				    gpu.SendCommand([&renderer, lazy, event_id, interrupt_context_id] {
++				    gpu.SendCommand([&renderer, lazy, bounds, event_id, interrupt_context_id] {
++					    renderer.GetBufferCache().PublishBoundCollectsUpTo(bounds);
+ 					    renderer.GetBufferCache().PublishLazyScan(lazy);
+ 					    renderer.TriggerInterrupt(event_id, interrupt_context_id);
+ 					    DiagIdleSignal();
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 66a6606c..424b4632 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -37,6 +37,7 @@
+ #include <vector>
+ #include <vk_mem_alloc.h>
+ 
++#include "gpu_blit_shaders/gpu_bound_collect_spv.h"
+ #include "gpu_blit_shaders/gpu_tracked_collect_spv.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include <deque>
+@@ -363,7 +364,7 @@ struct LargeMark {
+ std::unordered_map<uint64_t, uint64_t> g_page_seq; // 4 KB page -> write sequence of its newest stamp
+ uint64_t                               g_page_seq_floor = 0; // after a clear of g_page_seq
+ 
+-void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq);
++void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq, bool large = false);
+ uint64_t NewestWriteSeq(uint64_t begin, uint64_t end);
+ std::vector<LargeMark> g_large_marks;
+ uint64_t               g_large_evicted_tick = 0; // newest tick of a dropped mark: applies anywhere
+@@ -389,12 +390,60 @@ void NoteLargeMark(uint64_t begin, uint64_t end, uint64_t tick) {
+ 	g_large_marks.push_back({begin, end, tick});
+ }
+ 
++// Tracked bounds (by-address bounds bound as tracked bindings): the newest tick and write sequence per bitmap word
++// (128 KB of guest memory). They count as large marks whatever their size - the downloads trust the write bitmap
++// over a window only once the newest large mark over it has finished - but thousands of distinct bounds a second
++// would push each other out of g_large_marks and raise its floors, which then hold back every label readback.
++struct BoundMark {
++	uint64_t tick = 0, seq = 0;
++};
++std::unordered_map<uint64_t, BoundMark> g_bound_marks;
++uint64_t                                g_bound_evicted_tick = 0, g_bound_evicted_seq = 0;
++
++void NoteBoundMark(uint64_t vaddr, uint64_t size, uint64_t tick, uint64_t seq) {
++	if (g_bound_marks.size() > (size_t {1} << 16u)) {
++		for (const auto& [word, mark]: g_bound_marks) {
++			g_bound_evicted_tick = std::max(g_bound_evicted_tick, mark.tick);
++			g_bound_evicted_seq  = std::max(g_bound_evicted_seq, mark.seq);
++		}
++		g_bound_marks.clear();
++	}
++	for (uint64_t word = vaddr >> 17u; word <= (vaddr + size - 1u) >> 17u; ++word) {
++		auto& mark = g_bound_marks[word];
++		mark.tick  = std::max(mark.tick, tick);
++		mark.seq   = std::max(mark.seq, seq);
++	}
++}
++
++template <typename Func>
++void ForEachBoundMark(uint64_t begin, uint64_t end, Func&& func) {
++	if (g_bound_marks.empty() || begin >= end) return;
++	const auto first = begin >> 17u, last = (end - 1u) >> 17u;
++	if (last - first < g_bound_marks.size()) {
++		for (uint64_t word = first; word <= last; ++word)
++			if (const auto found = g_bound_marks.find(word); found != g_bound_marks.end()) func(found->second);
++	} else {
++		for (const auto& [word, mark]: g_bound_marks)
++			if (word >= first && word <= last) func(mark);
++	}
++}
++
+ // Newest tick of a large mark over [begin, end), 0 if none.
+ uint64_t NewestLargeMark(uint64_t begin, uint64_t end) {
+-	uint64_t newest = g_large_evicted_tick;
++	uint64_t newest = std::max(g_large_evicted_tick, g_bound_evicted_tick);
+ 	for (const auto& mark: g_large_marks) {
+ 		if (mark.begin < end && begin < mark.end) newest = std::max(newest, mark.tick);
+ 	}
++	ForEachBoundMark(begin, end, [&](const BoundMark& mark) { newest = std::max(newest, mark.tick); });
++	return newest;
++}
++
++// Newest write sequence of a large mark (not a bound's) over [begin, end).
++uint64_t NewestLargeSeq(uint64_t begin, uint64_t end) {
++	uint64_t newest = g_large_evicted_seq;
++	for (const auto& mark: g_large_marks) {
++		if (mark.begin < end && begin < mark.end) newest = std::max(newest, mark.seq);
++	}
+ 	return newest;
+ }
+ 
+@@ -467,6 +516,26 @@ struct DiagReadback {
+ } g_diag_readback;
+ 
+ constexpr uint32_t ReadbackChunkBits = 16;
++std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_diag_bound_others; // [diag] program -> count, bytes
++int64_t g_bound_last_ns = 0; // the last tracked bound bound (Common::CoarseNowNs); read and written with the renderer
++// [diag] "bound collect 2s".
++struct DiagBoundCollect {
++	uint64_t collects = 0, listed = 0, copied = 0, written = 0, settled = 0, kept_rebound = 0, kept_writer = 0;
++	uint64_t kept_untracked = 0, kept_held = 0, not_dirty = 0, overflow = 0, no_slot = 0, full = 0, early = 0, waits = 0;
++	uint64_t skipped_pages = 0, left_untracked = 0, forced_binds = 0, forced_listed = 0, forced_protected = 0;
++	double   wait_ms = 0, record_ms = 0, publish_ms = 0;
++} g_diag_bcollect;
++// Run-time switch (diagnostic): the file C:/Dev/kyty_boundcollect_off = no collections, the write-tracking scan
++// protects what bounds wrote and the guest's reads of it fault.
++bool BoundCollectOff() {
++	static int64_t checked = 0; // read and written with the renderer
++	static bool    off     = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		off     = std::filesystem::exists("C:/Dev/kyty_boundcollect_off");
++	}
++	return off;
++}
+ 
+ // [diag] The window part of lazy readback alone can be switched off: file C:/Dev/kyty_lazywindows_off (polled).
+ bool LazyWindowsOn() {
+@@ -696,6 +765,27 @@ uint64_t BufferCache::WriteTrackAddress() const {
+ }
+ 
+ void BufferCache::StampWrites() {
++	if (auto& open = m_bound_open[g_gpu_thread_role & 1u]; !open.empty()) {
++		// The work of this lane's tracked written bindings is recorded now, in its command buffer: a collection
++		// recorded from here on comes after it. (Per lane: the other lane can have the renderer between a
++		// binding and its dispatch, and its labels must not take that binding for recorded work.)
++		const auto tick = m_scheduler.CurrentTick();
++		const auto seq  = ++m_write_seq;
++		for (const auto& bind: open) {
++			if (bind.kind == 1u) {
++				NoteBoundMark(bind.vaddr, bind.size, tick, seq);
++				m_bound_pending.Add(bind.vaddr, bind.size);
++			} else if (bind.kind == 2u) {
++				const auto first = Common::AlignDown(bind.vaddr, uint64_t {4096});
++				m_bound_pending.Add(bind.vaddr, bind.size);
++				m_bound_forced.Add(first, Common::AlignUp(bind.vaddr + bind.size, uint64_t {4096}) - first);
++			} else {
++				// (Its sequence again: the other lane's StampWrites can have stamped it before its work was recorded.)
++				NoteWriteSeq(bind.vaddr, bind.size, seq, bind.size > (1u << 20u));
++			}
++		}
++		open.clear();
++	}
+ 	if (m_unstamped_writes.empty()) return;
+ 	const auto tick    = m_scheduler.CurrentTick();
+ 	const auto seq     = ++m_write_seq;
+@@ -711,8 +801,8 @@ void BufferCache::StampWrites() {
+ }
+ 
+ namespace {
+-void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq) {
+-	if (size > (1u << 20u)) {
++void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq, bool large) {
++	if (size > (1u << 20u) || large) {
+ 		for (auto& mark: g_large_marks)
+ 			if (mark.begin == vaddr && mark.end == vaddr + size) mark.seq = seq;
+ 		return;
+@@ -726,11 +816,12 @@ void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq) {
+ 
+ // Newest write sequence over [begin, end): page stamps, large marks, or the floors of dropped ones.
+ uint64_t NewestWriteSeq(uint64_t begin, uint64_t end) {
+-	uint64_t newest = std::max(g_page_seq_floor, g_large_evicted_seq);
++	uint64_t newest = std::max({g_page_seq_floor, g_large_evicted_seq, g_bound_evicted_seq});
+ 	for (uint64_t page = begin >> 12u; page <= (end - 1u) >> 12u; ++page)
+ 		if (const auto found = g_page_seq.find(page); found != g_page_seq.end()) newest = std::max(newest, found->second);
+ 	for (const auto& mark: g_large_marks)
+ 		if (mark.begin < end && begin < mark.end) newest = std::max(newest, mark.seq);
++	ForEachBoundMark(begin, end, [&](const BoundMark& mark) { newest = std::max(newest, mark.seq); });
+ 	return newest;
+ }
+ } // namespace
+@@ -898,6 +989,9 @@ bool FaultJoinOn() {
+ 
+ struct DiagLazy {
+ 	uint64_t scans = 0, sync_scans = 0, words = 0, written_pages = 0, unprotected_binds = 0;
++	// By-address bounds as tracked bindings: bindings, untracked writers that met their unprotected pages (and
++	// protected them), pages a label readback gave back to lazy protection.
++	uint64_t bound_binds = 0, bound_bytes = 0, bound_protects = 0, bound_restores = 0;
+ } g_diag_lazy;
+ 
+ struct DiagShared {
+@@ -1117,7 +1211,419 @@ void BufferCache::ProtectWrittenFromBits(const uint32_t* words, uint64_t first_w
+ 	}
+ }
+ 
++namespace {
++struct DiagMsTimer {
++	double&                               ms;
++	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++	~DiagMsTimer() { ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); }
++};
++bool OtherDownloadCovers(uint64_t vaddr, uint64_t size); // (defined with the download windows below)
++void WaitOtherDownload(uint64_t vaddr, uint64_t size);
++bool PageRangesIntersect(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, uint64_t begin, uint64_t end) {
++	// (ascending and disjoint: the first range ending after begin)
++	const auto it = std::ranges::upper_bound(ranges, begin, {}, &std::pair<uint64_t, uint64_t>::second);
++	return it != ranges.end() && it->first < end;
++}
++} // namespace
++
++void BufferCache::RecordBoundCollect() {
++	if (m_bound_pending.Empty()) return;
++	if (m_write_track == nullptr || !LazyProtectEnabled() || BoundCollectOff()) {
++		m_bound_pending = {}; // the write-tracking scan protects what was written
++		ProtectForced();
++		return;
++	}
++	constexpr uint32_t MaxPages     = 8192; // listed per collection
++	constexpr uint32_t StagingPages = 2048; // copied per collection
++	constexpr size_t   MaxSlots     = 48;
++	constexpr uint64_t Page         = 4096;
++	const DiagMsTimer  timer {g_diag_bcollect.record_ms};
++	BoundCollectSlot*  slot = nullptr;
++	for (auto& candidate: m_bcollect_slots) {
++		if (!candidate->busy) {
++			slot = candidate.get();
++			break;
++		}
++	}
++	struct Entry {
++		uint64_t source;
++		uint32_t page, pad;
++	};
++	if (slot == nullptr) {
++		if (m_bcollect_slots.size() >= MaxSlots) {
++			g_diag_bcollect.no_slot++;
++			ProtectForced();
++			return; // the bounds stay pending; the scan protects what they wrote
++		}
++		m_bcollect_slots.push_back(std::make_unique<BoundCollectSlot>());
++		slot             = m_bcollect_slots.back().get();
++		const auto flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress |
++		                   vk::BufferUsageFlagBits::eTransferDst;
++		slot->staging = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, flags,
++		                                         uint64_t {StagingPages} * Page);
++		slot->flags   = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, flags, uint64_t {MaxPages} * 4u);
++		slot->entries = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 0, flags,
++		                                         uint64_t {MaxPages + 1u} * sizeof(Entry));
++	}
++	// The pending bounds as page ranges.
++	std::vector<std::pair<uint64_t, uint64_t>> pending;
++	m_bound_pending.ForEach([&](uint64_t begin, uint64_t end) {
++		begin = Common::AlignDown(begin, Page);
++		end   = Common::AlignUp(end, Page);
++		if (!pending.empty() && pending.back().second >= begin) {
++			pending.back().second = std::max(pending.back().second, end);
++		} else {
++			pending.emplace_back(begin, end);
++		}
++	});
++	std::vector<Entry> entries;
++	entries.push_back({0u, 0u, 0u}); // the header: the staging slots taken
++	slot->ranges.clear();
++	slot->forced = {};
++	const bool any_forced = !m_bound_forced.Empty();
++	RangeSet      left; // for the next label: what did not fit
++	bool          full   = false;
++	Buffer*       buffer = nullptr;
++	std::vector<std::pair<uint64_t, uint64_t>> dirty, untracked;
++	for (const auto& [range_begin, range_end]: pending) {
++		if (full) {
++			left.Add(range_begin, range_end - range_begin);
++			continue;
++		}
++		if (range_end > ShaderRecompiler::WriteTrackCoverage) continue;
++		// Its GPU-dirty pages (the iteration holds the region lock).
++		dirty.clear();
++		m_memory_tracker.ForEachDownloadRange<false>(range_begin, range_end - range_begin, [&](uint64_t address, uint64_t bytes) noexcept {
++			dirty.emplace_back(std::max(address, range_begin), std::min(address + bytes, range_end));
++		});
++		for (const auto& [dirty_begin, dirty_end]: dirty) {
++			if (dirty_begin >= dirty_end) continue;
++			// Of them the pages that hold GPU-written bytes, all of them tracked: every write to such a page set its
++			// bit. (A page without bytes in the books is being downloaded; one with untracked bytes keeps the
++			// scan, the label readback and the fault path.)
++			RangeSet take;
++			untracked.clear();
++			m_gpu_modified_ranges.ForEachInRange(dirty_begin, dirty_end - dirty_begin, [&](uint64_t first, uint64_t last) {
++				const auto page_first = Common::AlignDown(first, Page);
++				take.Add(page_first, Common::AlignUp(last, Page) - page_first);
++				uint64_t at = first;
++				m_tracked_ranges.ForEachInRange(first, last - first, [&](uint64_t t0, uint64_t t1) {
++					if (at < t0) untracked.emplace_back(at, t0);
++					at = std::max(at, t1);
++				});
++				if (at < last) untracked.emplace_back(at, last);
++			});
++			for (const auto& [first, last]: untracked) {
++				const auto page_first = Common::AlignDown(first, Page);
++				const auto page_last  = Common::AlignUp(last, Page);
++				take.Subtract(page_first, page_last - page_first);
++				g_diag_bcollect.left_untracked += (page_last - page_first) / Page;
++				// (Forced pages are copied whole: what their bytes are does not matter.)
++				if (any_forced) {
++					m_bound_forced.ForEachInRange(page_first, page_last - page_first, [&](uint64_t f0, uint64_t f1) {
++						take.Add(f0, f1 - f0);
++						g_diag_bcollect.left_untracked -= (f1 - f0) / Page;
++					});
++				}
++			}
++			take.ForEach([&](uint64_t first, uint64_t last) {
++				first = std::max(first, dirty_begin);
++				last  = std::min(last, dirty_end);
++				for (uint64_t address = first; address < last; address += Page) {
++					if (full) return;
++					if (entries.size() > MaxPages) {
++						full = true;
++						return;
++					}
++					if (buffer == nullptr || address < buffer->CpuAddress() || address + Page > buffer->CpuAddress() + buffer->Size()) {
++						const auto* owner = m_page_table.Find(address >> PageTable::kPageBits);
++						buffer            = owner != nullptr && *owner ? &m_slot_buffers[*owner] : nullptr;
++						if (buffer != nullptr && (address < buffer->CpuAddress() || address + Page > buffer->CpuAddress() + buffer->Size() ||
++						                          buffer->shared || buffer->sparse))
++							buffer = nullptr;
++					}
++					const auto source = buffer != nullptr ? buffer->BufferDeviceAddress() + (address - buffer->CpuAddress()) : 0u;
++					if (buffer == nullptr || (source & 3u) != 0u) {
++						g_diag_bcollect.skipped_pages++;
++						continue;
++					}
++					const bool force = any_forced && m_bound_forced.Intersects(address, Page);
++					entries.push_back({source, static_cast<uint32_t>(address >> 12u), force ? 1u : 0u});
++					if (force) {
++						slot->forced.Add(address, Page);
++						g_diag_bcollect.forced_listed++;
++					}
++					if (!slot->ranges.empty() && slot->ranges.back().second == address) {
++						slot->ranges.back().second = address + Page;
++					} else {
++						slot->ranges.emplace_back(address, address + Page);
++					}
++				}
++			});
++			if (full) break;
++		}
++		if (full) left.Add(range_begin, range_end - range_begin); // (listing a page twice is harmless)
++	}
++	if (full) g_diag_bcollect.full++;
++	m_bound_pending = std::move(left);
++	// The forced pages this collection does not copy are protected: the label follows.
++	if (any_forced) {
++		slot->forced.ForEach([&](uint64_t begin, uint64_t end) { m_bound_forced.Subtract(begin, end - begin); });
++		if (!m_bound_forced.Empty()) ProtectForced();
++	}
++	const auto count = static_cast<uint32_t>(entries.size() - 1u);
++	if (count == 0u) return;
++	if (m_bcollect_pipeline == nullptr) {
++		const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, 48u};
++		vk::PipelineLayoutCreateInfo layout_info {};
++		layout_info.pushConstantRangeCount = 1;
++		layout_info.pPushConstantRanges    = &push;
++		RequireVulkanSuccess(m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_bcollect_layout),
++		                     "create bound-collect pipeline layout");
++		m_bcollect_pipeline = CreateComputePipeline(m_graphics.device, GPU_BOUND_COLLECT_SPV, m_bcollect_layout,
++		                                            "create bound-collect pipeline");
++	}
++	std::memcpy(slot->entries->Mapped().data(), entries.data(), entries.size() * sizeof(Entry));
++	slot->entries->Flush(0, entries.size() * sizeof(Entry));
++	// It reads the bits and the pages of what was written: whatever wrote them comes first.
++	const CommandBufferPlainScope overlap_scope;
++	const DiagGpuScope            gpu_scope(m_scheduler, "bound collect");
++	OverlapNoteReadsEverything();
++	auto& command = m_scheduler.Current();
++	command.EndRendering();
++	const auto        native = command.Handle();
++	vk::MemoryBarrier before {};
++	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite;
++	before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader, {}, 1,
++	                       &before, 0, nullptr, 0, nullptr);
++	native.bindPipeline(vk::PipelineBindPoint::eCompute, m_bcollect_pipeline);
++	struct {
++		uint64_t bitmap, entries, staging, flags;
++		uint32_t count, capacity, pad0, pad1;
++	} parameters {m_write_track->BufferDeviceAddress(), slot->entries->BufferDeviceAddress(),
++	              slot->staging->BufferDeviceAddress(), slot->flags->BufferDeviceAddress(), count, StagingPages, 0u, 0u};
++	native.pushConstants(m_bcollect_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
++	native.dispatch(count, 1, 1);
++	vk::MemoryBarrier after {};
++	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
++	after.dstAccessMask = vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
++	                      vk::AccessFlagBits::eTransferRead;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
++	                       vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0,
++	                       nullptr, 0, nullptr);
++	m_scheduler.RequestHostReadBarrier();
++	slot->count  = count;
++	slot->begin  = slot->ranges.front().first;
++	slot->end    = slot->ranges.back().second;
++	slot->tick   = m_scheduler.CurrentTick();
++	slot->seq    = m_write_seq;
++	slot->serial = ++m_bcollect_serial;
++	slot->busy   = true;
++	m_bcollect_busy++;
++	g_diag_bcollect.collects++;
++	g_diag_bcollect.listed += count;
++}
++
++bool BufferCache::BoundCollectInFlight(uint64_t vaddr, uint64_t size) const {
++	for (const auto& slot: m_bcollect_slots) {
++		if (slot->busy && slot->begin < vaddr + size && vaddr < slot->end && PageRangesIntersect(slot->ranges, vaddr, vaddr + size))
++			return true;
++	}
++	return false;
++}
++
++void BufferCache::PublishBoundCollectsOver(uint64_t vaddr, uint64_t size) {
++	uint64_t serial = 0;
++	for (const auto& slot: m_bcollect_slots) {
++		if (slot->busy && slot->begin < vaddr + size && vaddr < slot->end && PageRangesIntersect(slot->ranges, vaddr, vaddr + size))
++			serial = std::max(serial, slot->serial);
++	}
++	if (serial == 0u) return;
++	g_diag_bcollect.early++;
++	PublishBoundCollectsUpTo(serial);
++}
++
++void BufferCache::PublishBoundCollectsUpTo(uint64_t serial) {
++	while (m_bcollect_busy != 0u) {
++		BoundCollectSlot* next = nullptr;
++		for (auto& slot: m_bcollect_slots) {
++			if (slot->busy && slot->serial <= serial && (next == nullptr || slot->serial < next->serial)) next = slot.get();
++		}
++		if (next == nullptr) return;
++		const auto its_serial = next->serial;
++		if (!m_scheduler.IsFree(next->tick)) {
++			const DiagMsTimer timer {g_diag_bcollect.wait_ms};
++			g_diag_bcollect.waits++;
++			m_scheduler.Wait(next->tick);
++		}
++		// (Something run inside the wait can have published it.)
++		if (next->busy && next->serial == its_serial) PublishBoundCollectSlot(*next);
++	}
++}
++
++void BufferCache::PublishBoundCollectSlot(BoundCollectSlot& slot) {
++	constexpr uint64_t Page = 4096;
++	const DiagMsTimer  timer {g_diag_bcollect.publish_ms};
++	slot.busy = false;
++	m_bcollect_busy--;
++	// A waiting download of the other lane over these pages has the older bytes: they go first.
++	for (const auto& [begin, end]: slot.ranges) {
++		WaitOtherDownload(begin, end - begin);
++		SettleOtherDownload(begin, end - begin);
++	}
++	slot.flags->Invalidate(0, slot.count * 4u);
++	const auto* flags = reinterpret_cast<const uint32_t*>(slot.flags->Mapped().data());
++	// The copied pages into guest memory: the newest bytes of a page that still is GPU-written.
++	uint32_t most = 0;
++	for (uint64_t i = 0; i < slot.count; ++i) most = std::max(most, flags[i]);
++	if (most != 0u) slot.staging->Invalidate(0, uint64_t {most} * Page);
++	const auto* staging = slot.staging->Mapped().data();
++	uint64_t    index   = 0;
++	const bool  any_forced = !slot.forced.Empty();
++	RangeSet    unsynced; // forced pages the pass had no staging slot for
++	// (The GPU-written pages of the listed ranges, once per range instead of a tracker call per page.)
++	std::vector<std::pair<uint64_t, uint64_t>> written_now;
++	for (const auto& [begin, end]: slot.ranges) {
++		m_memory_tracker.ForEachDownloadRange<false>(begin, end - begin, [&](uint64_t address, uint64_t bytes) noexcept {
++			written_now.emplace_back(address, address + bytes);
++		});
++	}
++	size_t at_written = 0;
++	for (const auto& [begin, end]: slot.ranges) {
++		for (uint64_t address = begin; address < end; address += Page, ++index) {
++			const auto flag = flags[index];
++			if (flag == 0u) {
++				if (any_forced && slot.forced.Intersects(address, Page)) {
++					m_memory_tracker.ProtectWritten(address, Page);
++					unsynced.Add(address, Page);
++					g_diag_bcollect.forced_protected++;
++				}
++				continue;
++			}
++			g_diag_bcollect.copied++;
++			while (at_written < written_now.size() && written_now[at_written].second <= address) ++at_written;
++			if (at_written == written_now.size() || written_now[at_written].first > address) {
++				g_diag_bcollect.not_dirty++;
++				continue;
++			}
++			if (Libs::LibKernel::Memory::TryWriteBacking(address, staging + uint64_t {flag - 1u} * Page, Page)) g_diag_bcollect.written++;
++		}
++	}
++	// (A set bit the pass found no staging slot for stayed set: the scan protects that page.)
++	{
++		// The slot counter in the header counts every written page, with or without a slot.
++		slot.entries->Invalidate(0, 16u);
++		const auto taken = *reinterpret_cast<const uint32_t*>(slot.entries->Mapped().data());
++		if (taken > most) g_diag_bcollect.overflow += taken - most;
++	}
++	if (m_bound_settle_off) return;
++	// Settle: a listed page nothing wrote since the pass was recorded holds in guest memory what the GPU holds.
++	// (A forced page was copied whole, whatever bytes of it are tracked.)
++	// Written since = bound again (stamped, obtained and not stamped, or listed by a later collection, which settles
++	// it), another tracked writer stamped or obtained since, or untracked bytes (their writer cleared "tracked").
++	RangeSet clean;
++	for (const auto& [begin, end]: slot.ranges) clean.Add(begin, end - begin);
++	const auto block = [&](uint64_t begin, uint64_t end, uint64_t& counter) {
++		begin = Common::AlignDown(std::max(begin, slot.begin), Page);
++		end   = Common::AlignUp(std::min(end, slot.end), Page);
++		if (begin >= end || !clean.Intersects(begin, end - begin)) return;
++		clean.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) { counter += (last - first) / Page; });
++		clean.Subtract(begin, end - begin);
++	};
++	unsynced.ForEach([&](uint64_t begin, uint64_t end) { block(begin, end, g_diag_bcollect.overflow); });
++	m_bound_pending.ForEachInRange(slot.begin, slot.end - slot.begin,
++	                               [&](uint64_t begin, uint64_t end) { block(begin, end, g_diag_bcollect.kept_rebound); });
++	for (const auto& open: m_bound_open) {
++		for (const auto& bind: open) {
++			if (bind.vaddr < slot.end && slot.begin < bind.vaddr + bind.size)
++				block(bind.vaddr, bind.vaddr + bind.size,
++				      bind.kind == 1u || bind.kind == 2u ? g_diag_bcollect.kept_rebound : g_diag_bcollect.kept_writer);
++		}
++	}
++	for (const auto& other: m_bcollect_slots) {
++		if (!other->busy || other->begin >= slot.end || slot.begin >= other->end) continue;
++		for (const auto& [begin, end]: other->ranges) {
++			if (begin < slot.end && slot.begin < end) block(begin, end, g_diag_bcollect.kept_rebound);
++		}
++	}
++	std::vector<std::pair<uint64_t, uint64_t>> pieces, dirty, settle;
++	clean.ForEach([&](uint64_t begin, uint64_t end) { pieces.emplace_back(begin, end); });
++	for (const auto& [begin, end]: pieces) {
++		// (Large marks, and the pages another untracked writer stamped: bounds have their own exact tests above.)
++		bool newer = NewestLargeSeq(begin, end) > slot.seq || g_page_seq_floor > slot.seq;
++		for (uint64_t page = begin >> 12u; !newer && page < end >> 12u; ++page)
++			if (const auto found = g_page_seq.find(page); found != g_page_seq.end()) newer = found->second > slot.seq;
++		if (newer) {
++			g_diag_bcollect.kept_writer += (end - begin) / Page;
++			continue;
++		}
++		if (WalkerBatchHolds(begin, end - begin) || OtherDownloadCovers(begin, end - begin)) {
++			g_diag_bcollect.kept_held += (end - begin) / Page;
++			continue;
++		}
++		dirty.clear();
++		m_memory_tracker.ForEachDownloadRange<false>(begin, end - begin, [&](uint64_t address, uint64_t bytes) noexcept {
++			dirty.emplace_back(std::max(address, begin), std::min(address + bytes, end));
++		});
++		for (const auto& [dirty_begin, dirty_end]: dirty) {
++			if (dirty_begin >= dirty_end) continue;
++			RangeSet take;
++			take.Add(dirty_begin, dirty_end - dirty_begin);
++			m_gpu_modified_ranges.ForEachInRange(dirty_begin, dirty_end - dirty_begin, [&](uint64_t first, uint64_t last) {
++				uint64_t   at   = first;
++				const auto keep = [&](uint64_t u0, uint64_t u1) {
++					const auto page_first = Common::AlignDown(u0, Page);
++					const auto page_last  = Common::AlignUp(u1, Page);
++					take.Subtract(page_first, page_last - page_first);
++					g_diag_bcollect.kept_untracked += (page_last - page_first) / Page;
++					if (any_forced) {
++						slot.forced.ForEachInRange(page_first, page_last - page_first, [&](uint64_t f0, uint64_t f1) {
++							f0 = std::max(f0, dirty_begin);
++							f1 = std::min(f1, dirty_end);
++							if (f0 >= f1) return;
++							take.Add(f0, f1 - f0);
++							g_diag_bcollect.kept_untracked -= (f1 - f0) / Page;
++						});
++					}
++				};
++				m_tracked_ranges.ForEachInRange(first, last - first, [&](uint64_t t0, uint64_t t1) {
++					if (at < t0) keep(at, t0);
++					at = std::max(at, t1);
++				});
++				if (at < last) keep(at, last);
++			});
++			take.ForEach([&](uint64_t first, uint64_t last) {
++				first = std::max(first, dirty_begin);
++				last  = std::min(last, dirty_end);
++				if (first < last) settle.emplace_back(first, last);
++			});
++		}
++	}
++	for (const auto& [begin, end]: settle) {
++		DiagEventNote('S', begin, end, m_scheduler.CurrentTick(), 8u);
++		m_gpu_modified_ranges.Subtract(begin, end - begin);
++		ForgetKnownDwords(begin, end - begin);
++		m_tracked_ranges.Subtract(begin, end - begin);
++		ForgetColorMetadataChecks(begin, end - begin);
++		DiagNoteUnmark(begin, end - begin, 8u, m_scheduler.CurrentTick());
++		m_memory_tracker.UnmarkRegionAsGpuModified(begin, end - begin);
++		RestoreLazy(begin, end);
++		g_diag_bcollect.settled += (end - begin) / Page;
++	}
++}
++
++void BufferCache::ProtectForced() {
++	m_bound_forced.ForEach([&](uint64_t begin, uint64_t end) {
++		m_memory_tracker.ProtectWritten(begin, end - begin);
++		g_diag_bcollect.forced_protected += (end - begin) / 4096u;
++	});
++	m_bound_forced = {};
++}
++
+ uint64_t BufferCache::RecordLazyScan() {
++	// (A signal without a collection in front of it: the pages writers without bits wrote are protected.)
++	if (!m_bound_forced.Empty()) ProtectForced();
+ 	if (m_lazy_pending.Empty() || !LazyProtectEnabled()) return 0;
+ 	LazyScanSlot* slot = nullptr;
+ 	uint64_t      index = 0;
+@@ -1195,6 +1701,9 @@ void BufferCache::PublishLazyScan(uint64_t id) {
+ }
+ 
+ void BufferCache::LazyScanNow() {
++	// (A signal reaches the guest at once: what the collections in flight copied is in guest memory first.)
++	if (m_bcollect_busy != 0u) PublishBoundCollectsUpTo(UINT64_MAX);
++	if (!m_bound_forced.Empty()) ProtectForced();
+ 	if (m_lazy_pending.Empty() || !LazyProtectEnabled()) return;
+ 	m_scheduler.Wait(m_scheduler.CurrentTick());
+ 	g_diag_lazy.sync_scans++;
+@@ -1466,6 +1975,11 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
+ 			return false;
+ 		}
+ 	}
++	// Nor pages a bound collection in flight lists: their bits are clear and their bytes not published.
++	if (m_bcollect_busy != 0u && BoundCollectInFlight(start, end - start)) {
++		diag_no[2]++;
++		return false;
++	}
+ 	// Nor the window of a fault's download inside which operations are being executed.
+ 	if (g_nested_download.active && g_nested_download.begin < end && start < g_nested_download.end) {
+ 		diag_no[2]++;
+@@ -1846,6 +2360,12 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 			DiagNoteUnmark(vaddr, CACHING_PAGESIZE, 5u, m_scheduler.CurrentTick());
+ 			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, CACHING_PAGESIZE);
+ 			g_diag_readback.released_pages++;
++			// (A page an untracked writer took out of a tracked bound's lazy protection: clean again, it goes back,
++			// so the bound's next binding does not protect it.)
++			if (!m_bound_lazy.Empty() && m_bound_lazy.Intersects(vaddr, CACHING_PAGESIZE)) {
++				RestoreLazy(vaddr, vaddr + CACHING_PAGESIZE);
++				g_diag_lazy.bound_restores++;
++			}
+ 		}
+ 	}
+ }
+@@ -1924,6 +2444,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 	(void)defer_publish;
+ 	WaitOtherDownload(vaddr, size);
+ 	SettleOtherDownload(vaddr, size);
++	// (Bound collections in flight over the range hold bytes older than this download's and have cleared bits.)
++	if (m_bcollect_busy != 0u) PublishBoundCollectsOver(vaddr, size);
+ 	const CommandBufferPlainScope overlap_scope; // a copy of a known range, then a wait
+ 	const DiagGpuScope            gpu_scope(m_scheduler, "buffer downloads");
+ 	OverlapNoteCopy(vaddr, size, false);
+@@ -2649,6 +3171,40 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			             (unsigned long long)g_diag_lazy.scans, (unsigned long long)g_diag_lazy.sync_scans,
+ 			             (unsigned long long)g_diag_lazy.words, (unsigned long long)g_diag_lazy.written_pages,
+ 			             (unsigned long long)g_diag_lazy.unprotected_binds, LazyProtectEnabled() ? "" : " (OFF)");
++			if (g_diag_lazy.bound_binds != 0u || g_diag_lazy.bound_protects != 0u || g_diag_lazy.bound_restores != 0u)
++				std::fprintf(stderr, "[diag] tracked bounds 2s: %llu bounds bound as tracked bindings (%llu bytes on average); "
++				             "%llu other writers protected pages a bound had left open; %llu pages given back to lazy "
++				             "protection after a label readback\n",
++				             (unsigned long long)g_diag_lazy.bound_binds,
++				             (unsigned long long)(g_diag_lazy.bound_bytes / std::max<uint64_t>(g_diag_lazy.bound_binds, 1u)),
++				             (unsigned long long)g_diag_lazy.bound_protects, (unsigned long long)g_diag_lazy.bound_restores);
++			if (const auto& d = g_diag_bcollect; d.collects != 0u || d.no_slot != 0u || d.early != 0u)
++				std::fprintf(stderr, "[diag] bound collect 2s: %llu collections (%.1f ms recording, %.1f ms publishing), %llu pages "
++				             "listed, %llu copied and written to guest memory (%llu copied in all), %llu settled clean; kept: %llu "
++				             "bound again, %llu other writer since, %llu untracked bytes, %llu held by a download, %llu no longer "
++				             "GPU-written; %llu pages without a staging slot, %llu collections full, %llu labels without a "
++				             "free slot; %llu pages not listed (%llu with untracked bytes); %llu published early for a download; "
++				             "%llu waits (%.1f ms); writers without bits: %llu bindings forced, %llu pages listed so, %llu protected instead\n",
++				             (unsigned long long)d.collects, d.record_ms, d.publish_ms, (unsigned long long)d.listed,
++				             (unsigned long long)d.written, (unsigned long long)d.copied, (unsigned long long)d.settled,
++				             (unsigned long long)d.kept_rebound, (unsigned long long)d.kept_writer,
++				             (unsigned long long)d.kept_untracked, (unsigned long long)d.kept_held, (unsigned long long)d.not_dirty,
++				             (unsigned long long)d.overflow, (unsigned long long)d.full, (unsigned long long)d.no_slot,
++				             (unsigned long long)d.skipped_pages, (unsigned long long)d.left_untracked,
++				             (unsigned long long)d.early, (unsigned long long)d.waits, d.wait_ms,
++				             (unsigned long long)d.forced_binds, (unsigned long long)d.forced_listed,
++				             (unsigned long long)d.forced_protected);
++			g_diag_bcollect = {};
++			if (!g_diag_bound_others.empty()) {
++				std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top(g_diag_bound_others.begin(), g_diag_bound_others.end());
++				std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
++				std::string text;
++				for (size_t i = 0; i < top.size() && i < 8u; ++i)
++					text += fmt::format(" 0x{:016x} x{} ({} bytes)", top[i].first, top[i].second.first, top[i].second.second / top[i].second.first);
++				std::fprintf(stderr, "[diag] bound other writers 2s (untracked writers over pages bounds left open; %zu programs):%s\n",
++				             top.size(), text.c_str());
++				g_diag_bound_others.clear();
++			}
+ 			g_diag_lazy = {};
+ 			std::fprintf(stderr, "[diag] fault latency 2s: %llu faults from other threads, %.0f ms waiting for the GPU "
+ 			             "thread (%llu queued while it waited on the GPU: %.0f ms), %.0f ms handling; %llu served "
+@@ -3626,8 +4182,14 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
+ 
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
+                                                        bool is_written, bool is_texel_buffer,
+-                                                       BufferId id, bool tracked) {
++                                                       BufferId id, bool tracked, bool tracked_bound) {
+ 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
++	tracked_bound = tracked_bound && is_written && tracked;
++	if (tracked_bound) {
++		g_diag_lazy.bound_binds++;
++		g_diag_lazy.bound_bytes += size;
++		g_bound_last_ns = Common::CoarseNowNs();
++	}
+ 	ServeFastRequests(); // guest read faults that only need unprotecting
+ 	if (is_written) ForgetKnownDwords(vaddr, size);
+ 	if (is_written) NoteCacheModification(vaddr, size, m_scheduler.CurrentTick());
+@@ -3760,9 +4322,57 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
+ 			m_scheduler.RequestHostReadBarrier();
+ 			if (collect) m_collect_ranges.Add(vaddr, size);
+ 			g_diag_write_track.untracked_kept += untracked.size();
++			if (tracked_bound) m_bound_lazy.Add(vaddr, size);
++			// Until this lane's StampWrites the binding's work is not recorded: no collection settles its pages.
++			if (LazyProtectEnabled()) {
++				auto& open = m_bound_open[g_gpu_thread_role & 1u];
++				const uint8_t kind = tracked_bound ? 1u : 0u;
++				if (open.empty() || open.back().vaddr != vaddr || open.back().size != size || open.back().kind != kind)
++					open.push_back({vaddr, size, kind});
++				if (open.size() > (size_t {1} << 16u)) {
++					// A path that never stamps. Its bounds get no collection; nothing is settled or forced any more.
++					if (!m_bound_settle_off)
++						std::fprintf(stderr, "[diag] bound collect: a lane's open bindings were never stamped; pages are no longer settled\n");
++					m_bound_settle_off = true;
++					for (const auto& bind: open)
++						if (bind.kind == 2u) m_memory_tracker.ProtectWritten(bind.vaddr, bind.size);
++					open.clear();
++				}
++			}
+ 		} else {
+ 			m_tracked_ranges.Subtract(vaddr, size);
+-			if (HonestLabelsEnabled() && size <= (uint64_t {4} << 20u)) m_unstamped_readback.emplace_back(vaddr, size);
++			// Pages a tracked bound left unprotected: this writer sets no bits, so neither a scan nor a collection
++			// would see what it writes - the guest would read stale bytes there. They are protected now and leave
++			// the bounds' lazy protection until a bound is bound over them again.
++			// A small one instead has its pages copied by the next collection whatever their bits say (m_bound_forced):
++			// the chain's own shaders write the objects through bounds and through small exact buffers alike.
++			constexpr uint64_t ForcedMax = uint64_t {256} << 10u;
++			bool               forced    = false;
++			if (!m_bound_lazy.Empty() && m_bound_lazy.Intersects(vaddr, size)) {
++				auto& open = m_bound_open[g_gpu_thread_role & 1u];
++				// (Only while bounds are being bound: with the by-address path paused these pages go back to the usual
++				// life of an untracked range.)
++				forced     = size <= ForcedMax && LazyProtectEnabled() && !BoundCollectOff() && !m_bound_settle_off &&
++				             open.size() < (size_t {1} << 16u) && Common::CoarseNowNs() - g_bound_last_ns < 1'000'000'000ll;
++				if (forced) {
++					if (open.empty() || open.back().vaddr != vaddr || open.back().size != size || open.back().kind != 2u)
++						open.push_back({vaddr, size, 2u});
++					g_diag_bcollect.forced_binds++;
++				} else {
++					const auto first = Common::AlignDown(vaddr, uint64_t {4096});
++					const auto last  = Common::AlignUp(vaddr + size, uint64_t {4096});
++					m_memory_tracker.ProtectWritten(first, last - first);
++					m_bound_lazy.Subtract(first, last - first);
++					m_lazy_ranges.Subtract(first, last - first);
++					g_diag_lazy.bound_protects++;
++					auto& other = g_diag_bound_others[g_diag_marking_program]; // [diag] who they are
++					other.first++;
++					other.second += size;
++					if (LazyProtectEnabled() && open.size() < (size_t {1} << 16u)) open.push_back({vaddr, size, 3u});
++				}
++			}
++			// (A forced one needs no label readback: the collection copies its pages.)
++			if (!forced && HonestLabelsEnabled() && size <= (uint64_t {4} << 20u)) m_unstamped_readback.emplace_back(vaddr, size);
+ 		}
+ 		if (collect && !m_hot_pages.empty()) {
+ 			AddGpuModifiedExceptHot(vaddr, size); // like the tracker, which left them clean
+@@ -3770,7 +4380,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
+ 			m_gpu_modified_ranges.Add(vaddr, size);
+ 		}
+ 		ForgetColorMetadataChecks(vaddr, size);
+-		DiagNoteGpuWrite(vaddr, size, m_scheduler.CurrentTick());
++		if (tracked_bound) {
++			NoteBoundMark(vaddr, size, m_scheduler.CurrentTick(), 0u); // (stamped with its sequence in StampWrites)
++		} else {
++			DiagNoteGpuWrite(vaddr, size, m_scheduler.CurrentTick());
++		}
+ 		DiagEventNote('W', vaddr, vaddr + size, m_scheduler.CurrentTick(), tracked ? 1u : 0u);
+ 	}
+ 	return {&buffer, buffer.Offset(vaddr)};
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 213ddb3f..d9fa8a6b 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -84,7 +84,8 @@ public:
+ 	                                                        bool     is_written,
+ 	                                                        bool     is_texel_buffer = false,
+ 	                                                        BufferId id              = {},
+-	                                                        bool     tracked         = false);
++	                                                        bool     tracked         = false,
++	                                                        bool     tracked_bound   = false);
+ 	// Write tracking (ShaderRecompiler::WriteTrackCoverage): a written binding over this range can
+ 	// have its shader record the pages it writes; 0 = no bitmap.
+ 	[[nodiscard]] bool     WriteTrackActive(uint64_t vaddr, uint64_t size);
+@@ -129,6 +130,12 @@ public:
+ 	void                      LazyScanNow();
+ 	[[nodiscard]] uint64_t    RecordTrackedCollect();
+ 	void                      PublishTrackedCollect(uint64_t id);
++	// By-address bounds bound as tracked bindings (see m_bound_pending). At a label, before the write-tracking
++	// scan: records the collection of the pages bounds wrote. BoundCollectSerial tells the collections recorded so
++	// far; PublishBoundCollectsUpTo publishes those (waiting for one that has not completed), oldest first.
++	void                      RecordBoundCollect();
++	[[nodiscard]] uint64_t    BoundCollectSerial() const noexcept { return m_bcollect_serial; }
++	void                      PublishBoundCollectsUpTo(uint64_t serial);
+ 	// Any thread: whether the region has hot pages (whose guest copy may lag GPU writes until the
+ 	// next label; ReadMemory brings them up to date).
+ 	[[nodiscard]] bool        IsHot(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsHot(vaddr, size); }
+@@ -324,6 +331,46 @@ private:
+ 	bool     TryFastReadFault(uint64_t vaddr, uint64_t size);
+ 	RangeSet m_lazy_ranges;  // pages under lazy protection
+ 	RangeSet m_lazy_pending; // tracked written bindings since the last scan
++	// By-address bounds bound as tracked bindings (ObtainBuffer's tracked_bound).
++	// m_bound_lazy: the pages they left unprotected. m_bound_open: the tracked written bindings a lane
++	// (g_gpu_thread_role) obtained whose work is not recorded yet. m_bound_pending: bounds whose work is recorded
++	// (StampWrites), since the last collection.
++	// At a label a compute pass (RecordBoundCollect, gpu_bound_collect.comp) copies the pending pages whose
++	// write-tracking bit is set and clears those bits: a set bit then means "written since the last label". Once
++	// the pass completed (PublishBoundCollectSlot) the bytes go to guest memory, and a page no writer touched
++	// since is clean again. Such a page never was read-protected, so the guest reads it without a fault and no
++	// page protection changes. Whatever trusts or clears the bits or settles pages first publishes the collections
++	// in flight over its range (PublishBoundCollectsOver, PublishBoundCollectsUpTo): their bits are clear and
++	// their bytes are not in guest memory yet.
++	// A small written binding that records no pages (untracked) over pages a bound left open: its pages are
++	// m_bound_forced once its work is recorded - the collection copies them whatever their bits say. Where no
++	// collection takes such a page before a signal reaches the guest, it is read-protected instead (ProtectForced).
++	RangeSet m_bound_lazy;
++	RangeSet m_bound_pending;
++	RangeSet m_bound_forced;
++	void     ProtectForced();
++	struct OpenBind {
++		uint64_t vaddr, size;
++		uint8_t  kind; // 0 tracked, not a bound; 1 bound; 2 untracked, forced; 3 another untracked writer over these pages
++	};
++	std::array<std::vector<OpenBind>, 2> m_bound_open;
++	bool                                 m_bound_settle_off = false; // an open list overflowed: pages stay as they are
++	struct BoundCollectSlot {
++		std::unique_ptr<Buffer>                    staging, flags, entries;
++		std::vector<std::pair<uint64_t, uint64_t>> ranges; // the listed pages: [begin, end) guest addresses, ascending
++		RangeSet                                   forced; // of them the pages copied whatever their bits say
++		uint64_t                                   count = 0, begin = 0, end = 0; // pages listed; their hull
++		uint64_t                                   tick = 0, seq = 0, serial = 0;
++		bool                                       busy = false;
++	};
++	std::vector<std::unique_ptr<BoundCollectSlot>> m_bcollect_slots;
++	uint64_t                                       m_bcollect_serial   = 0;
++	uint32_t                                       m_bcollect_busy     = 0;
++	vk::PipelineLayout                             m_bcollect_layout   = nullptr;
++	vk::Pipeline                                   m_bcollect_pipeline = nullptr;
++	void               PublishBoundCollectSlot(BoundCollectSlot& slot);
++	void               PublishBoundCollectsOver(uint64_t vaddr, uint64_t size);
++	[[nodiscard]] bool BoundCollectInFlight(uint64_t vaddr, uint64_t size) const;
+ 	struct LazyScanSlot {
+ 		std::unique_ptr<Buffer>                    staging;
+ 		std::vector<std::pair<uint64_t, uint64_t>> words; // (first bitmap word, count) per scanned range
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 86b85ef2..55315a21 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -128,6 +128,20 @@ uint64_t g_diag_span_program = 0;
+ // [diag] last program that prepared bindings, for the reset report.
+ static uint64_t g_diag_last_bind_program = 0;
+ 
++// By-address bounds as tracked bindings (opt-in, run-time file C:/Dev/kyty_boundtrack_on): the pages of a bound are
++// GPU-dirty at once (the walker's inline check sees them pending) but stay unprotected; the shader's stores by
++// address record the pages they write and the scan at the next label protects only those. Marked whole instead, a
++// bound made the label readback copy and release the whole bound every frame and the next dispatch protect it again.
++static bool BoundTrackOn() {
++	static int64_t checked = 0;
++	static bool    on      = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = std::filesystem::exists("C:/Dev/kyty_boundtrack_on");
++	}
++	return on;
++}
++
+ static vk::DescriptorBufferInfo
+ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
+                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
+@@ -266,7 +280,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	const uint64_t marked_size = size;
+ 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
+ 	    address, marked_size, resource.written,
+-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, tracked);
++	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, tracked, tracked && source.bound);
+ 	const auto aligned_offset = Common::AlignDown(offset, alignment);
+ 	const auto adjustment     = offset - aligned_offset;
+ 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+@@ -1316,11 +1330,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		uint32_t   buffer_offset = 0;
+ 		const auto& source       = prepared.buffer_sources[index];
+ 		OverlapNoteBuffer(source.address, source.size, resource.written);
+-		// (A bound of a buffer written by address is bound like every other small written range: marked whole, at
+-		// once. As a tracked binding its pages would only count as GPU-written after the next bitmap scan, and
+-		// the walker's check of a page - the tracker's bit - sent the next shader's loads to stale guest memory:
+-		// garbage V#, GPU hang, title 2026-12-23.)
+-		const bool tracked = resource.written && resource.track_writes &&
++		// (A bound of a buffer written by address is bound like every other small written range, marked whole at
++		// once - or, with BoundTrackOn, as a tracked binding whose stores record their pages.)
++		const bool bound_tracked = source.bound && resource.by_address && resource.written && BoundTrackOn();
++		const bool tracked = resource.written && (resource.track_writes || bound_tracked) &&
+ 		                     track != ShaderRecompiler::IR::PushData::NoStart &&
+ 		                     m_context.GetBufferCache().WriteTrackAddress() != 0u &&
+ 		                     m_context.GetBufferCache().WriteTrackActive(source.address, source.size);
+@@ -1344,7 +1357,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 				const char* value = std::getenv("KYTY_WINDOW_NOCLAMP");
+ 				return value != nullptr && value[0] == '1';
+ 			}();
+-			const auto slot = source.bound && !noclamp ? source.address | ((source.size >> 12u) << 40u) : uint64_t {0};
++			// (bit 63: the bound is a tracked binding, the shader records the pages its stores write)
++			const auto slot = source.bound && !noclamp
++			                      ? source.address | ((source.size >> 12u) << 40u) | (tracked ? uint64_t {1} << 63u : 0u)
++			                      : uint64_t {0};
+ 			prepared.shader_data[track + 2u + 2u * index] = static_cast<uint32_t>(slot);
+ 			prepared.shader_data[track + 3u + 2u * index] = static_cast<uint32_t>(slot >> 32u);
+ 		}
+diff --git a/src/graphics/host_gpu/shaders/gpu_bound_collect.comp b/src/graphics/host_gpu/shaders/gpu_bound_collect.comp
+new file mode 100644
+index 00000000..15019943
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_bound_collect.comp
+@@ -0,0 +1,60 @@
++#version 460
++// By-address bounds bound as tracked bindings: for each listed guest page, when its write-tracking bit is set,
++// takes a staging slot, copies the 4 KiB page there, tells the slot (+ 1) and clears the bit - so a set bit means
++// "written since the last label" and the page's bytes reach guest memory without a fault. A page without its bit,
++// or one for which no staging slot is left, is told as 0 (and a bit without a slot stays set: the write-tracking
++// scan that follows protects that page). One workgroup per listed page.
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
++	uint word[];
++};
++struct Entry {
++	uint source_low, source_high; // device address of the page in its GPU buffer
++	uint page;                    // guest page index (address >> 12)
++	uint force;                   // not 0: copied whatever its bit says (a writer that records no pages wrote it)
++};
++// (entry[0] is the header: source_low counts the written pages, which each ask for a staging slot; the pages follow.)
++layout(buffer_reference, std430, buffer_reference_align = 16) buffer Entries {
++	Entry entry[];
++};
++
++layout(push_constant, std430) uniform Parameters {
++	Words   bitmap;   // the whole write-tracking bitmap
++	Entries entries;  // header + count entries
++	Words   staging;  // capacity pages of 1024 words
++	Words   flags;    // one per entry: staging slot + 1, or 0
++	uint    count;
++	uint    capacity;
++	uint    pad0, pad1;
++} p;
++
++shared uint s_slot;
++
++void main() {
++	const uint index = gl_WorkGroupID.x;
++	if (index >= p.count) return;
++	const Entry entry = p.entries.entry[index + 1u];
++	const uint  word  = entry.page >> 5u;
++	const uint  bit   = 1u << (entry.page & 31u);
++	if (gl_LocalInvocationIndex == 0u) {
++		uint slot = 0xffffffffu;
++		if ((p.bitmap.word[word] & bit) != 0u || entry.force != 0u) {
++			slot = atomicAdd(p.entries.entry[0].source_low, 1u);
++			if (slot >= p.capacity) slot = 0xffffffffu;
++		}
++		s_slot              = slot;
++		p.flags.word[index] = slot + 1u;
++	}
++	barrier();
++	const uint slot = s_slot;
++	if (slot == 0xffffffffu) return;
++	Words source = Words(uvec2(entry.source_low, entry.source_high));
++	for (uint i = gl_LocalInvocationIndex; i < 1024u; i += 64u) {
++		p.staging.word[slot * 1024u + i] = source.word[i];
++	}
++	if (gl_LocalInvocationIndex == 0u) atomicAnd(p.bitmap.word[word], ~bit);
++}
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 8a57e487..953cab76 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -679,6 +679,9 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem)
+ // An atomic on a buffer the shader accesses by address (IR::MemoryInfo::window): {the access is in the V#'s bounds
+ // and in the bound the host gave, the DWORD's guest address}.
+ std::pair<uint32_t, uint32_t> IndirectAtomicTarget(ValueEmitContext& ctx, const IR::Inst& inst);
++// Whether the host tracks this buffer's bound by the write bitmap (bit 63 of its bound slot): a Bool id, 0 if the
++// buffer has no slot.
++uint32_t WindowRecordFlag(ValueEmitContext& ctx, const IR::Inst& inst);
+ 
+ template <typename Fn>
+ uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
+@@ -695,6 +698,8 @@ uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
+ 				return EmitValueOrZeroIfCondition(state, present, [&]() {
+ 					const auto pointer = state.builder.AllocateId();
+ 					state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
++					// (a bound the host tracks by the bitmap: the page is recorded)
++					if (const auto record = WindowRecordFlag(ctx, inst); record != 0u) RecordAddressWrite(state, address, record);
+ 					return operation(pointer);
+ 				});
+ 			});
+@@ -1054,7 +1059,10 @@ uint32_t WindowClamp(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t addre
+ 	if (track == IR::PushData::NoStart || metadata.descriptor_index == UINT32_MAX) return in_bounds;
+ 	const auto slot  = PackU64(state, EmitShaderDataDwordLoad(state, track + 2u + 2u * metadata.descriptor_index),
+ 	                           EmitShaderDataDwordLoad(state, track + 3u + 2u * metadata.descriptor_index));
+-	const auto pages = Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u));
++	// (bit 63 is the host's "record the pages written" flag: WindowRecordFlag)
++	const auto pages = Binary(state, spv::OpBitwiseAnd, TypeU64(state),
++	                          Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u)),
++	                          ConstantU64(state, (uint64_t {1} << 23u) - 1u));
+ 	const auto first = Binary(state, spv::OpBitwiseAnd, TypeU64(state), slot, ConstantU64(state, (uint64_t {1} << 40u) - 1u));
+ 	const auto end   = Binary(state, spv::OpIAdd, TypeU64(state), first,
+ 	                          Binary(state, spv::OpShiftLeftLogical, TypeU64(state), pages, ConstantU64(state, 12u)));
+@@ -1079,6 +1087,16 @@ uint32_t WindowClamp(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t addre
+ 	return Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds, allowed);
+ }
+ 
++uint32_t WindowRecordFlag(ValueEmitContext& ctx, const IR::Inst& inst) {
++	auto&       state    = ctx.state;
++	const auto  track    = state.program.bindings.write_track_dword;
++	const auto& metadata = state.program.info.buffers.at(ctx.Memory(inst).resource);
++	if (track == IR::PushData::NoStart || metadata.descriptor_index == UINT32_MAX) return 0u;
++	const auto high = EmitShaderDataDwordLoad(state, track + 3u + 2u * metadata.descriptor_index);
++	return Binary(state, spv::OpINotEqual, TypeBool(state),
++	              Binary(state, spv::OpBitwiseAnd, TypeU32(state), high, ConstantU32(state, 1u << 31u)), ConstantU32(state, 0u));
++}
++
+ std::pair<uint32_t, uint32_t> IndirectAtomicTarget(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	auto&      state        = ctx.state;
+ 	const auto buffer       = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst));
+@@ -1909,11 +1927,15 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
+ 		const auto  track    = state.program.bindings.write_track_dword;
+ 		const auto& metadata = state.program.info.buffers.at(ctx.Memory(inst).resource);
+ 		const bool  bounded  = track != IR::PushData::NoStart && metadata.descriptor_index != UINT32_MAX;
+-		uint32_t    first = 0, end = 0, unbounded = 0;
++		uint32_t    first = 0, end = 0, unbounded = 0, record = 0;
+ 		if (bounded) {
+ 			const auto slot  = PackU64(state, EmitShaderDataDwordLoad(state, track + 2u + 2u * metadata.descriptor_index),
+ 			                           EmitShaderDataDwordLoad(state, track + 3u + 2u * metadata.descriptor_index));
+-			const auto pages = Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u));
++			// (bit 63: the host tracks the bound by the write bitmap, the stores record their pages)
++			const auto pages = Binary(state, spv::OpBitwiseAnd, TypeU64(state),
++			                          Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u)),
++			                          ConstantU64(state, (uint64_t {1} << 23u) - 1u));
++			record = WindowRecordFlag(ctx, inst);
+ 			first     = Binary(state, spv::OpBitwiseAnd, TypeU64(state), slot, ConstantU64(state, (uint64_t {1} << 40u) - 1u));
+ 			end       = Binary(state, spv::OpIAdd, TypeU64(state), first,
+ 			                   Binary(state, spv::OpShiftLeftLogical, TypeU64(state), pages, ConstantU64(state, 12u)));
+@@ -1960,10 +1982,10 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
+ 					state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
+ 					constexpr uint32_t alignment = sizeof(uint32_t);
+ 					state.builder.AddFunction(spv::OpStore, pointer, data, spv::MemoryAccessAlignedMask, alignment);
+-					// The host may bind an older, smaller range for this buffer (a load that forms its V# did
+-					// not wait): the store itself says which page it wrote (first and last dword of the store).
+-					// (No write-tracking bit: the host marks the buffer's range, or its bound, whole. RecordAddressWrite
+-					// is for a binding the host makes a tracked one.)
++					// A bound the host tracks by the write bitmap (its flag in the slot): the store says which page it
++					// wrote - the first and the last dword of the store. Without the flag the host marks the buffer's
++					// range, or its bound, whole.
++					if (record != 0u && (component == 0u || component + 1u == components)) RecordAddressWrite(state, address, record);
+ 				});
+ 			});
+ 		}

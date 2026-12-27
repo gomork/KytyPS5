@@ -1,0 +1,235 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4e3580b0..5d673146 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -462,6 +462,14 @@ struct DiagReadback {
+ 	uint64_t batches = 0, recorded_bytes = 0, published_bytes = 0, skipped_newer = 0, released_pages = 0;
+ } g_diag_readback;
+ 
++// [diag] ReadHot: loads answered from the mirror (of them: tracked pages the GPU did not write, answered by guest
++// memory), batches of copies and the dwords in them, waits, and loads left to a download by reason.
++struct DiagHot {
++	uint64_t done = 0, unwritten = 0, batches = 0, copies = 0, waits = 0, unstamped = 0, no_buffer = 0, mixed = 0;
++	uint64_t unreadable = 0;
++	double   wait_ms = 0;
++} g_diag_hot;
++
+ struct DiagWriteTrack {
+ 	uint64_t filtered_pages = 0, kept_pages = 0, windows = 0, skipped_windows = 0, not_settled = 0;
+ 	uint64_t waits_done = 0; // newest tracked writer already finished
+@@ -1641,6 +1649,152 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 	}
+ }
+ 
++static bool HotReadsOn() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_HOT_READS");
++		return value != nullptr && value[0] == '1';
++	}();
++	static int64_t checked = 0;
++	static bool    on      = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = std::filesystem::exists("C:/Dev/kyty_hotreads_on");
++	}
++	return enabled || on;
++}
++
++bool BufferCache::ReadHot(uint64_t vaddr, uint64_t size) {
++	constexpr uint32_t HotCapacity = 16384; // dwords; 8 bytes of the mirror each
++	if (size != sizeof(uint32_t) || (vaddr & 3u) != 0u || !HotReadsOn()) return false;
++	if (!m_gpu_modified_ranges.Intersects(vaddr, size)) return false;
++	const auto end = vaddr + size;
++	// A write whose dispatch is still being prepared has neither tick nor sequence yet.
++	const auto unstamped = [&](uint64_t address) {
++		const auto page = address >> 12u;
++		return std::ranges::any_of(m_unstamped_writes, [&](const auto& write) {
++			return (write.first >> 12u) <= page && page <= ((write.first + write.second - 1u) >> 12u);
++		});
++	};
++	if (unstamped(vaddr)) {
++		g_diag_hot.unstamped++;
++		return false;
++	}
++	if (m_hot_mirror == nullptr) {
++		m_hot_mirror = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
++		                                        vk::BufferUsageFlagBits::eTransferDst, uint64_t {HotCapacity} * 8u);
++	}
++	// Addresses nothing asked for in a long while (objects that are gone) are forgotten together.
++	if (m_hot_reads.size() >= HotCapacity || std::chrono::steady_clock::now() - m_hot_reads_epoch > std::chrono::seconds(60)) {
++		m_hot_reads.clear();
++		m_hot_reads_epoch = std::chrono::steady_clock::now();
++	}
++	auto found = m_hot_reads.find(vaddr);
++	if (found == m_hot_reads.end()) found = m_hot_reads.emplace(vaddr, HotRead {static_cast<uint32_t>(m_hot_reads.size())}).first;
++	// (Sequences are per 4 KB page and per large mark: a copy older than the newest write of its page is redone.)
++	const auto fresh = [&](uint64_t address, const HotRead& hot) {
++		return hot.tick != 0u && hot.seq >= NewestWriteSeq(address, address + sizeof(uint32_t)) && hot.seq >= m_seq_floor;
++	};
++	if (!fresh(vaddr, found->second)) {
++		// One batch: every remembered dword that is GPU-written and has no copy newer than its writes.
++		std::map<vk::Buffer, std::vector<vk::BufferCopy>> copies;
++		const auto tick = m_scheduler.CurrentTick();
++		uint64_t   count = 0;
++		for (auto& [address, hot]: m_hot_reads) {
++			if (!m_gpu_modified_ranges.Intersects(address, sizeof(uint32_t)) || fresh(address, hot) || unstamped(address)) continue;
++			const auto id = FindBuffer(address, sizeof(uint32_t));
++			if (IsBufferInvalid(id)) continue;
++			auto& buffer = m_slot_buffers[id];
++			if (buffer.shared || buffer.sparse || !buffer.IsInBounds(address, sizeof(uint32_t))) continue;
++			copies[buffer.Handle()].emplace_back(buffer.Offset(address), uint64_t {hot.slot} * 8u, sizeof(uint32_t));
++			hot.tick = tick;
++			hot.seq  = m_write_seq;
++			++count;
++		}
++		if (found->second.tick != tick || found->second.seq != m_write_seq) {
++			// (Its buffer is shared, sparse or gone: the download's business.)
++			g_diag_hot.no_buffer++;
++			return false;
++		}
++		const CommandBufferPlainScope overlap_scope; // copies of known ranges
++		const DiagGpuScope            gpu_scope(m_scheduler, "hot read copies");
++		auto& command = m_scheduler.Current();
++		command.EndRendering();
++		const auto        native = command.Handle();
++		vk::MemoryBarrier before {};
++		before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++		before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
++		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before,
++		                       0, nullptr, 0, nullptr);
++		for (const auto& [source, regions]: copies)
++			native.copyBuffer(source, m_hot_mirror->Handle(), static_cast<uint32_t>(regions.size()), regions.data());
++		vk::MemoryBarrier after {};
++		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
++		after.dstAccessMask = vk::AccessFlagBits::eHostRead;
++		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &after, 0,
++		                       nullptr, 0, nullptr);
++		g_diag_hot.batches++;
++		g_diag_hot.copies += count;
++	}
++	const auto hot = found->second; // (the wait may run commands: the map is not touched by them, the copy is ours)
++	if (!m_scheduler.IsFree(hot.tick)) {
++		const auto start = std::chrono::steady_clock::now();
++		DiagSetWaitKind(g_diag_download_site);
++		m_scheduler.Wait(hot.tick);
++		DiagSetWaitKind(nullptr);
++		g_diag_hot.waits++;
++		g_diag_hot.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++	}
++	// Tracked bytes (a bound wider than what the shader writes): only a page whose bit the shader set was written;
++	// guest memory holds the others as they are (DownloadBufferMemory skips them the same way). Every writer of
++	// the page stamped so far has finished: the copy was recorded behind them.
++	const auto page    = vaddr >> 12u;
++	bool       written = true;
++	if (m_tracked_ranges.Intersects(vaddr, size) && m_write_track != nullptr && !WriteTrackOff() &&
++	    end <= ShaderRecompiler::WriteTrackCoverage) {
++		uint32_t   word   = 0;
++		const auto offset = page >> 5u << 2u;
++		m_write_track->Invalidate(offset, sizeof(word));
++		std::memcpy(&word, m_write_track->Mapped().data() + offset, sizeof(word));
++		written = (word >> (page & 31u) & 1u) != 0u || (!m_force_download.empty() && m_force_download.contains(page));
++	}
++	// Bytes the GPU wrote are settled as far as they were read; a tracked page it did not write is settled whole
++	// (its other loads need not come here), within the tracked ranges only.
++	std::vector<std::pair<uint64_t, uint64_t>> settled;
++	if (written) {
++		uint32_t value = 0;
++		m_hot_mirror->Invalidate(uint64_t {hot.slot} * 8u, sizeof(value));
++		std::memcpy(&value, m_hot_mirror->Mapped().data() + uint64_t {hot.slot} * 8u, sizeof(value));
++		if (!Libs::LibKernel::Memory::TryWriteBacking(vaddr, &value, sizeof(value))) {
++			g_diag_hot.unreadable++;
++			return false;
++		}
++		settled.emplace_back(vaddr, end);
++	} else {
++		m_tracked_ranges.ForEachInRange(page << 12u, 4096u, [&](uint64_t begin, uint64_t stop) { settled.emplace_back(begin, stop); });
++		g_diag_hot.unwritten++;
++	}
++	for (const auto& [begin, stop]: settled) {
++		DiagEventNote('S', begin, stop, m_scheduler.CurrentTick(), 7u);
++		m_gpu_modified_ranges.Subtract(begin, stop - begin);
++		ForgetKnownDwords(begin, stop - begin);
++		m_tracked_ranges.Subtract(begin, stop - begin);
++		ForgetColorMetadataChecks(begin, stop - begin);
++	}
++	// (A load that also has untracked GPU-written bytes on an unwritten tracked page: the download brings those.)
++	if (!written && m_gpu_modified_ranges.Intersects(vaddr, size)) {
++		g_diag_hot.mixed++;
++		return false;
++	}
++	// A tracker page is clean once none of its bytes are GPU-written any more (as PublishReadback).
++	if (const auto address = vaddr >> CACHING_PAGEBITS << CACHING_PAGEBITS;
++	    !m_gpu_modified_ranges.Intersects(address, CACHING_PAGESIZE) && m_memory_tracker.IsRegionGpuModified(address, CACHING_PAGESIZE)) {
++		DiagNoteUnmark(address, CACHING_PAGESIZE, 5u, m_scheduler.CurrentTick());
++		m_memory_tracker.UnmarkRegionAsGpuModified(address, CACHING_PAGESIZE);
++	}
++	g_diag_hot.done++;
++	return true;
++}
++
+ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
+ 	m_unstamped_writes.emplace_back(vaddr, size);
+ 	if (m_unstamped_writes.size() > (1u << 16u)) {
+@@ -2281,6 +2435,17 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			             (unsigned long long)r.batches, r.recorded_bytes / 1048576.0, r.published_bytes / 1048576.0,
+ 			             (unsigned long long)r.skipped_newer, (unsigned long long)r.released_pages);
+ 			r = {};
++			{
++				auto& x = g_diag_hot;
++				std::fprintf(stderr, "[diag] hot reads 2s: %llu walker loads answered from the mirror (%llu tracked and not written); "
++				             "%llu batches of %llu dword copies, %llu waits %.1f ms, %llu addresses remembered; left to a "
++				             "download: %llu not stamped, %llu no buffer, %llu mixed, %llu unreadable\n",
++				             (unsigned long long)x.done, (unsigned long long)x.unwritten, (unsigned long long)x.batches,
++				             (unsigned long long)x.copies, (unsigned long long)x.waits, x.wait_ms,
++				             (unsigned long long)m_hot_reads.size(), (unsigned long long)x.unstamped,
++				             (unsigned long long)x.no_buffer, (unsigned long long)x.mixed, (unsigned long long)x.unreadable);
++				x = {};
++			}
+ 			auto& c = g_diag_collect;
+ 			std::fprintf(stderr, "[diag] tracked collect 2s: hot %llu pages (+%llu marked, %llu expired, %llu over limit); "
+ 			             "%llu collects of %llu hot entries, %llu pages published, %llu skipped dirty, %llu without slot; "
+@@ -2628,6 +2793,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+ 			}
+ 		} fault_command {remote, walker_read};
+ 		DownloadTrackedNow(vaddr, size); // hot pages only
++		// A walker's load of one dword: from the mirror of the dwords such loads waited for (ReadHot).
++		if (walker_read && ReadHot(vaddr, size)) return;
+ 		if (is_write && !IsRegionRegistered(vaddr, size)) {
+ 			return;
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index a66a2c7b..c94f7942 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -99,6 +99,15 @@ public:
+ 	[[nodiscard]] static bool HonestLabelsEnabled(); // KYTY_HONEST_LABELS (on unless 0)
+ 	[[nodiscard]] uint64_t    RecordReadback();
+ 	void                      PublishReadback(uint64_t batch);
++	// Hot reads (opt-in: file C:/Dev/kyty_hotreads_on, polled, or KYTY_HOT_READS=1). A walker's load of a GPU-written
++	// dword downloads the 512 KB window around it: a copy, its submission and a wait PER LOAD, although the GPU has
++	// nearly always finished the writers (Wolverine's per-object chain reads one header dword per object:
++	// 0x0f28200e45df66db, ~28 round trips a frame = 15-17% of the execution thread on 2026-12-24). Here the
++	// addresses such loads waited for are remembered, and the first one that needs the GPU copies the dwords of
++	// ALL remembered addresses that were written since their last copy into a small mirror buffer, with one
++	// submission and one wait; the loads that follow read theirs from the mirror. Exact: the bytes a download
++	// would bring (same page rule for tracked ranges), only together. False: not done - the caller downloads.
++	[[nodiscard]] bool        ReadHot(uint64_t vaddr, uint64_t size);
+ 	// Phase 3b: a read fault on tracked GPU-written memory makes the faulting pages "hot": tracked
+ 	// bindings leave hot pages readable (write-protected only), and at each label a compute pass
+ 	// copies the hot pages their shaders wrote (bitmap) to staging, published at completion. Hot
+@@ -265,6 +274,15 @@ private:
+ 	std::vector<std::pair<uint64_t, uint64_t>>        m_readback_pending;   // stamped, since the last label
+ 	std::unordered_map<uint64_t, ReadbackBatch>       m_readback_batches;
+ 	std::unique_ptr<Buffer>                           m_readback_staging;
++	// ReadHot: address of a dword a walker load waited for -> its slot in the mirror and the copy it holds.
++	struct HotRead {
++		uint32_t slot = 0;
++		uint64_t tick = 0; // of the command buffer that holds the newest copy (0: never copied)
++		uint64_t seq  = 0; // write sequence at that copy: it holds every write stamped up to it
++	};
++	std::unordered_map<uint64_t, HotRead>             m_hot_reads;
++	std::unique_ptr<Buffer>                           m_hot_mirror;
++	std::chrono::steady_clock::time_point             m_hot_reads_epoch = std::chrono::steady_clock::now();
+ 	uint64_t                                          m_readback_head = 0, m_readback_tail = 0; // ring positions
+ 	uint64_t                                          m_readback_next = 0;
+ 	uint64_t                                          m_write_seq     = 0;

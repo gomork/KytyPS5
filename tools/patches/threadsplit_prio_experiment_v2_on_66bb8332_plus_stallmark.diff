@@ -1,0 +1,53 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index c3eabe6a..b4b211ea 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -176,13 +176,29 @@ void GuestGpu::PauseAcquire() {
+ 	g_diag_pause_ns.fetch_add(ns, std::memory_order_relaxed);
+ }
+ 
+-// (An experiment that had the compute queues' thread give the renderer to the graphics thread between
+-// any two of its packets halved the graphics thread's blocked time, but with both command buffers open
+-// most of the time it ended once in a GPU hang and once in a device loss, 2026-12-22: the order between
+-// the two recorders is not safe enough for that yet. Removed; kyty_tools/patches has the diff.)
++namespace {
++// Experiment (run-time switch: file C:/Dev/kyty_threadsplit_prio): the graphics queue's thread decides the
++// frame rate, so the compute queues' thread gives the renderer to it between any two of its packets as
++// soon as it waits; the graphics thread keeps the renderer through its submission. Both command
++// buffers then hold work most of the time: the order between them rests on the conflict rules alone.
++bool GiveWayOn() {
++	static int64_t checked = 0; // read and written under the turn lock
++	static bool    on      = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_prio");
++	}
++	return on;
++}
++} // namespace
++
+ void GuestGpu::YieldTurn() {
+ 	if (!m_split || !m_turn.HasWaiter()) return;
+-	if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) return;
++	if (GiveWayOn()) {
++		if (g_gpu_thread_role != 1u) return;
++	} else if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) {
++		return;
++	}
+ 	const auto handed = std::chrono::steady_clock::now();
+ 	m_turn.Unlock();
+ 	m_turn.Lock();
+@@ -924,10 +940,11 @@ void GuestGpu::ThreadRun(void* data) {
+ 				if (gpu->m_split && same >= 2u && same <= 4u) {
+ 					static const char* names[] = {"running", "waiting for the renderer", "handed over, waiting for the GPU",
+ 					                              "handed over, waiting for operations", "handed over, publishing",
+-					                              "holding the renderer, waiting for the other thread's download window"};
++					                              "holding the renderer, waiting for the other thread's download window",
++					                              "holding the renderer, waiting for operations"};
+ 					std::fprintf(stderr, "[stall] no tick for %u s. graphics thread: %s; compute thread: %s; turn lock: ticket %llu "
+ 					             "served, %llu given\n",
+-					             same * 5u, names[std::min(SplitMarked(0), 5u)], names[std::min(SplitMarked(1), 5u)],
++					             same * 5u, names[std::min(SplitMarked(0), 6u)], names[std::min(SplitMarked(1), 6u)],
+ 					             static_cast<unsigned long long>(gpu->m_turn.DiagServing()),
+ 					             static_cast<unsigned long long>(gpu->m_turn.DiagNext()));
+ 					gpu->m_renderer.GetCommandScheduler().DiagStallState();

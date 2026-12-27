@@ -1,0 +1,148 @@
+diff --git a/src/graphics/guest_gpu/command_processor/gpuOperation.h b/src/graphics/guest_gpu/command_processor/gpuOperation.h
+index 01548c2a..f63fa691 100644
+--- a/src/graphics/guest_gpu/command_processor/gpuOperation.h
++++ b/src/graphics/guest_gpu/command_processor/gpuOperation.h
+@@ -104,6 +104,10 @@ struct GpuOperation {
+ 	// one starts (0: none); a host command comes after every operation emitted before it.
+ 	uint64_t after   = 0;
+ 	bool     barrier = false;
++	// Two execution lanes, free order: the first operation its queue emitted after a guest synchronisation with the
++	// other queue (`after` names a newer operation than before). What it and its successors record must reach the
++	// GPU after the other lane's work up to `after` - see GuestGpu::ExecutionLane.
++	bool sync_point = false;
+ 	// [diag] KYTY_DIAG_IDLE=1: when the guest enqueued the operation's submission (0: a submission taken up again
+ 	// after it waited for guest memory), when the command processor took it, and when it emitted the operation.
+ 	uint64_t diag_enqueue_ns = 0, diag_pick_ns = 0, diag_emit_ns = 0;
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index eae6430b..7428555b 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -1124,6 +1124,8 @@ T ReadLabel(const T* addr) {
+ template <typename T>
+ T CommandProcessor::ReadDecision(const T* addr) {
+ 	if (m_pipeline != nullptr) {
++		// (Two lanes: what the queue emits next was decided on this memory - see GpuOperation::sync_point.)
++		m_pipeline->NoteDecision(IsAsyncComputeQueue() ? 1u : 0u);
+ 		T value {};
+ 		if (m_pipeline->PendingWriteValue(reinterpret_cast<uint64_t>(addr), &value, sizeof(T), IsAsyncComputeQueue() ? 1u : 0u)) {
+ 			return value;
+@@ -3034,6 +3036,8 @@ static bool Exec2Free() {
+ 	return on;
+ }
+ static std::atomic<uint64_t> g_diag_exec2_free_ops {0}, g_diag_exec2_synced {0};
++// [diag] "sync points 2s": by what CommandScheduler::DiagOpenWork said when the sync point reached its lane.
++static std::array<std::atomic<uint64_t>, 4> g_diag_sync_points {};
+ 
+ uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
+ 	const auto sequence = ++m_emitted;
+@@ -3042,10 +3046,16 @@ uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
+ 		const uint32_t lane = operation.processor == m_gfx_cp.get() ? 0u : 1u;
+ 		if (operation.barrier || !Exec2Free()) {
+ 			operation.after = m_last_emitted[1u - lane];
++			// (A host command acts on everything emitted before it.)
++			operation.sync_point = operation.barrier;
+ 		} else {
+ 			operation.after = m_sync_after[lane];
++			// The first operation after a guest synchronisation with the other queue.
++			operation.sync_point = m_sync_after[lane] != m_sync_emitted[lane] || m_sync_decided[lane];
++			m_sync_emitted[lane] = m_sync_after[lane];
+ 			g_diag_exec2_free_ops.fetch_add(1, std::memory_order_relaxed);
+ 		}
++		m_sync_decided[lane] = false;
+ 		m_last_emitted[lane] = sequence;
+ 	}
+ 	if (DiagIdleOn()) {
+@@ -3669,6 +3679,16 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
+ 			             "operation of the other lane by a guest synchronisation\n",
+ 			             static_cast<unsigned long long>(g_diag_exec2_free_ops.exchange(0)),
+ 			             static_cast<unsigned long long>(g_diag_exec2_synced.exchange(0)));
++			{
++				uint64_t at[4];
++				for (uint32_t i = 0; i < 4u; ++i) at[i] = g_diag_sync_points[i].exchange(0);
++				std::fprintf(stderr,
++				             "[diag] sync points 2s: %llu operations that follow a guest synchronisation with the other queue (or are "
++				             "host commands) reached a lane; the other lane's command buffer still held unsubmitted work at %llu "
++				             "of them (at %llu of those this lane's buffer held work too)\n",
++				             static_cast<unsigned long long>(at[0] + at[1] + at[2] + at[3]),
++				             static_cast<unsigned long long>(at[1] + at[3]), static_cast<unsigned long long>(at[3]));
++			}
+ 		}
+ 		diag_ops = diag_turns = diag_hold_ns = diag_wait_ns = diag_waits = diag_command_turns = diag_ahead = diag_yields = 0;
+ 		diag_lock_ns = diag_empty_ns = 0;
+@@ -3733,6 +3753,16 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
+ 			if (const auto older = m_lane_next[other].load(std::memory_order_relaxed); older != 0u && older < next->sequence) {
+ 				++diag_ahead;
+ 			}
++			if (next->sync_point && m_exec_streams) {
++				// A guest synchronisation of the two queues: what this lane records from here on comes after the other
++				// lane's work up to `after` - which that lane has executed (the wait above), but which may still sit in
++				// its command buffer. In the "first" policy the tick order sends that buffer ahead. Ordered by conflict
++				// nothing did (shader accesses of the two queues do not conflict; that is left to the game's waits, and
++				// this IS the game's wait): the buffer is submitted now.
++				auto& scheduler = m_renderer.GetCommandScheduler();
++				g_diag_sync_points[scheduler.DiagOpenWork() & 3u].fetch_add(1, std::memory_order_relaxed);
++				if (scheduler.OverlapPolicy()) scheduler.Conflict("a guest synchronisation");
++			}
+ 			auto operation = operations.TryPop();
+ 			const bool     trace_op    = TraceOn();
+ 			const uint64_t trace_begin = trace_op ? TraceNs() : 0;
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index cd41119a..07db4a6a 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -247,6 +247,12 @@ private:
+ 	// The lane that executes holds the renderer (m_turn); commands from other threads run on whichever lane holds
+ 	// it, in their order. Nothing runs side by side yet.
+ 	void ExecutionLane(uint32_t lane);
++
++public:
++	// Command processor thread: a wait or condition of the lane's queue was decided on guest memory.
++	void NoteDecision(uint32_t lane) noexcept { m_sync_decided[lane & 1u] = true; }
++
++private:
+ 	// A lane that handed the renderer over inside an operation (PauseRelease) wants it back: the lane that holds it
+ 	// lets it in after its current operation.
+ 	std::atomic<uint32_t> m_pause_back {0};
+@@ -271,6 +277,11 @@ private:
+ 	// lane a guest synchronisation of its queues named.
+ 	std::array<uint64_t, 2> m_last_emitted {};
+ 	std::array<uint64_t, 2> m_sync_after {};
++	std::array<uint64_t, 2> m_sync_emitted {}; // the m_sync_after the lane's last emitted operation carried
++	// A wait or condition of the queue read guest memory (CommandProcessor::ReadDecision): its next operation is a
++	// sync point whoever wrote that memory - a label of the other queue that executed already is read from the
++	// queued labels (ReadLabel) and leaves no trace in m_sync_after.
++	std::array<bool, 2> m_sync_decided {};
+ 	std::jthread                    m_executor1;
+ 	std::jthread                              m_resolver;
+ 	std::jthread    m_thread;
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index 9d8f5ab5..90ea5919 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -2010,6 +2010,13 @@ void CommandScheduler::Bump() {
+ 	g_diag_bumps++;
+ }
+ 
++uint32_t CommandScheduler::DiagOpenWork() const noexcept {
++	if (!m_reserve || !g_is_gpu_thread) return 0u;
++	const auto& mine   = Cmd();
++	const auto& theirs = OnStream1() ? m_command : m_command1;
++	return (!theirs.IsInvalid() && theirs.Recorded() ? 1u : 0u) | (!mine.IsInvalid() && mine.Recorded() ? 2u : 0u);
++}
++
+ void CommandScheduler::Conflict(const char* why) {
+ 	if (!m_reserve || !g_is_gpu_thread) return;
+ 	const auto me = Recorder(), other = 1u - me;
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.h b/src/graphics/host_gpu/renderer/commandScheduler.h
+index 8dd4c93c..0b2f524b 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.h
++++ b/src/graphics/host_gpu/renderer/commandScheduler.h
+@@ -144,6 +144,8 @@ public:
+ 	[[nodiscard]] bool     OverlapPolicy();
+ 	[[nodiscard]] uint64_t OtherOpenFirst() const noexcept { return m_first[1u - Recorder()]; }
+ 	void                   Conflict(const char* why);
++	// [diag] Bit 0: the other recorder's command buffer holds recorded work that is not submitted; bit 1: the caller's.
++	[[nodiscard]] uint32_t DiagOpenWork() const noexcept;
+ 	void                   NoteSideBySide();
+ 	void                           CheckActive() const;
+ 	CommandBuffer&                 Current();

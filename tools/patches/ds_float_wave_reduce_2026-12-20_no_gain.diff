@@ -1,0 +1,124 @@
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index f74af53d..9b369908 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -527,6 +527,13 @@ void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+ uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
+                                     bool max_value);
+ 
++// DS float min/max by the lanes of one subgroup at one address: the value one lane applies for all.
++struct DsFloatWaveReduce {
++	uint32_t source  = 0; // what this lane applies: the subgroup's extreme value, or its own
++	uint32_t perform = 0; // whether this lane applies it (bool)
++};
++DsFloatWaveReduce EmitDsFloatAtomicWaveReduce(EmitterState& state, uint32_t pointer, uint32_t index, uint32_t source,
++                                              bool max_value);
+ uint32_t EmitDsFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
+                                       bool max_value);
+ 
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 985634d1..08771e22 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -1636,6 +1636,33 @@ uint32_t EmitBufferFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
+ void EmitSharedFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	const auto& mem       = ctx.Memory(inst);
+ 	const bool  max_value = inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMax32;
++	// The lanes of a subgroup agree on the extreme value and one applies it (EmitDsFloatAtomicWaveReduce).
++	// KYTY_DS_FLOAT_REDUCE=0 keeps the loop per lane (the shader differs, so A/B is across boots).
++	static const bool reduce = [] {
++		const char* value = std::getenv("KYTY_DS_FLOAT_REDUCE");
++		return value == nullptr || value[0] != '0';
++	}();
++	if (reduce && mem.kind == IR::ResourceKind::Lds && ctx.state.lds_storage_class == spv::StorageClassWorkgroup) {
++		auto&      state  = ctx.state;
++		const auto source = ctx.Arg(inst, inst.NumArgs() - 2);
++		EmitValueOrZeroIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
++			const auto index = Binary(state, spv::OpBitwiseAnd, TypeU32(state), DwordIndex(ctx, inst, mem),
++			                          ConstantU32(state, 0x3fffu));
++			const auto resource = PrepareMemoryResourceAccess(state, mem);
++			return EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, resource, index), [&]() {
++				RecordTrackedWrite(state, resource, index);
++				const auto pointer = EmitMemoryElementPointer(state, resource, index);
++				const auto plan    = EmitDsFloatAtomicWaveReduce(state, pointer, index, source, max_value);
++				EmitIfCondition(state, plan.perform, [&] {
++					AtomicUpdate(state, pointer, mem.kind, [&](uint32_t old) {
++						return EmitDsFloatAtomicReplacement(state, old, plan.source, max_value);
++					});
++				});
++				return ConstantU32(state, 0);
++			});
++		});
++		return;
++	}
+ 	EmitAtomicUpdate(ctx, inst, mem,
+ 	                 [max_value](EmitterState& state, uint32_t old, uint32_t value) {
+ 		                 return EmitDsFloatAtomicReplacement(state, old, value, max_value);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+index 11315d61..da6b0242 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+@@ -904,6 +904,63 @@ uint32_t EmitDsFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_
+ 	                          EmitOrU32(state, old, ConstantU32(state, 0x00400000u)), result);
+ }
+ 
++// DS_MIN_F32 / DS_MAX_F32 from many lanes on one LDS slot (a bounding box over a wave). GCN applies
++// the lanes in order within one instruction. Emulated lane by lane with a compare-exchange loop, every
++// lane that changes the slot makes all later lanes retry, each retry repeating the whole replacement
++// rule: Wolverine's 0xfb3ca6c727da6121 (one wave of 52 threads, six such updates, 3300 dispatches a
++// second) took 26 us per dispatch, ~15% of the GPU's time, where other small dispatches take 0.6-10 us.
++//
++// When every lane of the subgroup that reaches the instruction addresses the same slot and brings an
++// ordinary value, the lanes agree on the extreme value first and one elected lane applies it. That is
++// what applying them in order gives: the rule replaces the slot's value by a lane's whenever the lane's
++// orders before (min: or equal to) it, so after all lanes the slot holds the extreme of the lanes'
++// values if that beats the old value, and the old value otherwise; equal keys of ordinary values are
++// equal bits, so which lane's value it is does not matter. Left to the lane-by-lane loop: a NaN or a
++// denormal among the lanes' values (their ties and NaN rules depend on the order), and an old value
++// that is a signaling NaN (it is quieted by the first lane and replaced by the second).
++DsFloatWaveReduce EmitDsFloatAtomicWaveReduce(EmitterState& state, uint32_t pointer, uint32_t index, uint32_t source,
++                                              bool max_value) {
++	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
++	state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
++	state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
++	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
++	const auto same  = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpGroupNonUniformAllEqual, TypeBool(state), same, scope, index);
++	const auto classify_plain = [&](uint32_t bits, bool only_signaling) {
++		const auto abs = EmitAndConstant(state, bits, 0x7fffffffu);
++		const auto nan = EmitCompareU32Constant(state, spv::OpUGreaterThan, abs, 0x7f800000u);
++		if (only_signaling) {
++			return EmitLogicalAndBool(state, nan, EmitCompareU32Constant(state, spv::OpIEqual,
++			                                                             EmitAndConstant(state, bits, 0x00400000u), 0u));
++		}
++		const auto denormal = EmitLogicalAndBool(state, EmitCompareU32Constant(state, spv::OpULessThan, abs, 0x00800000u),
++		                                         EmitCompareU32Constant(state, spv::OpINotEqual, abs, 0u));
++		return EmitLogicalOrBool(state, nan, denormal);
++	};
++	const auto before = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), before, pointer, ConstantU32(state, spv::ScopeWorkgroup),
++	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
++	const auto plain = EmitLogicalNotBool(state, EmitLogicalOrBool(state, classify_plain(source, false),
++	                                                                classify_plain(before, true)));
++	const auto all_plain = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpGroupNonUniformAll, TypeBool(state), all_plain, scope, plain);
++	const auto fast     = EmitLogicalAndBool(state, same, all_plain);
++	const auto key      = FloatOrderKey(state, source);
++	const auto best_key = state.builder.AllocateId();
++	state.builder.AddFunction(max_value ? spv::OpGroupNonUniformUMax : spv::OpGroupNonUniformUMin, TypeU32(state), best_key,
++	                          scope, spv::GroupOperationReduce, key);
++	// Back from the order key to the bits (FloatOrderKey: negative -> ~bits, otherwise bits ^ sign).
++	const auto not_negative = EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, best_key, 0x80000000u), 0u);
++	const auto positive     = EmitBinaryU32(state, spv::OpBitwiseXor, best_key, ConstantU32(state, 0x80000000u));
++	const auto negative     = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpNot, TypeU32(state), negative, best_key);
++	const auto best  = EmitSelectValueU32(state, not_negative, positive, negative);
++	const auto elect = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpGroupNonUniformElect, TypeBool(state), elect, scope);
++	return {EmitSelectValueU32(state, fast, best, source),
++	        EmitLogicalOrBool(state, EmitLogicalNotBool(state, fast), elect)};
++}
++
+ uint32_t EmitDsSwizzleTargetLane(EmitterState& state, uint32_t subid, uint32_t control) {
+ 	if ((control & 0xc000u) == 0xc000u) {
+ 		const uint32_t mask         = control & 0x1fu;

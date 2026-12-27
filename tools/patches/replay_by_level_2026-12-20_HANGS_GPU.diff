@@ -1,0 +1,378 @@
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 6907ebf1..7faa400f 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1272,7 +1272,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const>
+ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+                                     vk::PipelineBindPoint              pipeline_bind_point,
+                                     const PipelineCache::Pipeline&     pipeline,
+-                                    std::span<PreparedBindings* const> prepared_bindings) {
++                                    std::span<PreparedBindings* const> prepared_bindings,
++                                    ComputeDeferred*                   capture) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	auto                           vk_buffer              = buffer.Handle();
+ 	size_t                         image_descriptor_count = 0;
+@@ -1430,6 +1431,35 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		}
+ 	}
+ 
++	if (capture != nullptr) {
++		// A held-back compute dispatch: what would be recorded here is kept for its replay.
++		capture->layout           = pipeline.pipeline_layout;
++		capture->push_stages      = pipeline.push_stages;
++		capture->has_push         = has_push_data;
++		capture->push_descriptors = pipeline.uses_push_descriptors;
++		if (has_push_data) capture->push = push_data;
++		if (!m_descriptor_writes.empty()) {
++			if (pipeline.uses_push_descriptors) {
++				for (const auto& write: m_descriptor_writes) {
++					EXIT_IF(write.pImageInfo != nullptr);
++					capture->writes.push_back(write);
++					if (write.pBufferInfo == nullptr || write.descriptorCount == 0u) {
++						capture->info_index.push_back(UINT32_MAX);
++						continue;
++					}
++					capture->info_index.push_back(static_cast<uint32_t>(capture->infos.size()));
++					capture->infos.insert(capture->infos.end(), write.pBufferInfo, write.pBufferInfo + write.descriptorCount);
++				}
++			} else {
++				const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
++				for (auto& write: m_descriptor_writes) write.dstSet = set;
++				m_context.GetGraphics().device.updateDescriptorSets(
++				    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0, nullptr);
++				capture->set = set;
++			}
++		}
++		return;
++	}
+ 	if (has_push_data) {
+ 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+ 		                        sizeof(push_data), push_data.dwords.data());
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp
+index 2a0d90c2..15fee3d7 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp
+@@ -7,6 +7,7 @@
+ #include "graphics/shader/shader.h"
+ #include "graphics/shader/shaderBindings.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
+@@ -126,8 +127,18 @@ struct ComputeBatch {
+ 	bool reads_anything = false; // a dispatch of the batch can read memory outside its buffers
+ 	bool has_writes     = false;
+ 	std::vector<std::pair<uint64_t, uint64_t>> written, read; // [begin, end)
++	// Replay by level: the records held back, and each range's level.
++	static constexpr size_t MaxRecords = 512;
++	std::vector<ComputeDeferred> records; // the first record_count are in use
++	size_t                       record_count = 0;
++	std::vector<uint32_t>        written_level, read_level; // parallel to written, read
++	uint32_t                     floor_level     = 0;       // a guest sync raises it
++	int64_t                      max_level       = -1;
++	int64_t                      writer_level    = -1; // highest level of a writing dispatch
++	int64_t                      anything_level  = -1; // highest level of one that reads anything
+ 	// [diag] per 2 s
+ 	uint64_t dispatches = 0, started = 0, conflicts = 0, overflows = 0, guest_syncs = 0, closes = 0;
++	uint64_t deferred = 0, levels = 0;
+ 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+ } g_batch;
+ 
+@@ -150,11 +161,135 @@ void ComputeSyncBarrier(vk::CommandBuffer vk_buffer) {
+ void ClearRanges() {
+ 	g_batch.written.clear();
+ 	g_batch.read.clear();
++	g_batch.written_level.clear();
++	g_batch.read_level.clear();
+ 	g_batch.reads_anything = false;
+ 	g_batch.has_writes     = false;
++	g_batch.floor_level    = 0;
++	g_batch.max_level      = -1;
++	g_batch.writer_level   = -1;
++	g_batch.anything_level = -1;
++}
++
++void RecordDeferred(vk::CommandBuffer vk_buffer, ComputeDeferred& record) {
++	if (record.has_push) {
++		vk_buffer.pushConstants(record.layout, record.push_stages, 0, sizeof(record.push), record.push.dwords.data());
++	}
++	if (record.push_descriptors) {
++		if (!record.writes.empty()) {
++			for (size_t i = 0; i < record.writes.size(); ++i) {
++				if (record.info_index[i] != UINT32_MAX) record.writes[i].pBufferInfo = record.infos.data() + record.info_index[i];
++			}
++			vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, record.layout, 0,
++			                               static_cast<uint32_t>(record.writes.size()), record.writes.data());
++		}
++	} else if (record.set) {
++		vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, record.layout, 0, 1, &record.set, 0, nullptr);
++	}
++	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, record.pipeline);
++	vk_buffer.dispatch(record.groups[0], record.groups[1], record.groups[2]);
++}
++
++// Records the held-back dispatches level by level, with one barrier between levels.
++void ReplayDeferred(vk::CommandBuffer vk_buffer) {
++	auto& b = g_batch;
++	if (b.record_count == 0) return;
++	bool any_writes = false;
++	for (size_t i = 0; i < b.record_count; ++i) any_writes |= b.records[i].has_writes;
++	// As the first dispatch of a batch: after whatever was recorded before.
++	if (any_writes) ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
++	size_t   done  = 0;
++	uint32_t level = 0;
++	bool     first = true;
++	while (done < b.record_count) {
++		// The lowest level not yet recorded.
++		uint32_t next = UINT32_MAX;
++		for (size_t i = 0; i < b.record_count; ++i)
++			if ((first || b.records[i].level > level) && b.records[i].level < next) next = b.records[i].level;
++		if (!first) ComputeSyncBarrier(vk_buffer);
++		level = next;
++		first = false;
++		b.levels++;
++		for (size_t i = 0; i < b.record_count; ++i) {
++			if (b.records[i].level != level) continue;
++			RecordDeferred(vk_buffer, b.records[i]);
++			++done;
++		}
++	}
++	b.record_count = 0;
+ }
+ } // namespace
+ 
++bool ComputeDeferEnabled() {
++	static int64_t checked = 0;
++	static bool    on      = true;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = !std::filesystem::exists("C:/Dev/kyty_computedefer_off");
++	}
++	return on;
++}
++
++ComputeDeferred& ComputeBatchNewRecord(vk::CommandBuffer vk_buffer) {
++	auto& b = g_batch;
++	// Dispatches recorded in order and held-back ones do not share a batch.
++	if (b.pending && b.record_count == 0) ComputeBatchClose(vk_buffer);
++	if (b.record_count >= ComputeBatch::MaxRecords || b.written.size() + b.read.size() > 2048u) ComputeBatchClose(vk_buffer);
++	if (b.record_count == b.records.size()) b.records.emplace_back();
++	auto& record = b.records[b.record_count];
++	record.writes.clear();
++	record.info_index.clear();
++	record.infos.clear();
++	record.has_push = record.push_descriptors = record.has_writes = false;
++	record.set   = nullptr;
++	record.level = 0;
++	return record;
++}
++
++void ComputeBatchDefer(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything) {
++	(void)vk_buffer;
++	auto& b      = g_batch;
++	auto& record = b.records[b.record_count];
++	bool  has_writes = false;
++	for (const auto& access: accesses) has_writes |= access.written;
++	int64_t level = b.floor_level;
++	if (reads_anything) level = std::max(level, b.writer_level + 1);
++	if (has_writes) level = std::max(level, b.anything_level + 1);
++	for (const auto& access: accesses) {
++		const auto begin = access.address;
++		const auto end   = begin + access.size;
++		for (size_t i = 0; i < b.written.size(); ++i)
++			if (begin < b.written[i].second && b.written[i].first < end) level = std::max<int64_t>(level, int64_t {b.written_level[i]} + 1);
++		if (!access.written) continue;
++		for (size_t i = 0; i < b.read.size(); ++i)
++			if (begin < b.read[i].second && b.read[i].first < end) level = std::max<int64_t>(level, int64_t {b.read_level[i]} + 1);
++	}
++	record.level      = static_cast<uint32_t>(level);
++	record.has_writes = has_writes;
++	for (const auto& access: accesses) {
++		(access.written ? b.written : b.read).emplace_back(access.address, access.address + access.size);
++		(access.written ? b.written_level : b.read_level).push_back(record.level);
++	}
++	b.max_level = std::max(b.max_level, level);
++	if (has_writes) b.writer_level = std::max(b.writer_level, level);
++	if (reads_anything) b.anything_level = std::max(b.anything_level, level);
++	b.has_writes |= has_writes;
++	if (!b.pending) b.started++;
++	b.pending = true;
++	b.record_count++;
++	b.dispatches++;
++	b.deferred++;
++	if (const auto now = std::chrono::steady_clock::now(); now - b.last > std::chrono::seconds(2)) {
++		std::fprintf(stderr, "[diag] compute batches 2s: %llu dispatches in %llu batches, %llu held back and replayed in %llu "
++		             "levels (one barrier between levels); %llu closed by other work\n",
++		             static_cast<unsigned long long>(b.dispatches), static_cast<unsigned long long>(b.started),
++		             static_cast<unsigned long long>(b.deferred), static_cast<unsigned long long>(b.levels),
++		             static_cast<unsigned long long>(b.closes));
++		b.dispatches = b.started = b.conflicts = b.overflows = b.guest_syncs = b.closes = b.deferred = b.levels = 0;
++		b.last = now;
++	}
++}
++
+ bool ComputeBatchEnabled() {
+ 	static int64_t checked = 0;
+ 	static bool    on      = true;
+@@ -173,6 +308,7 @@ void ComputeBatchClose(vk::CommandBuffer vk_buffer) {
+ 	g_compute_batch_close_due = false;
+ 	if (!g_batch.pending) return;
+ 	g_batch.pending = false;
++	ReplayDeferred(vk_buffer);
+ 	ClearRanges();
+ 	g_batch.closes++;
+ 	// The barrier every dispatch used to end with.
+@@ -180,6 +316,12 @@ void ComputeBatchClose(vk::CommandBuffer vk_buffer) {
+ }
+ 
+ void ComputeBatchSync(vk::CommandBuffer vk_buffer) {
++	if (g_batch.record_count != 0) {
++		// Held-back dispatches: what follows goes to a level above all of them.
++		g_batch.floor_level = static_cast<uint32_t>(g_batch.max_level + 1);
++		g_batch.guest_syncs++;
++		return;
++	}
+ 	if (!g_batch.pending || (g_batch.written.empty() && !g_batch.has_writes)) return;
+ 	ComputeSyncBarrier(vk_buffer);
+ 	ClearRanges();
+@@ -187,6 +329,8 @@ void ComputeBatchSync(vk::CommandBuffer vk_buffer) {
+ }
+ 
+ void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything) {
++	// Held-back dispatches and ones recorded in order do not share a batch.
++	if (g_batch.record_count != 0) ComputeBatchClose(vk_buffer);
+ 	auto& b          = g_batch;
+ 	bool  has_writes = false;
+ 	for (const auto& access: accesses) has_writes |= access.written;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h
+index 22b91ec8..f909f3ae 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h
++++ b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h
+@@ -4,6 +4,7 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ 
+ #include <span>
++#include <vector>
+ #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+ 
+ namespace Libs::Graphics {
+@@ -44,6 +45,33 @@ struct ComputeAccess {
+ void ComputeBatchDispatch(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything);
+ // A guest compute sync point: what follows must see what the batch wrote.
+ void ComputeBatchSync(vk::CommandBuffer vk_buffer);
++// Replay by dependency level. A barrier is global, and the guest issues its dispatches as writer,
++// reader, writer, reader (one shader fills an object's record, the next reads it), so recording
++// them in order still needs a barrier per pair. A batched dispatch is therefore held back as a
++// record (what CommitBindings and the dispatch would have recorded) with a level: one more than
++// the highest level of the batch's dispatches it depends on. When the batch closes, level 0 is
++// recorded, then one barrier, then level 1, and so on: all the writers run side by side, then
++// all the readers. Dispatches of one level keep their order. A guest sync starts a new level.
++// Off with the file C:/Dev/kyty_computedefer_off (dispatches are then recorded in order).
++struct ComputeDeferred {
++	vk::Pipeline                          pipeline;
++	vk::PipelineLayout                    layout;
++	vk::ShaderStageFlags                  push_stages;
++	bool                                  has_push         = false;
++	bool                                  push_descriptors = false;
++	ShaderRecompiler::IR::PushData        push;
++	vk::DescriptorSet                     set;
++	std::vector<vk::WriteDescriptorSet>   writes;     // push descriptors
++	std::vector<uint32_t>                 info_index; // each write's first entry in infos (UINT32_MAX: none)
++	std::vector<vk::DescriptorBufferInfo> infos;
++	uint32_t                              groups[3] {};
++	uint32_t                              level      = 0;
++	bool                                  has_writes = false;
++};
++[[nodiscard]] bool ComputeDeferEnabled();
++// A cleared record of the batch to fill, then pass to ComputeBatchDefer.
++[[nodiscard]] ComputeDeferred& ComputeBatchNewRecord(vk::CommandBuffer vk_buffer);
++void ComputeBatchDefer(vk::CommandBuffer vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything);
+ // While alive, CommandBuffer::Handle() leaves the batch open (a dispatch of it is being recorded).
+ class ComputeBatchScope {
+ public:
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 8db88aec..5feb8735 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -32,6 +32,7 @@ struct DrawIndexBufferSource;
+ class RenderContext;
+ class CommandScheduler;
+ struct RenderExecutorTestAccess;
++struct ComputeDeferred; // pipeline/shaderResourceBarrier.h
+ 
+ enum class DrawOffsetSource : uint8_t {
+ 	DrawState,
+@@ -178,9 +179,10 @@ public:
+ 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
+ 	void                           RebindBuffers(PreparedBindings& bindings);
+ 	void                           RebindImages(PreparedBindings& bindings);
++	// capture: a held-back compute dispatch's record takes what would be recorded (ComputeDeferred).
+ 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+ 	                    const PipelineCache::Pipeline&     pipeline,
+-	                    std::span<PreparedBindings* const> bindings);
++	                    std::span<PreparedBindings* const> bindings, ComputeDeferred* capture = nullptr);
+ 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+ 	                                            const ShaderRecompiler::IR::DescriptorValue& value);
+ 
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index de32117c..5c9cdbcf 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -383,7 +383,8 @@ bool ComputeBatchAccesses(const ShaderComputeInputInfo& input_info, const Prepar
+ 	const auto& module  = *input_info.stage.module;
+ 	const auto& program = module.info;
+ 	if (!module.function_code.empty() || program.split_fingerprint != 0u || split_pass != 0u) return false;
+-	if (!program.info.images.empty() || program.info.uses_image_heap || program.info.uses_gds ||
++	if (!program.info.images.empty() || !program.info.samplers.empty() || program.info.uses_image_heap ||
++	    program.info.uses_gds ||
+ 	    program.has_address_writes || input_info.lds_storage || bindings.shared_memory.buffer != nullptr ||
+ 	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
+ 		return false;
+@@ -1163,6 +1164,22 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
+ 	std::optional<ComputeBatchScope> batch_scope;
+ 	if (batched) batch_scope.emplace();
+ 	const auto vk_buffer = buffer.Handle();
++	if (batched && ComputeDeferEnabled() && !Config::GraphicsDebugDumpEnabled()) {
++		// Held back: recorded with the rest of its dependency level when the batch closes.
++		auto& record = ComputeBatchNewRecord(vk_buffer);
++		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, std::span {&descriptor_stage, 1u}, &record);
++		record.pipeline  = pipeline.pipeline;
++		record.groups[0] = thread_group_x;
++		record.groups[1] = thread_group_y;
++		record.groups[2] = thread_group_z;
++		ComputeBatchDefer(vk_buffer, batch_accesses, batch_reads_anything);
++		m_context.GetBufferCache().StampWrites();
++		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
++		batch_scope.reset();
++		ResetBindings();
++		SubmitPeriodically();
++		return;
++	}
+ 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+ 	               std::span {&descriptor_stage, 1u});
+ 	if (batched) {
+@@ -1516,6 +1533,23 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
+ 	                                                        batch_accesses, batch_reads_anything);
+ 	std::optional<ComputeBatchScope> batch_scope;
+ 	if (batched) batch_scope.emplace();
++	if (batched && ComputeDeferEnabled()) {
++		// Held back: recorded with the rest of its dependency level when the batch closes.
++		const auto handle = buffer.Handle();
++		auto&      record = ComputeBatchNewRecord(handle);
++		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, std::span {&descriptor_stage, 1u}, &record);
++		record.pipeline  = pipeline.pipeline;
++		record.groups[0] = groups[0];
++		record.groups[1] = groups[1];
++		record.groups[2] = groups[2];
++		ComputeBatchDefer(handle, batch_accesses, batch_reads_anything);
++		m_context.GetBufferCache().StampWrites();
++		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
++		batch_scope.reset();
++		ResetBindings();
++		SubmitPeriodically();
++		return;
++	}
+ 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+ 	               std::span {&descriptor_stage, 1u});
+ 	const auto vk_buffer = buffer.Handle();

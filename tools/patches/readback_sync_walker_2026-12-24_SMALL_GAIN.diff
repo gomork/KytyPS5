@@ -1,0 +1,152 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4e3580b0..40b48631 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -460,6 +460,11 @@ struct DiagCollect {
+ 
+ struct DiagReadback {
+ 	uint64_t batches = 0, recorded_bytes = 0, published_bytes = 0, skipped_newer = 0, released_pages = 0;
++	// SyncByReadback: loads synchronized by a batch recorded for them / by one already in flight, batches published
++	// early, and why a load was left to its own download.
++	uint64_t sync_recorded = 0, sync_inflight = 0, sync_published = 0, sync_unstamped = 0, sync_not_pending = 0;
++	uint64_t sync_no_batch = 0, sync_still_dirty = 0, sync_tracked = 0;
++	double   sync_wait_ms = 0;
+ } g_diag_readback;
+ 
+ struct DiagWriteTrack {
+@@ -692,6 +697,7 @@ uint64_t BufferCache::RecordReadback() {
+ 	if (m_readback_head + total - m_readback_tail > StagingSize) return 0;
+ 	ReadbackBatch batch;
+ 	batch.seq   = m_write_seq;
++	batch.tick  = m_scheduler.CurrentTick();
+ 	batch.begin = m_readback_head;
+ 	const CommandBufferPlainScope overlap_scope; // copies of known ranges
+ 	const DiagGpuScope            gpu_scope(m_scheduler, "readback copies");
+@@ -1641,6 +1647,77 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 	}
+ }
+ 
++static bool ReadbackSyncOn() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_READBACK_SYNC");
++		return value == nullptr || value[0] != '0';
++	}();
++	static int64_t checked = 0;
++	static bool    off     = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		off     = std::filesystem::exists("C:/Dev/kyty_readbacksync_off");
++	}
++	return enabled && !off;
++}
++
++bool BufferCache::SyncByReadback(uint64_t vaddr, uint64_t size) {
++	if (!ReadbackSyncOn() || !HonestLabelsEnabled() || size == 0u) return false;
++	const auto end = vaddr + size;
++	if (!m_gpu_modified_ranges.Intersects(vaddr, size)) return false;
++	if (m_tracked_ranges.Intersects(vaddr, size)) {
++		g_diag_readback.sync_tracked++;
++		return false;
++	}
++	const auto meets = [&](uint64_t begin, uint64_t bytes) { return begin < end && vaddr < begin + bytes; };
++	// A write that has no sequence yet (its dispatch is being prepared) is in no batch.
++	for (const auto& [begin, bytes]: m_unstamped_readback) {
++		if (!meets(begin, bytes)) continue;
++		g_diag_readback.sync_unstamped++;
++		return false;
++	}
++	// The oldest batch that copied the bytes after their newest write, else a new one.
++	const auto newest = NewestWriteSeq(vaddr, end);
++	uint64_t   target = 0;
++	for (const auto& [id, batch]: m_readback_batches) {
++		if (batch.seq < newest || (target != 0u && id > target)) continue;
++		if (std::ranges::any_of(batch.copies, [&](const auto& copy) { return meets(copy.vaddr, copy.size); })) target = id;
++	}
++	const bool in_flight = target != 0u;
++	if (!in_flight) {
++		if (std::ranges::none_of(m_readback_pending, [&](const auto& range) { return meets(range.first, range.second); })) {
++			g_diag_readback.sync_not_pending++;
++			return false;
++		}
++		target = RecordReadback();
++		if (target == 0u) {
++			g_diag_readback.sync_no_batch++;
++			return false;
++		}
++	}
++	// (A batch recorded here is always published here: nothing else would, and the staging ring is freed in order.)
++	const auto tick       = m_readback_batches.at(target).tick;
++	const auto wait_start = std::chrono::steady_clock::now();
++	DiagSetWaitKind(g_diag_download_site);
++	m_scheduler.Wait(tick);
++	m_scheduler.WaitPriorityOperations(tick);
++	DiagSetWaitKind(nullptr);
++	g_diag_readback.sync_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
++	// In recording order: the ring's tail moves with each, and every one of them is complete with this tick.
++	std::vector<uint64_t> ids;
++	for (const auto& [id, batch]: m_readback_batches)
++		if (id <= target) ids.push_back(id);
++	std::ranges::sort(ids);
++	for (const auto id: ids) PublishReadback(id);
++	g_diag_readback.sync_published += ids.size();
++	if (m_gpu_modified_ranges.Intersects(vaddr, size)) {
++		g_diag_readback.sync_still_dirty++;
++		return false;
++	}
++	(in_flight ? g_diag_readback.sync_inflight : g_diag_readback.sync_recorded)++;
++	return true;
++}
++
+ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
+ 	m_unstamped_writes.emplace_back(vaddr, size);
+ 	if (m_unstamped_writes.size() > (1u << 16u)) {
+@@ -2280,6 +2357,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			             "%llu pages released\n",
+ 			             (unsigned long long)r.batches, r.recorded_bytes / 1048576.0, r.published_bytes / 1048576.0,
+ 			             (unsigned long long)r.skipped_newer, (unsigned long long)r.released_pages);
++			std::fprintf(stderr, "[diag] readback sync 2s: %llu walker loads synchronized by a batch recorded for them, %llu by "
++			             "one in flight (%llu batches published early, %.1f ms waiting); left to a download: %llu still "
++			             "GPU-written, %llu not stamped, %llu not pending, %llu no batch, %llu tracked\n",
++			             (unsigned long long)r.sync_recorded, (unsigned long long)r.sync_inflight,
++			             (unsigned long long)r.sync_published, r.sync_wait_ms, (unsigned long long)r.sync_still_dirty,
++			             (unsigned long long)r.sync_unstamped, (unsigned long long)r.sync_not_pending,
++			             (unsigned long long)r.sync_no_batch, (unsigned long long)r.sync_tracked);
+ 			r = {};
+ 			auto& c = g_diag_collect;
+ 			std::fprintf(stderr, "[diag] tracked collect 2s: hot %llu pages (+%llu marked, %llu expired, %llu over limit); "
+@@ -2628,6 +2712,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+ 			}
+ 		} fault_command {remote, walker_read};
+ 		DownloadTrackedNow(vaddr, size); // hot pages only
++		// A walker's load: every untracked range written so far comes with one wait (SyncByReadback).
++		if (walker_read && SyncByReadback(vaddr, size)) return;
+ 		if (is_write && !IsRegionRegistered(vaddr, size)) {
+ 			return;
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index a66a2c7b..67e9df41 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -99,6 +99,14 @@ public:
+ 	[[nodiscard]] static bool HonestLabelsEnabled(); // KYTY_HONEST_LABELS (on unless 0)
+ 	[[nodiscard]] uint64_t    RecordReadback();
+ 	void                      PublishReadback(uint64_t batch);
++	// A walker load of GPU-written bytes (GPU thread): instead of a download of its own window - a round trip to
++	// the GPU per load - ONE readback batch takes every untracked range written so far (or the batch a label
++	// already recorded is used), is waited for and published, with the batches before it in order. The loads
++	// that follow (a run of dispatches reads one header each: Wolverine's per-object chain) find their bytes
++	// synchronized. Exact: the same bytes a download brings, only earlier and together. False: not done (the
++	// bytes are tracked, not stamped yet, in no batch, or still GPU-written afterwards) - the caller downloads.
++	// Off: file C:/Dev/kyty_readbacksync_off (polled) or KYTY_READBACK_SYNC=0.
++	[[nodiscard]] bool        SyncByReadback(uint64_t vaddr, uint64_t size);
+ 	// Phase 3b: a read fault on tracked GPU-written memory makes the faulting pages "hot": tracked
+ 	// bindings leave hot pages readable (write-protected only), and at each label a compute pass
+ 	// copies the hot pages their shaders wrote (bitmap) to staging, published at completion. Hot
+@@ -258,6 +266,7 @@ private:
+ 	};
+ 	struct ReadbackBatch {
+ 		uint64_t                  seq = 0;            // write sequence at the copy
++		uint64_t                  tick = 0;           // of the command buffer that holds the copies
+ 		uint64_t                  begin = 0, end = 0; // staging allocation (ring positions)
+ 		std::vector<ReadbackCopy> copies;
+ 	};

@@ -1,0 +1,109 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 0d62b4d4..f66b2af2 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -28,6 +28,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <algorithm>
++#include <numeric>
+ #include <cinttypes>
+ #include <cstring>
+ #include <memory>
+@@ -514,13 +515,19 @@ thread_local std::vector<Common::UniqueFunction<void>>* t_defer_publish = nullpt
+ struct WalkerBatch {
+ 	bool                                       active = false;
+ 	uint64_t                                   main_begin = 0, main_end = 0; // the walk's own window
++	uint64_t                                   reader = 0;                   // the shader whose walk reads it
+ 	std::vector<Common::UniqueFunction<void>>  publishes;                    // copies recorded, bytes not in guest memory yet
+ 	std::vector<std::pair<uint64_t, uint64_t>> windows;                      // the remembered windows that joined
+ } g_walker_batch; // execution thread
+ struct WalkerWindow {
+ 	int64_t walked = 0; // a walk's own download last had bytes to copy from it
+ };
+-std::unordered_map<uint64_t, WalkerWindow> g_walker_windows; // by window start; execution thread
++// By reader program, then by window start; execution thread. A batch takes the windows of its own reader: the
++// others' are read at other points of the frame, where their writers have not run again yet (a batch that took
++// every remembered window looked at ~105 windows 3-4 times per frame, three quarters of them with nothing to
++// copy, and fetched windows again that were rewritten before their reader came: 2026-12-25, 12.7% of the
++// execution thread).
++std::unordered_map<uint64_t, std::unordered_map<uint64_t, WalkerWindow>> g_walker_windows;
+ struct DiagWalkerBatch {
+ 	uint64_t batches = 0, added = 0, with_bytes = 0, not_submitted = 0, forgotten = 0;
+ 	double   wait_ms = 0;
+@@ -2783,6 +2790,14 @@ bool BufferCache::BeginWalkerBatch(uint64_t start, uint64_t end) {
+ 	batch.active     = true;
+ 	batch.main_begin = start;
+ 	batch.main_end   = end;
++	// [diag] File C:/Dev/kyty_windowbatch_shared (polled): one memory for all readers, as the first version had it.
++	static int64_t checked = 0;
++	static bool    shared  = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		shared  = std::filesystem::exists("C:/Dev/kyty_windowbatch_shared");
++	}
++	batch.reader = shared ? 0u : ShaderRecompiler::IR::SrtWalkerReader();
+ 	++m_fast_fault_blocked; // windows are clean in the books before their bytes are in guest memory
+ 	t_defer_publish = &batch.publishes;
+ 	return true;
+@@ -2797,15 +2812,17 @@ void BufferCache::FinishWalkerBatch(uint64_t start, uint64_t end) {
+ 		constexpr uint64_t word_bytes = uint64_t {32} << 12u; // guest bytes of one word of the write-track bitmap
+ 		constexpr size_t   MaxWindows = 128;
+ 		const auto         now        = Common::CoarseNowNs();
+-		if (g_walker_windows.size() >= 1024u) g_walker_windows.clear();
+-		g_walker_windows[start].walked = now;
++		if (g_walker_windows.size() >= 256u) g_walker_windows.clear();
++		auto& remembered = g_walker_windows[batch.reader];
++		if (remembered.size() >= 1024u) remembered.clear();
++		remembered[start].walked = now;
+ 		std::vector<uint64_t> candidates;
+-		for (auto it = g_walker_windows.begin(); it != g_walker_windows.end();) {
++		for (auto it = remembered.begin(); it != remembered.end();) {
+ 			// Forgotten when no walk downloaded it for a minute or two (a window that joins batches is clean when
+ 			// its walk arrives, so this also asks, one window at a time, whether walks still read it).
+ 			const auto lifetime = (60 + static_cast<int64_t>((it->first >> 19u) & 63u)) * 1'000'000'000ll;
+ 			if (now - it->second.walked > lifetime) {
+-				it = g_walker_windows.erase(it);
++				it = remembered.erase(it);
+ 				diag.forgotten++;
+ 				continue;
+ 			}
+@@ -2879,7 +2896,9 @@ void BufferCache::FinishWalkerBatch(uint64_t start, uint64_t end) {
+ 		             "in the current command buffer); %zu windows remembered, %llu forgotten\n",
+ 		             static_cast<unsigned long long>(diag.batches), static_cast<unsigned long long>(diag.batches), diag.wait_ms,
+ 		             static_cast<unsigned long long>(diag.added), static_cast<unsigned long long>(diag.with_bytes),
+-		             static_cast<unsigned long long>(diag.not_submitted), g_walker_windows.size(),
++		             static_cast<unsigned long long>(diag.not_submitted),
++		             std::accumulate(g_walker_windows.begin(), g_walker_windows.end(), size_t {0},
++		                             [](size_t n, const auto& entry) { return n + entry.second.size(); }),
+ 		             static_cast<unsigned long long>(diag.forgotten));
+ 		diag.batches = diag.added = diag.with_bytes = diag.not_submitted = diag.forgotten = 0;
+ 		diag.wait_ms = 0;
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+index 1937f69e..81b4e6db 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+@@ -2748,6 +2748,10 @@ const char* SrtWalkerFaultClass() {
+ 	return t_walker_fault_class;
+ }
+ 
++uint64_t SrtWalkerReader() {
++	return t_walker_fault_class != nullptr && t_walk_plan != nullptr ? t_walk_plan->shader_hash : 0u;
++}
++
+ void SrtWalkerClearFault() {
+ 	t_walker_fault_class = nullptr;
+ }
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+index 4eed566e..d4c4434f 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+@@ -135,6 +135,8 @@ bool SrtWalkerYielded();
+ bool SrtWalkerTakeYield(uint64_t& tick); // ends an abandoned walk's state; the tick to wait for
+ void        SrtWalkerDiagReport(); // [diag] every 2 s at most
+ const char* SrtWalkerFaultClass();
++// The shader whose resources the calling thread is walking (valid while SrtWalkerFaultClass() is set), else 0.
++uint64_t    SrtWalkerReader();
+ void        SrtWalkerClearFault();
+ // GPU copy of shader-only flat DWORDs: while allowed (MaterializeResources' walk), a walker load
+ // whose value only fills flat slots unchanged can complete as zero when its bytes are GPU-written;

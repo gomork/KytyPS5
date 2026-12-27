@@ -1,0 +1,277 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index b933e169..c3f67daf 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -87,11 +87,19 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
+ 	if (m_split) m_compute_thread = std::jthread(ComputeThreadRun, this);
+ }
+ 
++uint64_t DiagTakeWaitWithRenderer(uint32_t role); // commandScheduler.cpp
++
++void DiagDownloadWindowsReport(); // bufferCache.cpp
++
+ void GuestGpu::TurnLock::Lock() {
+ 	const auto ticket = m_next.fetch_add(1, std::memory_order_acq_rel);
++	SplitMark(g_gpu_thread_role, 1u);
+ 	for (uint32_t spin = 0;; ++spin) {
+ 		const auto serving = m_serving.load(std::memory_order_acquire);
+-		if (serving == ticket) return;
++		if (serving == ticket) {
++			SplitMark(g_gpu_thread_role, 0u);
++			return;
++		}
+ 		if (spin < 4000u) {
+ 			_mm_pause();
+ 		} else {
+@@ -168,9 +176,28 @@ void GuestGpu::PauseAcquire() {
+ 	g_diag_pause_ns.fetch_add(ns, std::memory_order_relaxed);
+ }
+ 
++namespace {
++// Experiment (run-time switch: file C:/Dev/kyty_threadsplit_prio): the graphics queue's thread decides
++// the frame rate, so the compute queues' thread gives the renderer to it between any two of its
++// packets as soon as it waits; the graphics thread keeps the renderer through its submission.
++bool PrioOn() {
++	static int64_t checked = 0; // read and written under the turn lock
++	static bool    on      = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = std::filesystem::exists("C:/Dev/kyty_threadsplit_prio");
++	}
++	return on;
++}
++} // namespace
++
+ void GuestGpu::YieldTurn() {
+ 	if (!m_split || !m_turn.HasWaiter()) return;
+-	if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) return;
++	if (PrioOn()) {
++		if (g_gpu_thread_role != 1u) return;
++	} else if (__rdtsc() - t_turn_begin_tsc < TurnSliceTicks() || !PacketTurnsOn()) {
++		return;
++	}
+ 	const auto handed = std::chrono::steady_clock::now();
+ 	m_turn.Unlock();
+ 	m_turn.Lock();
+@@ -219,13 +246,15 @@ struct GuestGpu::TurnScope {
+ 			             "[diag] thread split 2s (ms/s): graphics thread holds the renderer %.0f, waits for it %.0f (%llu turns); "
+ 			             "compute thread holds it %.0f, waits for it %.0f (%llu turns); handed over between packets: "
+ 			             "%llu times by the graphics thread, %llu by the compute thread; handed over during GPU waits: %llu "
+-			             "times, %.0f ms/s\n",
++			             "times, %.0f ms/s; GPU waits holding the renderer: graphics %.0f, compute %.0f ms/s\n",
+ 			             hold0, wait0, static_cast<unsigned long long>(g_diag_turns[0].exchange(0)), hold1, wait1,
+ 			             static_cast<unsigned long long>(g_diag_turns[1].exchange(0)),
+ 			             static_cast<unsigned long long>(g_diag_turn_yields[0].exchange(0)),
+ 			             static_cast<unsigned long long>(g_diag_turn_yields[1].exchange(0)),
+ 			             static_cast<unsigned long long>(g_diag_pauses.exchange(0)),
+-			             static_cast<double>(g_diag_pause_ns.exchange(0)) / 1e6 / seconds);
++			             static_cast<double>(g_diag_pause_ns.exchange(0)) / 1e6 / seconds,
++			             static_cast<double>(DiagTakeWaitWithRenderer(0)) / 1e6 / seconds,
++			             static_cast<double>(DiagTakeWaitWithRenderer(1)) / 1e6 / seconds);
+ 		}
+ 		m_gpu->m_turn.Unlock();
+ 	}
+@@ -899,6 +928,27 @@ void GuestGpu::ThreadRun(void* data) {
+ 			             commands, queues.empty() ? " all empty" : queues.c_str(),
+ 			             static_cast<unsigned long long>(master.CurrentTick() - 1u),
+ 			             static_cast<unsigned long long>(master.KnownGpuTick()));
++			{
++				// [diag] Thread split: nothing was given a tick since the last beat although there is work:
++				// what each guest queue thread waits for, and the state it waits on.
++				static uint64_t last_tick = 0;
++				static uint32_t same      = 0;
++				const auto      tick      = master.CurrentTick();
++				same                      = tick == last_tick && (processing || commands != 0 || !queues.empty()) ? same + 1u : 0u;
++				last_tick                 = tick;
++				if (gpu->m_split && same >= 2u && same <= 4u) {
++					static const char* names[] = {"running", "waiting for the renderer", "handed over, waiting for the GPU",
++					                              "handed over, waiting for operations", "handed over, publishing",
++					                              "holding the renderer, waiting for the other thread's download window"};
++					std::fprintf(stderr, "[stall] no tick for %u s. graphics thread: %s; compute thread: %s; turn lock: ticket %llu "
++					             "served, %llu given\n",
++					             same * 5u, names[std::min(SplitMarked(0), 5u)], names[std::min(SplitMarked(1), 5u)],
++					             static_cast<unsigned long long>(gpu->m_turn.DiagServing()),
++					             static_cast<unsigned long long>(gpu->m_turn.DiagNext()));
++					gpu->m_renderer.GetCommandScheduler().DiagStallState();
++					DiagDownloadWindowsReport();
++				}
++			}
+ 			std::fflush(stderr);
+ 		}
+ 	}).detach();
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index 2e571e99..8f0048ba 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -89,6 +89,8 @@ private:
+ 		void Lock();
+ 		void Unlock();
+ 
++		[[nodiscard]] uint64_t DiagServing() const noexcept { return m_serving.load(std::memory_order_relaxed); }
++		[[nodiscard]] uint64_t DiagNext() const noexcept { return m_next.load(std::memory_order_relaxed); }
+ 		[[nodiscard]] bool HasWaiter() const noexcept {
+ 			return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1u;
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 27e9c5d9..dd7add55 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -947,6 +947,7 @@ void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
+ 	if (g_download_windows[1u - g_gpu_thread_role].end.load(std::memory_order_relaxed) == 0u) return;
+ 	if (!GuestGpu::IsGpuThread() || RendererPaused() || !OtherDownloadCovers(vaddr, size)) return;
+ 	const auto start = std::chrono::steady_clock::now();
++	SplitMark(g_gpu_thread_role, 5u);
+ 	for (uint32_t spin = 0; OtherDownloadCovers(vaddr, size); ++spin) {
+ 		if (spin < 2000u) {
+ 			_mm_pause();
+@@ -954,6 +955,7 @@ void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
+ 			std::this_thread::yield();
+ 		}
+ 	}
++	SplitMark(g_gpu_thread_role, 0u);
+ 	g_diag_dl_window_waits.fetch_add(1, std::memory_order_relaxed);
+ 	g_diag_dl_window_wait_ns.fetch_add(
+ 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+@@ -961,6 +963,17 @@ void WaitOtherDownload(uint64_t vaddr, uint64_t size) {
+ }
+ } // namespace
+ 
++// [diag] For the stall report.
++void DiagDownloadWindowsReport() {
++	for (uint32_t thread = 0; thread < 2u; ++thread) {
++		std::fprintf(stderr, "[stall]   thread %u: download window 0x%llx..0x%llx, published and not settled 0x%llx..0x%llx\n", thread,
++		             static_cast<unsigned long long>(g_download_windows[thread].begin.load()),
++		             static_cast<unsigned long long>(g_download_windows[thread].end.load()),
++		             static_cast<unsigned long long>(g_download_settle[thread].begin.load()),
++		             static_cast<unsigned long long>(g_download_settle[thread].end.load()));
++	}
++}
++
+ void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
+ 	if (!m_gpu_modified_ranges.Intersects(start, end - start)) {
+ 		m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+@@ -1783,8 +1796,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			// In the middle of a draw or dispatch (the walker's download) the context mutex is held.
+ 			const auto context_depth = ReleaseContextLocks(m_scheduler.Context());
+ 			if (RendererPauseRelease()) {
++				const auto thread = g_gpu_thread_role;
++				SplitMark(thread, 2u);
+ 				m_scheduler.GetMasterSemaphore().Wait(tick);
++				SplitMark(thread, 3u);
+ 				m_scheduler.WaitPriorityOperationsRaw(tick);
++				SplitMark(thread, 4u);
+ 				publish();
+ 				auto& settle = g_download_settle[g_gpu_thread_role];
+ 				settle.begin.store(vaddr, std::memory_order_release);
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index 660efbfc..80e49d00 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -576,8 +576,16 @@ void DiagAddGpuThreadWork(uint64_t ns) {
+ 	g_gpu_thread_work_ns.fetch_add(ns, std::memory_order_relaxed);
+ }
+ 
++// [diag] Thread split: GPU waits a guest queue thread made WITHOUT handing the renderer over, per thread.
++static std::array<std::atomic<uint64_t>, 2> g_diag_wait_with_renderer {};
++uint64_t DiagTakeWaitWithRenderer(uint32_t role) {
++	return g_diag_wait_with_renderer[role].exchange(0, std::memory_order_relaxed);
++}
+ void DiagAddGpuThreadWait(uint64_t ns) {
+-	if (g_is_gpu_thread) g_gpu_thread_wait_ns.fetch_add(ns, std::memory_order_relaxed);
++	if (g_is_gpu_thread) {
++		g_gpu_thread_wait_ns.fetch_add(ns, std::memory_order_relaxed);
++		if (!RendererPaused()) g_diag_wait_with_renderer[g_gpu_thread_role].fetch_add(ns, std::memory_order_relaxed);
++	}
+ }
+ 
+ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master, uint32_t family)
+@@ -1058,6 +1066,7 @@ void CommandScheduler::WaitPaused(uint64_t tick) {
+ 	}
+ 	const auto depth = ReleaseContextLocks(m_context);
+ 	if (RendererPauseRelease()) {
++		SplitMark(g_gpu_thread_role, 2u);
+ 		m_master.Wait(tick);
+ 		RendererPauseAcquire();
+ 	} else {
+@@ -1891,6 +1900,31 @@ void CommandScheduler::SettleRecorder() {
+ 	if (m_reserved[me] != 0u) SignalReserved(me);
+ }
+ 
++void CommandScheduler::DiagStallState() {
++	uint64_t priority_front = 0, pending_front = 0, active = 0;
++	size_t   priority_size = 0, pending_size = 0;
++	if (std::unique_lock lock(m_operation_mutex, std::try_to_lock); lock.owns_lock()) {
++		priority_size  = m_priority_operations.size();
++		pending_size   = m_pending_operations.size();
++		priority_front = m_priority_operations.empty() ? 0u : m_priority_operations.front().tick;
++		pending_front  = m_pending_operations.empty() ? 0u : m_pending_operations.front().tick;
++		active         = m_priority_active_tick;
++	} else {
++		std::fprintf(stderr, "[stall]   the operation mutex is held\n");
++	}
++	std::fprintf(stderr,
++	             "[stall]   recorder 0: open ticks %llu..%llu, buffer %s%s; recorder 1: open ticks %llu..%llu, buffer %s%s; "
++	             "next tick %llu, done %llu; priority operations: %zu queued (front tick %llu), running tick %llu; other "
++	             "operations: %zu (front tick %llu)\n",
++	             static_cast<unsigned long long>(m_first[0]), static_cast<unsigned long long>(m_reserved[0]),
++	             m_command.IsInvalid() ? "none" : "open", m_command.Recorded() ? " with work" : "",
++	             static_cast<unsigned long long>(m_first[1]), static_cast<unsigned long long>(m_reserved[1]),
++	             m_command1.IsInvalid() ? "none" : "open", m_command1.Recorded() ? " with work" : "",
++	             static_cast<unsigned long long>(m_master.CurrentTick()), static_cast<unsigned long long>(m_master.KnownGpuTick()),
++	             priority_size, static_cast<unsigned long long>(priority_front), static_cast<unsigned long long>(active),
++	             pending_size, static_cast<unsigned long long>(pending_front));
++}
++
+ void CommandScheduler::EnableStreams() {
+ 	EXIT_IF(m_streams || m_async_pool != nullptr); // not together with the compute lane
+ 	m_stream_pool = std::make_unique<CommandPool>(m_graphics, m_master, m_graphics.queue_family);
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.h b/src/graphics/host_gpu/renderer/commandScheduler.h
+index 2469a81b..8a63eaf9 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.h
++++ b/src/graphics/host_gpu/renderer/commandScheduler.h
+@@ -121,6 +121,7 @@ public:
+ 	void               EnableReservedTicks();
+ 	[[nodiscard]] bool ReservedTicks() const noexcept { return m_reserve; }
+ 	void               SettleRecorder(); // a thread leaves the renderer at the end of a piece of work
++	void               DiagStallState(); // [diag] for the stall report: ticks and operation queues, read as they are
+ 	// Stage 2b-ii-b (run-time switch: file C:/Dev/kyty_threadsplit_overlap, with reserved ticks): the two
+ 	// recorders are ordered by CONFLICT, not by first use, so both buffers hold work at once. An access
+ 	// that depends on work in the other recorder's open buffer (the access notes of
+diff --git a/src/graphics/host_gpu/renderer/masterSemaphore.cpp b/src/graphics/host_gpu/renderer/masterSemaphore.cpp
+index 5b2660ae..2046285a 100644
+--- a/src/graphics/host_gpu/renderer/masterSemaphore.cpp
++++ b/src/graphics/host_gpu/renderer/masterSemaphore.cpp
+@@ -116,6 +116,16 @@ void (*g_pause_acquire)() = nullptr;
+ thread_local bool t_renderer_paused = false;
+ } // namespace
+ 
++namespace {
++std::array<std::atomic<uint32_t>, 2> g_split_where {};
++} // namespace
++void SplitMark(uint32_t thread, uint32_t where) {
++	g_split_where[thread & 1u].store(where, std::memory_order_relaxed);
++}
++uint32_t SplitMarked(uint32_t thread) {
++	return g_split_where[thread & 1u].load(std::memory_order_relaxed);
++}
++
+ void SetRendererPause(bool (*release)(), void (*acquire)()) {
+ 	g_pause_release = release;
+ 	g_pause_acquire = acquire;
+diff --git a/src/graphics/host_gpu/renderer/masterSemaphore.h b/src/graphics/host_gpu/renderer/masterSemaphore.h
+index 940e3d63..45ef6373 100644
+--- a/src/graphics/host_gpu/renderer/masterSemaphore.h
++++ b/src/graphics/host_gpu/renderer/masterSemaphore.h
+@@ -31,6 +31,12 @@ void SetRendererPause(bool (*release)(), void (*acquire)());
+ bool RendererPauseRelease();
+ void RendererPauseAcquire();
+ bool RendererPaused(); // the calling thread has handed the renderer over
++// [diag] Thread split: what each guest queue thread (0 graphics, 1 compute) is doing, for the stall
++// report in the GPU heartbeat. 0 running, 1 waiting for the renderer, 2 handed over: waiting for the GPU,
++// 3 handed over: waiting for operations, 4 handed over: publishing, 5 holding the renderer and
++// waiting for the other thread's download window.
++void     SplitMark(uint32_t thread, uint32_t where);
++uint32_t SplitMarked(uint32_t thread);
+ void DiagAddGpuThreadWork(uint64_t ns);
+ 
+ class MasterSemaphore {

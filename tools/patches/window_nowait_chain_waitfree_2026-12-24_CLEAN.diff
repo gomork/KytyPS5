@@ -1,0 +1,1777 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 761741e1..90f9aa89 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -316,6 +316,9 @@ struct DiagDownloads {
+ 	uint64_t fault_exact = 0, fault_page_only = 0; // read fault byte inside an exact GPU-written range, or only its page
+ 	std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> fault_programs; // marker of the faulting page -> exact, page only
+ 	uint64_t copied = 0, changed = 0; // bytes downloaded, and how many differed from guest memory
++	// What one download asks of the GPU: copy commands, their regions and bytes; the regions by size class.
++	uint64_t copy_calls = 0, copy_regions = 0, copy_bytes = 0, copy_most = 0;
++	std::array<uint64_t, 5> copy_region_sizes {}; // < 64 B, < 4 KB, < 64 KB, < 1 MB, larger
+ 	uint64_t side = 0;
+ 	double   side_ms = 0;
+ 	struct ByProgram { uint64_t pages = 0, changed = 0, binding = 0, bindings = 0; uint64_t last_vaddr = 0; };
+@@ -362,9 +365,9 @@ void NoteWriteSeq(uint64_t vaddr, uint64_t size, uint64_t seq);
+ uint64_t NewestWriteSeq(uint64_t begin, uint64_t end);
+ std::vector<LargeMark> g_large_marks;
+ uint64_t               g_large_evicted_tick = 0; // newest tick of a dropped mark: applies anywhere
+-// The same for the write sequence of a dropped mark: without it a background readback recorded before a write
+-// whose mark was dropped since could publish over that write (NewestWriteSeq did not see it). Latent while
+-// only a handful of ranges are over 1 MB; many of them push each other out of the list.
++// The same for the write sequence of a dropped mark. Without it a background readback recorded before a write
++// whose mark was dropped since could publish over that write (many ranges over 1 MB - the bounds of buffers
++// written by address, 2026-12-23 - push each other out of the list: garbage V#s in the next shader's walk).
+ uint64_t               g_large_evicted_seq = 0;
+ 
+ void NoteLargeMark(uint64_t begin, uint64_t end, uint64_t tick) {
+@@ -374,7 +377,7 @@ void NoteLargeMark(uint64_t begin, uint64_t end, uint64_t tick) {
+ 			return;
+ 		}
+ 	}
+-	if (g_large_marks.size() >= 256u) {
++	if (g_large_marks.size() >= 2048u) {
+ 		auto oldest = std::ranges::min_element(g_large_marks, {}, &LargeMark::tick);
+ 		g_large_evicted_tick = std::max(g_large_evicted_tick, oldest->tick);
+ 		g_large_evicted_seq  = std::max(g_large_evicted_seq, oldest->seq);
+@@ -393,6 +396,40 @@ uint64_t NewestLargeMark(uint64_t begin, uint64_t end) {
+ 	return newest;
+ }
+ 
++// [diag] The last events of the cache's GPU-written bookkeeping, for DiagStalePage: 'W' written binding (extra 1 =
++// tracked), 'S' download recorded and ranges subtracted (extra = which place), 'R' label readback recorded,
++// 'P' label readback published, 'K' label readback skipped as older than a write, 'U' unmarked (extra = path).
++struct DiagEvent {
++	char     type = 0;
++	uint32_t extra = 0;
++	uint64_t begin = 0, end = 0, tick = 0;
++};
++constexpr size_t       DiagEventCount = size_t {1} << 18u;
++std::vector<DiagEvent> g_diag_events(DiagEventCount);
++uint64_t               g_diag_event_next = 0;
++inline void DiagEventNote(char type, uint64_t begin, uint64_t end, uint64_t tick, uint32_t extra = 0) {
++	g_diag_events[g_diag_event_next++ % DiagEventCount] = {type, extra, begin, end, tick};
++}
++
++// [diag] Which path last took the GPU-written mark off a page (and at which tick): 1, 2 SettleDownloaded (whole
++// window, gaps), 3 TryFastReadFault, 4 shared granule, 5 PublishReadback, 6 ReadMemory, 7 garbage collector.
++struct DiagUnmark {
++	uint32_t reason = 0;
++	uint64_t tick = 0, count = 0;
++};
++std::unordered_map<uint64_t, DiagUnmark> g_diag_unmarks;
++void DiagNoteUnmark(uint64_t vaddr, uint64_t size, uint32_t reason, uint64_t tick) {
++	if (size == 0u) return;
++	DiagEventNote('U', vaddr, vaddr + size, tick, reason);
++	if (g_diag_unmarks.size() > (size_t {1} << 20u)) g_diag_unmarks.clear();
++	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; ++page) {
++		auto& entry  = g_diag_unmarks[page];
++		entry.reason = reason;
++		entry.tick   = tick;
++		entry.count++;
++	}
++}
++
+ bool WriteTrackOff() {
+ 	static int64_t checked = 0;
+ 	static bool    off     = false;
+@@ -470,6 +507,66 @@ void BufferCache::DiagDescribe(uint64_t vaddr, uint64_t size) {
+ 	             (unsigned long long)NewestLargeMark(vaddr, vaddr + size), (unsigned long long)m_scheduler.CurrentTick());
+ }
+ 
++// [diag] A walk read garbage from this page: its tracking state, who unmarked it last, and where guest memory
++// differs from the GPU buffer right now (copy + wait).
++void BufferCache::DiagStalePage(uint64_t vaddr) {
++	const auto page = vaddr & ~uint64_t {4095};
++	DiagDescribe(page, 4096u);
++	if (const auto found = g_diag_unmarks.find(page >> 12u); found != g_diag_unmarks.end())
++		std::fprintf(stderr, "[diag]   last unmarked by path %u at tick %llu (%llu times in all)\n", found->second.reason,
++		             (unsigned long long)found->second.tick, (unsigned long long)found->second.count);
++	else
++		std::fprintf(stderr, "[diag]   never unmarked\n");
++	{
++		// The events over this page, oldest first (the last 90 of them).
++		std::vector<DiagEvent> hits;
++		const auto             count = std::min<uint64_t>(g_diag_event_next, DiagEventCount);
++		for (uint64_t back = count; back >= 1u; --back) {
++			const auto& event = g_diag_events[(g_diag_event_next - back) % DiagEventCount];
++			if (event.begin < page + 4096u && page < event.end) hits.push_back(event);
++		}
++		std::string text;
++		for (size_t i = hits.size() > 90u ? hits.size() - 90u : 0u; i < hits.size(); ++i)
++			text += fmt::format(" [{}{} 0x{:x}+0x{:x} t{}]", hits[i].type, hits[i].extra, hits[i].begin,
++			                    hits[i].end - hits[i].begin, hits[i].tick);
++		std::fprintf(stderr, "[diag]   %zu events over the page in the last %llu, write seq now %llu:%s\n", hits.size(),
++		             (unsigned long long)count, (unsigned long long)m_write_seq, text.c_str());
++	}
++	std::vector<uint32_t> gpu(1024), guest(1024);
++	if (!LibKernel::Memory::TryReadBacking(page, guest.data(), 4096u) || !DiagReadGpuBuffer(page, 4096u, gpu.data())) {
++		std::fprintf(stderr, "[diag]   (no buffer or no backing to compare)\n");
++		return;
++	}
++	{
++		// Is the buffer's content still changing (work in flight that the wait above did not cover)? And which
++		// buffer is it?
++		std::vector<uint32_t> again(1024), guest_again(1024);
++		const bool            read = DiagReadGpuBuffer(page, 4096u, again.data());
++		(void)LibKernel::Memory::TryReadBacking(page, guest_again.data(), 4096u);
++		uint32_t moved = 0, guest_moved = 0;
++		for (uint32_t i = 0; i < 1024u; ++i) {
++			moved += again[i] != gpu[i] ? 1u : 0u;
++			guest_moved += guest_again[i] != guest[i] ? 1u : 0u;
++		}
++		const auto  id     = FindBuffer(page, 4096u);
++		const auto& buffer = m_slot_buffers[id];
++		std::fprintf(stderr, "[diag]   second GPU read %d: %u dwords changed since the first; guest memory: %u changed; buffer at "
++		             "0x%llx size 0x%llx sparse %d shared %d; the header at +0x500: guest %08x %08x %08x %08x gpu %08x %08x %08x %08x\n",
++		             read ? 1 : 0, moved, guest_moved, (unsigned long long)buffer.CpuAddress(), (unsigned long long)buffer.Size(),
++		             buffer.sparse ? 1 : 0, buffer.shared ? 1 : 0, guest[0x140], guest[0x141], guest[0x142], guest[0x143], gpu[0x140],
++		             gpu[0x141], gpu[0x142], gpu[0x143]);
++	}
++	uint32_t    differ = 0;
++	std::string text;
++	for (uint32_t i = 0; i < 1024u; ++i) {
++		if (gpu[i] == guest[i]) continue;
++		if (differ++ < 24u) text += fmt::format(" +0x{:x}: guest {:08x} gpu {:08x}", i * 4u, guest[i], gpu[i]);
++	}
++	std::fprintf(stderr, "[diag]   page 0x%llx: %u of 1024 dwords differ between guest memory and the GPU buffer:%s\n",
++	             (unsigned long long)page, differ, text.c_str());
++	std::fflush(stderr);
++}
++
+ bool BufferCache::DiagReadGpuBuffer(uint64_t vaddr, uint64_t size, void* out) {
+ 	const auto id = FindBuffer(vaddr, size);
+ 	if (IsBufferInvalid(id)) return false;
+@@ -617,6 +714,7 @@ uint64_t BufferCache::RecordReadback() {
+ 		const vk::BufferCopy copy {buffer.Offset(b), at, e - b};
+ 		native.copyBuffer(buffer.Handle(), m_readback_staging->Handle(), 1, &copy);
+ 		batch.copies.push_back({b, e - b, at});
++		DiagEventNote('R', b, e, m_scheduler.CurrentTick(), static_cast<uint32_t>(batch.seq));
+ 		at += Common::AlignUp(e - b, 16);
+ 	}
+ 	vk::MemoryBarrier after {};
+@@ -709,16 +807,37 @@ bool BufferCache::HotWritePending(uint64_t begin, uint64_t end) const {
+ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst,
+                                 uint64_t dst_offset) {
+ 	if (fills.empty()) return;
+-	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
++	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies, readbacks;
++	const auto                                         tick = m_scheduler.CurrentTick();
+ 	for (const auto& [index, address]: fills) {
++		if (index == UINT32_MAX) {
++			// Once per address and tick: every dispatch of a batch asks for the same headers.
++			if (m_dword_readback_tick.size() > (size_t {1} << 16u)) m_dword_readback_tick.clear();
++			auto& last = m_dword_readback_tick[address];
++			if (last == tick + 1u) continue;
++			last = tick + 1u;
++		}
+ 		const auto id = FindBuffer(address, 4u);
+ 		if (IsBufferInvalid(id)) continue;
+ 		// A copy that reads what a shader wrote: after the other recorder's writes of it (thread split).
+ 		OverlapNoteCopyAs(address, 4u, false, "the walker's dwords copied on the GPU");
+ 		const auto& buffer = m_slot_buffers[id];
++		if (index == UINT32_MAX) {
++			if (m_dword_readback == nullptr) {
++				m_dword_readback = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
++				                                            vk::BufferUsageFlagBits::eTransferDst, uint64_t {DwordReadbackSlots} * 4u);
++			}
++			// (the oldest entry's slot is the one the ring hands out next)
++			if (m_dword_readbacks.size() >= DwordReadbackSlots) m_dword_readbacks.pop_front();
++			const auto slot = m_dword_readback_next++ % DwordReadbackSlots;
++			m_dword_readbacks.push_back({address, tick, slot});
++			readbacks.push_back({buffer.Handle(), vk::BufferCopy {buffer.Offset(address), uint64_t {slot} * 4u, 4u}});
++			continue;
++		}
+ 		copies.push_back({buffer.Handle(), vk::BufferCopy {buffer.Offset(address), dst_offset + uint64_t {index} * 4u, 4u}});
+ 	}
+-	if (copies.empty()) return;
++	if (copies.empty() && readbacks.empty()) return;
++	const DiagGpuScope gpu_scope(m_scheduler, "walker dword fills");
+ 	auto& command = m_scheduler.Current();
+ 	command.EndRendering();
+ 	const auto        native = command.Handle();
+@@ -728,15 +847,69 @@ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> f
+ 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before,
+ 	                       0, nullptr, 0, nullptr);
+ 	for (const auto& [source, copy]: copies) native.copyBuffer(source, dst, 1, &copy);
++	for (const auto& [source, copy]: readbacks) native.copyBuffer(source, m_dword_readback->Handle(), 1, &copy);
+ 	vk::MemoryBarrier after {};
+ 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+ 	after.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eMemoryRead;
+ 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after,
+ 	                       0, nullptr, 0, nullptr);
++	if (!readbacks.empty()) m_scheduler.RequestHostReadBarrier();
+ 	g_diag_collect.gpu_fill_binds++;
+ 	g_diag_collect.gpu_fill_dwords += copies.size();
+ }
+ 
++static const uint32_t* g_diag_drop_words = nullptr; // the 32 flag words, mapped
++
++void DiagWindowDropsAtLoss() {
++	if (g_diag_drop_words == nullptr) return;
++	std::string text;
++	for (uint32_t word = 0; word < 32u; ++word)
++		for (uint32_t bits = g_diag_drop_words[word]; bits != 0u; bits &= bits - 1u)
++			text += fmt::format(" {}", 1023u - (word * 32u + static_cast<uint32_t>(std::countr_zero(bits))));
++	std::fprintf(stderr, "[diag] stores by address outside their bound, flag slots (shader hash & 1023) set at the loss:%s\n",
++	             text.empty() ? " none" : text.c_str());
++}
++
++void BufferCache::TakeWindowDrops(std::vector<uint32_t>& slots) {
++	if (m_write_track == nullptr) return;
++	g_diag_drop_words = reinterpret_cast<const uint32_t*>(m_write_track->Mapped().data()) +
++	                    (((ShaderRecompiler::WriteTrackCoverage >> 12u) - 1024u) >> 5u);
++	constexpr uint64_t Pages = ShaderRecompiler::WriteTrackCoverage >> 12u;
++	constexpr uint64_t First = (Pages - 1024u) >> 5u; // first of the 32 flag words
++	m_write_track->Invalidate(First * 4u, 32u * 4u);
++	auto* words = reinterpret_cast<uint32_t*>(m_write_track->Mapped().data()) + First;
++	bool  any   = false;
++	for (uint32_t word = 0; word < 32u; ++word) {
++		uint32_t bits = words[word];
++		while (bits != 0u) {
++			const auto bit = static_cast<uint32_t>(std::countr_zero(bits));
++			bits &= bits - 1u;
++			slots.push_back(1023u - (word * 32u + bit));
++			any = true;
++		}
++	}
++	if (any) {
++		std::memset(words, 0, 32u * 4u);
++		m_write_track->Flush(First * 4u, 32u * 4u);
++	}
++}
++
++void BufferCache::TakeDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out) {
++	if (m_dword_readbacks.empty() || !m_scheduler.IsFree(m_dword_readbacks.front().tick)) return;
++	m_dword_readback->Invalidate(0, m_dword_readback->Size());
++	const auto* words = reinterpret_cast<const uint32_t*>(m_dword_readback->Mapped().data());
++	uint64_t    done  = m_dword_readbacks.front().tick; // ticks up to here are known to be done
++	while (!m_dword_readbacks.empty()) {
++		const auto& entry = m_dword_readbacks.front();
++		if (entry.tick > done) {
++			if (!m_scheduler.IsFree(entry.tick)) break;
++			done = entry.tick;
++		}
++		out.emplace_back(entry.address, words[entry.slot]);
++		m_dword_readbacks.pop_front();
++	}
++}
++
+ void BufferCache::MarkHot(uint64_t vaddr, uint64_t size) {
+ 	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; ++page) {
+ 		if (m_hot_pages.size() >= CollectCapacity) {
+@@ -1051,6 +1224,7 @@ void DiagDownloadWindowsReport() {
+ 
+ void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
+ 	if (!m_gpu_modified_ranges.Intersects(start, end - start)) {
++		DiagNoteUnmark(start, end - start, 1u, m_scheduler.CurrentTick());
+ 		m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+ 		RestoreLazy(start, end);
+ 		return;
+@@ -1061,6 +1235,7 @@ void BufferCache::SettleDownloaded(uint64_t start, uint64_t end) {
+ 		first = Common::AlignUp(first, uint64_t {4096});
+ 		last  = Common::AlignDown(last, uint64_t {4096});
+ 		if (first >= last) return;
++		DiagNoteUnmark(first, last - first, 2u, m_scheduler.CurrentTick());
+ 		m_memory_tracker.UnmarkRegionAsGpuModified(first, last - first);
+ 		RestoreLazy(first, last);
+ 	};
+@@ -1135,11 +1310,13 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
+ 		return false;
+ 	}
+ 	m_memory_tracker.ForEachDownloadRange<false>(start, end - start, [&](uint64_t address, uint64_t bytes) noexcept {
++		DiagEventNote('S', address, address + bytes, m_scheduler.CurrentTick(), 1u);
+ 		m_gpu_modified_ranges.Subtract(address, bytes);
+ 		ForgetKnownDwords(address, bytes);
+ 		m_tracked_ranges.Subtract(address, bytes);
+ 		ForgetColorMetadataChecks(address, bytes);
+ 	});
++	DiagNoteUnmark(start, end - start, 3u, m_scheduler.CurrentTick());
+ 	m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+ 	RestoreLazy(start, end);
+ 	g_diag_fault_latency.fast_done++;
+@@ -1184,6 +1361,7 @@ void BufferCache::MigrateSharedGranules() {
+ 	for (const auto g: pending) {
+ 		const auto vaddr = heap->CpuAddress() + g * granule;
+ 		if (m_memory_tracker.IsRegionGpuModified(vaddr, granule) && DownloadBufferMemory<false>(*heap, vaddr, granule)) {
++			DiagNoteUnmark(vaddr, granule, 4u, m_scheduler.CurrentTick());
+ 			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, granule);
+ 		}
+ 	}
+@@ -1433,6 +1611,7 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 		// A write marked after the copy holds newer data than the staging bytes.
+ 		if (NewestWriteSeq(copy.vaddr, end) > batch.seq) {
+ 			g_diag_readback.skipped_newer++;
++			DiagEventNote('K', copy.vaddr, end, m_scheduler.CurrentTick(), static_cast<uint32_t>(batch.seq));
+ 			continue;
+ 		}
+ 		std::vector<std::pair<uint64_t, uint64_t>> dirty;
+@@ -1440,6 +1619,7 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 		                                     [&](uint64_t b, uint64_t e) { dirty.emplace_back(b, e); });
+ 		for (const auto& [b, e]: dirty) {
+ 			if (!Libs::LibKernel::Memory::TryWriteBacking(b, staging + copy.offset + (b - copy.vaddr), e - b)) continue;
++			DiagEventNote('P', b, e, m_scheduler.CurrentTick(), static_cast<uint32_t>(batch.seq));
+ 			m_gpu_modified_ranges.Subtract(b, e - b);
+ 			ForgetKnownDwords(b, e - b);
+ 			m_tracked_ranges.Subtract(b, e - b);
+@@ -1453,6 +1633,7 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 		const auto vaddr = page << CACHING_PAGEBITS;
+ 		if (!m_gpu_modified_ranges.Intersects(vaddr, CACHING_PAGESIZE) &&
+ 		    m_memory_tracker.IsRegionGpuModified(vaddr, CACHING_PAGESIZE)) {
++			DiagNoteUnmark(vaddr, CACHING_PAGESIZE, 5u, m_scheduler.CurrentTick());
+ 			m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, CACHING_PAGESIZE);
+ 			g_diag_readback.released_pages++;
+ 		}
+@@ -1543,6 +1724,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			}
+ 		}
+ 		m_memory_tracker.ForEachDownloadRange<false>(vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
++			DiagEventNote('S', address, address + bytes, m_scheduler.CurrentTick(), 2u);
+ 			m_gpu_modified_ranges.Subtract(address, bytes);
+ 			ForgetKnownDwords(address, bytes);
+ 			m_tracked_ranges.Subtract(address, bytes);
+@@ -1589,6 +1771,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 	bool filtered = false;
+ 	bool       shared_skipped = false; // sparse heap: GPU-written bytes already in guest RAM
+ 	const auto emit_one = [&](uint64_t start, uint64_t end) {
++		DiagEventNote('C', start, end, m_scheduler.CurrentTick(), static_cast<uint32_t>(buffer_address >> 12u)); // [diag] copied
+ 		copies.emplace_back(start - buffer_address, total_size, end - start);
+ 		// Start each packed range on its own 64-byte cache line.
+ 		total_size += Common::AlignUp(end - start, 64);
+@@ -1628,6 +1811,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 				    const bool skip      = !written && m_tracked_ranges.Contains(at, page_end - at) &&
+ 				                      (m_force_download.empty() || !m_force_download.contains(page));
+ 				    if (skip) {
++					    DiagEventNote('F', at, page_end, m_scheduler.CurrentTick()); // [diag] not copied: its bit is clear
+ 					    if (run < at) emit(run, at);
+ 					    run      = page_end;
+ 					    filtered = true;
+@@ -1648,6 +1832,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			    }
+ 			    bits_changed = true;
+ 		    }
++		    DiagEventNote('S', address, address + bytes, m_scheduler.CurrentTick(), 3u);
+ 		    m_gpu_modified_ranges.Subtract(address, bytes);
+ 		    ForgetKnownDwords(address, bytes);
+ 		    m_tracked_ranges.Subtract(address, bytes);
+@@ -1698,6 +1883,15 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 		return filtered;
+ 	}
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
++	{
++		auto& d = g_diag_downloads;
++		d.copy_calls++;
++		d.copy_regions += copies.size();
++		d.copy_bytes += total_size;
++		d.copy_most = std::max<uint64_t>(d.copy_most, copies.size());
++		for (const auto& copy: copies)
++			d.copy_region_sizes[copy.size < 64u ? 0 : copy.size < 4096u ? 1 : copy.size < 65536u ? 2 : copy.size < (1u << 20u) ? 3 : 4]++;
++	}
+ 
+ 	auto download = m_download_buffer.MapDownload(total_size, 64);
+ 	for (auto& copy: copies) {
+@@ -2002,6 +2196,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			std::fprintf(stderr, "[diag] sync downloads 2s: side copies %llu (%.0f ms), flushed: writer submitted %llu (%.0f ms), writer in current %llu (%.0f ms), unknown %llu (%.0f ms)\n",
+ 			             (unsigned long long)d.side, d.side_ms, (unsigned long long)d.older, d.older_ms,
+ 			             (unsigned long long)d.current, d.current_ms, (unsigned long long)d.unknown, d.unknown_ms);
++		std::fprintf(stderr, "[diag] download copies 2s: %llu copy commands, %llu regions (most in one: %llu), %.2f MB; regions by size: "
++		             "%llu under 64 B, %llu under 4 KB, %llu under 64 KB, %llu under 1 MB, %llu larger\n",
++		             (unsigned long long)d.copy_calls, (unsigned long long)d.copy_regions, (unsigned long long)d.copy_most,
++		             static_cast<double>(d.copy_bytes) / (1024.0 * 1024.0), (unsigned long long)d.copy_region_sizes[0],
++		             (unsigned long long)d.copy_region_sizes[1], (unsigned long long)d.copy_region_sizes[2],
++		             (unsigned long long)d.copy_region_sizes[3], (unsigned long long)d.copy_region_sizes[4]);
++		d.copy_calls = d.copy_regions = d.copy_bytes = d.copy_most = 0;
++		d.copy_region_sizes = {};
+ 			if (const auto nested = g_diag_nest_downloads.exchange(0); nested != 0u)
+ 				std::fprintf(stderr, "[diag] fault downloads 2s: %llu had the execution thread go on with its operations "
+ 				             "(%.1f ms until they were published; %llu published early because an operation asked about the window; "
+@@ -2497,6 +2699,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+ 					SettleDownloaded(start, end);
+ 					g_download_settle[g_gpu_thread_role].end.store(0u, std::memory_order_release);
+ 				} else {
++					DiagNoteUnmark(start, end - start, 6u, m_scheduler.CurrentTick());
+ 					m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+ 					RestoreLazy(start, end);
+ 				}
+@@ -2981,6 +3184,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
+ 		}
+ 		ForgetColorMetadataChecks(vaddr, size);
+ 		DiagNoteGpuWrite(vaddr, size, m_scheduler.CurrentTick());
++		DiagEventNote('W', vaddr, vaddr + size, m_scheduler.CurrentTick(), tracked ? 1u : 0u);
+ 	}
+ 	return {&buffer, buffer.Offset(vaddr)};
+ }
+@@ -3306,6 +3510,7 @@ void BufferCache::RunGarbageCollector() {
+ 	m_scheduler.WaitPriorityOperations(completion_tick);
+ 	for (const auto id: dirty_buffers) {
+ 		auto& buffer = m_slot_buffers[id];
++		DiagNoteUnmark(buffer.CpuAddress(), buffer.Size(), 7u, m_scheduler.CurrentTick());
+ 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+ 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+ 		Unregister(id);
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 96d9e09b..a66a2c7b 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -21,9 +21,15 @@
+ #include <mutex>
+ #include <span>
+ #include <utility>
++#include <deque>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
++
++// [diag] After a device loss: the flags of stores by address that fell outside their bound (the mapped bits, as
++// they are; see BufferCache::TakeWindowDrops).
++void DiagWindowDropsAtLoss();
+ inline uint64_t g_diag_marking_program = 0; // [diag] program whose bindings are being obtained
+ 
+ struct GraphicContext;
+@@ -114,10 +120,18 @@ public:
+ 	[[nodiscard]] bool        IsHot(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsHot(vaddr, size); }
+ 	// Copies GPU-written guest DWORDs, in order with the GPU work, from the buffers holding them into
+ 	// dst at dst_offset + 4 * index (fills: index, guest address).
++	// An entry with index UINT32_MAX is not copied into dst: its DWORD is read back for the CPU without
++	// waiting (TakeDwordReadbacks returns it once the GPU got there).
+ 	void CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst, uint64_t dst_offset);
++	// GPU thread: (guest address, value) of the read-back DWORDs whose GPU work is done, oldest first.
++	void TakeDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out);
++	// GPU thread: the flags shaders set for stores by address outside their bound (the last 1024 bits of the
++	// write-tracking bitmap, which no guest page reaches: bit of page 2^28 - 1 - (shader hash & 1023)); cleared.
++	void TakeWindowDrops(std::vector<uint32_t>& slots);
+ 	// [diag] Describes the tracking state of a range and reads what the GPU buffer holds there
+ 	// (copy + wait), for comparing with what a CPU read returned.
+ 	void                   DiagDescribe(uint64_t vaddr, uint64_t size);
++	void                   DiagStalePage(uint64_t vaddr); // [diag]
+ 	bool                   DiagReadGpuBuffer(uint64_t vaddr, uint64_t size, void* out);
+ 	[[nodiscard]] uint64_t WriteTrackAddress() const;
+ 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
+@@ -315,6 +329,16 @@ private:
+ 	void DownloadTrackedNow(uint64_t vaddr, uint64_t size);
+ 	void PublishPendingCollects();
+ 	std::unique_ptr<Buffer>                           m_write_track;
++	// CopyGpuDwords' read-backs: a ring of DWORDs in a host-visible buffer.
++	struct DwordReadback {
++		uint64_t address, tick;
++		uint32_t slot;
++	};
++	static constexpr uint32_t                         DwordReadbackSlots = 1u << 15u;
++	std::unique_ptr<Buffer>                           m_dword_readback;
++	std::deque<DwordReadback>                         m_dword_readbacks;
++	std::unordered_map<uint64_t, uint64_t>            m_dword_readback_tick; // address -> tick + 1 of its last read-back
++	uint32_t                                          m_dword_readback_next = 0;
+ 	// One per TileManager::ColorClearSlots key slot.
+ 	std::array<RangeSet, 8>                           m_checked_color_metadata;
+ 	MemoryTracker                                     m_memory_tracker;
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index 615849cd..647b61e7 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -1600,6 +1600,7 @@ void DiagBreadcrumbReport() {
+ 		std::fprintf(stderr, "[diag]   #%u %s 0x%016llx 0x%016llx (%u, %u, %u)\n", c.id, kinds[c.kind < 7u ? c.kind : 0u],
+ 		             static_cast<unsigned long long>(c.a), static_cast<unsigned long long>(c.b), c.x, c.y, c.z);
+ 	}
++	DiagWindowDropsAtLoss();
+ 	std::fflush(stderr);
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 5d1fe7a7..ad0c1e38 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -26,8 +26,10 @@
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/shader/recompiler/ShaderRecompiler.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+ #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
++#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+ #include "graphics/shader/shader.h"
+ #include "kernel/memory.h"
+ 
+@@ -131,7 +133,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+                     bool tracked = false) {
+ 	buffer_offset = 0;
+ 
+-	const auto& [address, size, id] = source;
++	const auto  address = source.address;
++	const auto  size    = source.size;
++	const auto& id      = source.id;
+ 	if (address == 0 || size == 0) {
+ 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
+ 		return {nullptr, 0, vk::WholeSize};
+@@ -161,9 +165,25 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 			uint32_t pc;
+ 			uint64_t binds = 0, backed = 0, marked = 0, pages = 0, pages_missing = 0, bytes = 0, max_size = 0;
+ 			uint64_t last_address = 0, last_size = 0, moved = 0;
++			uint64_t covered = 0, covered_by = 0, covered_age = 0, cpu_pending = 0, same_as_own_last = 0;
++			// The covering binding's size and where the range lies in it; and per base address of the range: does
++			// the range ever grow beyond the largest one seen at that base (could the host bind that hull)?
++			uint64_t cover_bytes = 0, cover_min = UINT64_MAX, cover_max = 0, cover_offset = 0;
++			uint64_t hull_first = 0, hull_grew = 0, hull_grew_bytes = 0, hull_bases = 0;
+ 		};
++		// The written bindings before this one (any program), newest last: was the watched range inside a range
++		// ANOTHER program bound as written shortly before (that binding uploaded what the CPU had pending there
++		// and marked it)?
++		struct Written {
++			uint64_t begin = 0, end = 0, program = 0;
++		};
++		constexpr size_t       Ring = 8192;
++		static std::vector<Written> ring(Ring);
++		static uint64_t             ring_next = 0;
+ 		static Watched watched[] = {{0xa19405f3da6f63beull, 644}, {0xd18adac417c5bda2ull, 1400}, {0xf733f4ddd4c445ccull, 92},
+-		                            {0x1877cfd510b8e088ull, 356}, {0xcb9ae72eee6f8215ull, 356}, {0x78272daf629b667cull, 320}};
++		                            {0x1877cfd510b8e088ull, 356}, {0xcb9ae72eee6f8215ull, 356}, {0x78272daf629b667cull, 320},
++		                            {0xfb3ca6c727da6121ull, 184}};
++		static std::unordered_map<uint64_t, uint64_t> hulls[std::size(watched)]; // base -> largest size seen
+ 		if (on && resource.written) {
+ 			for (auto& w: watched) {
+ 				if (w.program != g_diag_last_bind_program || w.pc != resource.first_use_pc) continue;
+@@ -181,7 +201,31 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 				w.moved += w.last_address != address || w.last_size != size ? 1u : 0u;
+ 				w.last_address = address;
+ 				w.last_size    = size;
++				w.cpu_pending += cache.IsRegionCpuModified(address, size) ? 1u : 0u;
++				for (uint64_t back = 1; back <= Ring && back <= ring_next; ++back) {
++					const auto& earlier = ring[(ring_next - back) % Ring];
++					if (earlier.program == w.program || earlier.begin > address || earlier.end < address + size) continue;
++					w.covered++;
++					w.covered_by = earlier.program;
++					w.covered_age += back;
++					w.cover_bytes += earlier.end - earlier.begin;
++					w.cover_min = std::min(w.cover_min, earlier.end - earlier.begin);
++					w.cover_max = std::max(w.cover_max, earlier.end - earlier.begin);
++					w.cover_offset += address - earlier.begin;
++					break;
++				}
++				auto& hull = hulls[&w - watched];
++				if (hull.size() > (size_t {1} << 18u)) hull.clear();
++				if (const auto [seen, fresh] = hull.try_emplace(address, size); fresh) {
++					w.hull_first++;
++				} else if (size > seen->second) {
++					w.hull_grew++;
++					w.hull_grew_bytes += size - seen->second;
++					seen->second = size;
++				}
++				w.hull_bases = hull.size();
+ 			}
++			ring[ring_next++ % Ring] = {address, address + size, g_diag_last_bind_program};
+ 			static auto last = std::chrono::steady_clock::now();
+ 			if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(2)) {
+ 				last = now;
+@@ -189,11 +233,24 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 					if (w.binds == 0u) continue;
+ 					std::fprintf(stderr, "[diag] window 2s: 0x%016llx pc %u: %llu bindings, %llu with every page already in a cache "
+ 					             "buffer (%llu of %llu pages missing), %llu already marked GPU-written; %llu bytes on average, "
+-					             "largest %llu; last 0x%llx + 0x%llx; differs from the binding before %llu times\n",
++					             "largest %llu; last 0x%llx + 0x%llx; differs from the binding before %llu times; inside a range "
++					             "another program bound as written before: %llu (last by 0x%016llx, %llu written bindings back on "
++					             "average); with CPU changes pending in the range: %llu\n",
+ 					             (unsigned long long)w.program, w.pc, (unsigned long long)w.binds, (unsigned long long)w.backed,
+ 					             (unsigned long long)w.pages_missing, (unsigned long long)w.pages, (unsigned long long)w.marked,
+ 					             (unsigned long long)(w.bytes / w.binds), (unsigned long long)w.max_size,
+-					             (unsigned long long)w.last_address, (unsigned long long)w.last_size, (unsigned long long)w.moved);
++					             (unsigned long long)w.last_address, (unsigned long long)w.last_size, (unsigned long long)w.moved,
++					             (unsigned long long)w.covered, (unsigned long long)w.covered_by,
++					             (unsigned long long)(w.covered != 0u ? w.covered_age / w.covered : 0u), (unsigned long long)w.cpu_pending);
++					std::fprintf(stderr, "[diag] window cover 2s: 0x%016llx pc %u: covering binding %llu bytes on average (%llu .. %llu), "
++					             "the range begins %llu bytes into it on average; per base address (%llu bases known): %llu first "
++					             "sights, %llu times larger than ever seen at that base (by %llu bytes on average)\n",
++					             (unsigned long long)w.program, w.pc,
++					             (unsigned long long)(w.covered != 0u ? w.cover_bytes / w.covered : 0u),
++					             (unsigned long long)(w.covered != 0u ? w.cover_min : 0u), (unsigned long long)w.cover_max,
++					             (unsigned long long)(w.covered != 0u ? w.cover_offset / w.covered : 0u),
++					             (unsigned long long)w.hull_bases, (unsigned long long)w.hull_first, (unsigned long long)w.hull_grew,
++					             (unsigned long long)(w.hull_grew != 0u ? w.hull_grew_bytes / w.hull_grew : 0u));
+ 					const auto program = w.program;
+ 					const auto pc      = w.pc;
+ 					w                  = {program, pc};
+@@ -202,8 +259,12 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 			}
+ 		}
+ 	}
++	// A buffer the shader writes by address while a load that forms its V# does not wait (file
++	// C:/Dev/kyty_window_nowait_on): the size is the one the GPU had about a frame ago. The host binds and marks
++	// the largest range seen at this base, so a count that goes up and down stays inside it.
++	const uint64_t marked_size = size;
+ 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
+-	    address, size, resource.written,
++	    address, marked_size, resource.written,
+ 	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, tracked);
+ 	const auto aligned_offset = Common::AlignDown(offset, alignment);
+ 	const auto adjustment     = offset - aligned_offset;
+@@ -214,7 +275,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	buffer_offset = static_cast<uint32_t>(adjustment);
+ 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
+ 	if (resource.written) {
+-		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
++		static const bool notex = [] {
++			const char* value = std::getenv("KYTY_WINDOW_NOTEX");
++			return value != nullptr && value[0] == '1';
++		}();
++		if (!(notex && source.bound)) context.GetTextureCache().InvalidateMemoryFromGPU(address, marked_size);
+ 	}
+ 	return result;
+ }
+@@ -991,6 +1056,28 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
+ 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
+ 			const auto address = descriptor.Base48();
+ 			auto size = BufferBindingSize(metadata, descriptor);
++			if (metadata.by_address && metadata.written) {
++				// A load that forms this V# did not wait for the GPU: the walker's bound is bound instead of the
++				// V#'s range (and the shader is held to it). Else the V# is the GPU's: the walker learns from it.
++				const ShaderRecompiler::IR::ResourceSnapshot::WindowBound* bound = nullptr;
++				for (const auto& candidate: snapshot.window_bounds)
++					if (candidate.source == metadata.source) bound = &candidate;
++				// [diag] KYTY_WINDOW_NOBIND=1: the bound is not bound (the V# of the last value the walker saw is, as
++				// stage 2 did): does the hang need the megabytes the host binds, or only the missing wait?
++				static const bool nobind = [] {
++					const char* value = std::getenv("KYTY_WINDOW_NOBIND");
++					return value != nullptr && value[0] == '1';
++				}();
++				if (nobind) bound = nullptr;
++				// [diag] KYTY_WINDOW_NOTEX=1: the texture cache is not told about the bound (NativeStorageBuffer).
++				if (bound != nullptr) {
++					source       = {bound->begin, bound->size, cache.FindBuffer(bound->begin, bound->size)};
++					source.bound = true;
++					continue;
++				}
++				if (address != 0 && size != 0)
++					ShaderRecompiler::IR::SrtWalkerNoteWindowRange(program.shader_hash, metadata.source, address, address + size);
++			}
+ 			if (address == 0 || size == 0) {
+ 				source = {};
+ 				continue;
+@@ -1022,6 +1109,20 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
+ 					if (logged++ < 10u)
+ 						std::fprintf(stderr, "[diag] buffer 0x%llx (sentinel size): base not mapped, bound as null (program 0x%016llx)\n",
+ 						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(program.shader_hash));
++					{
++						const auto& raw = snapshot.buffers[resource];
++						std::fprintf(stderr, "[diag]   resource %u pc %u by_address %d written %d source %u, %zu bounds in the walk; V# words:",
++						             resource, metadata.first_use_pc, metadata.by_address ? 1 : 0, metadata.written ? 1 : 0,
++						             metadata.source, snapshot.window_bounds.size());
++						for (uint32_t word = 0; word < raw.dword_count && word < 8u; ++word) std::fprintf(stderr, " %08x", static_cast<unsigned>(raw.dwords[word]));
++						std::fprintf(stderr, "\n");
++						ShaderRecompiler::IR::SrtWalkerDiagDumpWalk("sentinel buffer not mapped");
++					{
++						static uint32_t described = 0;
++						if (const auto load = ShaderRecompiler::IR::SrtWalkerDiagFirstLoad(); load != 0u && described++ < 3u)
++							cache.DiagStalePage(load);
++					}
++					}
+ 					source = {};
+ 					continue;
+ 				}
+@@ -1040,6 +1141,20 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
+ 						std::fprintf(stderr, "[diag] buffer 0x%llx size 0x%llx: base not mapped, bound as null (program 0x%016llx)\n",
+ 						             static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+ 						             static_cast<unsigned long long>(program.shader_hash));
++					{
++						const auto& raw = snapshot.buffers[resource];
++						std::fprintf(stderr, "[diag]   resource %u pc %u by_address %d written %d source %u, %zu bounds in the walk; V# words:",
++						             resource, metadata.first_use_pc, metadata.by_address ? 1 : 0, metadata.written ? 1 : 0,
++						             metadata.source, snapshot.window_bounds.size());
++						for (uint32_t word = 0; word < raw.dword_count && word < 8u; ++word) std::fprintf(stderr, " %08x", static_cast<unsigned>(raw.dwords[word]));
++						std::fprintf(stderr, "\n");
++						ShaderRecompiler::IR::SrtWalkerDiagDumpWalk("buffer not mapped");
++					{
++						static uint32_t described = 0;
++						if (const auto load = ShaderRecompiler::IR::SrtWalkerDiagFirstLoad(); load != 0u && described++ < 3u)
++							cache.DiagStalePage(load);
++					}
++					}
+ 					source = {};
+ 					continue;
+ 				}
+@@ -1139,6 +1254,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		uint32_t   buffer_offset = 0;
+ 		const auto& source       = prepared.buffer_sources[index];
+ 		OverlapNoteBuffer(source.address, source.size, resource.written);
++		// (A bound of a buffer written by address is bound like every other small written range: marked whole, at
++		// once. As a tracked binding its pages would only count as GPU-written after the next bitmap scan, and
++		// the walker's check of a page - the tracker's bit - sent the next shader's loads to stale guest memory:
++		// garbage V#, GPU hang, title 2026-12-23.)
+ 		const bool tracked = resource.written && resource.track_writes &&
+ 		                     track != ShaderRecompiler::IR::PushData::NoStart &&
+ 		                     m_context.GetBufferCache().WriteTrackAddress() != 0u &&
+@@ -1155,6 +1274,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 			prepared.shader_data[track + 2u + 2u * index] = static_cast<uint32_t>(base);
+ 			prepared.shader_data[track + 3u + 2u * index] = static_cast<uint32_t>(base >> 32u);
+ 		}
++		if (resource.by_address && resource.written && track != ShaderRecompiler::IR::PushData::NoStart) {
++			// The bound the shader holds its stores by address to (StoreIndirectBuffer); 0: none.
++			// [diag] KYTY_WINDOW_NOCLAMP=1: the shader is not held to the bound (to tell a clamp fault from an effect of
++			// the host binding the bound).
++			static const bool noclamp = [] {
++				const char* value = std::getenv("KYTY_WINDOW_NOCLAMP");
++				return value != nullptr && value[0] == '1';
++			}();
++			const auto slot = source.bound && !noclamp ? source.address | ((source.size >> 12u) << 40u) : uint64_t {0};
++			prepared.shader_data[track + 2u + 2u * index] = static_cast<uint32_t>(slot);
++			prepared.shader_data[track + 3u + 2u * index] = static_cast<uint32_t>(slot >> 32u);
++		}
+ 		{
+ 			// [diag] Buffer bindings of the program named by KYTY_DIAG_DUMP_HASH (first 64).
+ 			static const uint64_t dump_hash = [] {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index 9d3529ca..e10294fa 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -31,6 +31,8 @@ struct PreparedBindings {
+ 		uint64_t address = 0;
+ 		uint64_t size    = 0;
+ 		BufferId id;
++		// The range is a bound for a buffer the shader writes by address (ResourceSnapshot::window_bounds).
++		bool bound = false;
+ 	};
+ 	// What an image was resolved from; the module id fixes its resource.
+ 	struct ImageSource {
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index f74af53d..1e360a0e 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -464,6 +464,10 @@ struct MemoryResourceAccess {
+ // Write tracking (WriteTrackCoverage): marks the 4 KB guest page of a written element.
+ void RecordTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, uint32_t index);
+ void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte);
++// The same for a store by guest address (IR::MemoryInfo::window): address is a U64 id, enabled a bool id (only
++// where the host bound the buffer as a tracked range: a bit set under an untracked binding would outlive its
++// download and call the page GPU-written at the next tracked binding of it).
++void RecordAddressWrite(EmitterState& state, uint32_t address, uint32_t enabled);
+ 
+ // default_id, when nonzero, is the value id for keys the mapping does not list.
+ uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 4711b3b7..6184af74 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
++#include "graphics/shader/recompiler/ShaderRecompiler.h"
+ 
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+@@ -675,9 +676,30 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem)
+ 	});
+ }
+ 
++// An atomic on a buffer the shader accesses by address (IR::MemoryInfo::window): {the access is in the V#'s bounds
++// and in the bound the host gave, the DWORD's guest address}.
++std::pair<uint32_t, uint32_t> IndirectAtomicTarget(ValueEmitContext& ctx, const IR::Inst& inst);
++
+ template <typename Fn>
+ uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
+                           const IR::MemoryInfo& mem, Fn&& operation) {
++	if (mem.kind == IR::ResourceKind::IndirectBuffer) {
++		auto& state = ctx.state;
++		return EmitValueOrZeroIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
++			const auto target    = IndirectAtomicTarget(ctx, inst);
++			const auto in_bounds = target.first;
++			const auto address   = target.second;
++			return EmitValueOrZeroIfCondition(state, in_bounds, [&]() {
++				const auto bda     = GetBdaPointer(state, address);
++				const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
++				return EmitValueOrZeroIfCondition(state, present, [&]() {
++					const auto pointer = state.builder.AllocateId();
++					state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
++					return operation(pointer);
++				});
++			});
++		});
++	}
+ 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+ 		auto index = DwordIndex(ctx, inst, mem);
+ 		if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
+@@ -1022,6 +1044,51 @@ uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess&
+ 	return in_bounds;
+ }
+ 
++// By-address windows: holds an access that writes to the bound the host gave the buffer for this dispatch (a load
++// that forms its V# did not wait; see StoreIndirectBuffer). Returns in_bounds restricted to the bound; an access
++// that is dropped for it sets the shader's flag bit (BufferCache::TakeWindowDrops).
++uint32_t WindowClamp(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t address, uint32_t in_bounds) {
++	auto&       state    = ctx.state;
++	const auto  track    = state.program.bindings.write_track_dword;
++	const auto& metadata = state.program.info.buffers.at(ctx.Memory(inst).resource);
++	if (track == IR::PushData::NoStart || metadata.descriptor_index == UINT32_MAX) return in_bounds;
++	const auto slot  = PackU64(state, EmitShaderDataDwordLoad(state, track + 2u + 2u * metadata.descriptor_index),
++	                           EmitShaderDataDwordLoad(state, track + 3u + 2u * metadata.descriptor_index));
++	const auto pages = Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u));
++	const auto first = Binary(state, spv::OpBitwiseAnd, TypeU64(state), slot, ConstantU64(state, (uint64_t {1} << 40u) - 1u));
++	const auto end   = Binary(state, spv::OpIAdd, TypeU64(state), first,
++	                          Binary(state, spv::OpShiftLeftLogical, TypeU64(state), pages, ConstantU64(state, 12u)));
++	const auto unbounded = Binary(state, spv::OpIEqual, TypeBool(state), pages, ConstantU64(state, 0u));
++	const auto inside    = Binary(state, spv::OpLogicalAnd, TypeBool(state),
++	                              Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, first),
++	                              Binary(state, spv::OpULessThan, TypeBool(state), address, end));
++	const auto allowed = Binary(state, spv::OpLogicalOr, TypeBool(state), unbounded, inside);
++	const auto dropped = Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds,
++	                            Unary(state, spv::OpLogicalNot, TypeBool(state), allowed));
++	EmitIfCondition(state, dropped, [&]() {
++		const auto bitmap = PackU64(state, EmitShaderDataDwordLoad(state, track), EmitShaderDataDwordLoad(state, track + 1u));
++		EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), bitmap, ConstantU64(state, 0u)), [&]() {
++			const uint64_t page   = (ShaderRecompiler::WriteTrackCoverage >> 12u) - 1u - (state.program.shader_hash & 1023u);
++			const auto     target = Binary(state, spv::OpIAdd, TypeU64(state), bitmap, ConstantU64(state, (page >> 5u) * 4u));
++			const auto     flag   = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), target);
++			state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(), flag,
++			                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
++			                          ConstantU32(state, 1u << static_cast<uint32_t>(page & 31u)));
++		});
++	});
++	return Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds, allowed);
++}
++
++std::pair<uint32_t, uint32_t> IndirectAtomicTarget(ValueEmitContext& ctx, const IR::Inst& inst) {
++	auto&      state        = ctx.state;
++	const auto buffer       = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst));
++	const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
++	const auto address      = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address, ConstantU64(state, ~uint64_t {3}));
++	const auto in_bounds    = AndCondition(
++	    state, valid_format, IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, 4u), false));
++	return {WindowClamp(ctx, inst, address, in_bounds), address};
++}
++
+ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
+                             uint32_t bits, uint32_t components, bool coherent) {
+ 	auto& state = ctx.state;
+@@ -1826,6 +1893,22 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
+ 		const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
+ 		const auto base         = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
+ 		                                 ConstantU64(state, ~uint64_t {3}));
++		// The bound the host gave this buffer for this dispatch (a load that forms its V# did not wait): first
++		// byte in the low 40 bits, pages above; 0 = none, the host bound the V#'s own range. A store outside is
++		// dropped and flagged (BufferCache::TakeWindowDrops) - the buffer cache knows nothing of memory out there.
++		const auto  track    = state.program.bindings.write_track_dword;
++		const auto& metadata = state.program.info.buffers.at(ctx.Memory(inst).resource);
++		const bool  bounded  = track != IR::PushData::NoStart && metadata.descriptor_index != UINT32_MAX;
++		uint32_t    first = 0, end = 0, unbounded = 0;
++		if (bounded) {
++			const auto slot  = PackU64(state, EmitShaderDataDwordLoad(state, track + 2u + 2u * metadata.descriptor_index),
++			                           EmitShaderDataDwordLoad(state, track + 3u + 2u * metadata.descriptor_index));
++			const auto pages = Binary(state, spv::OpShiftRightLogical, TypeU64(state), slot, ConstantU64(state, 40u));
++			first     = Binary(state, spv::OpBitwiseAnd, TypeU64(state), slot, ConstantU64(state, (uint64_t {1} << 40u) - 1u));
++			end       = Binary(state, spv::OpIAdd, TypeU64(state), first,
++			                   Binary(state, spv::OpShiftLeftLogical, TypeU64(state), pages, ConstantU64(state, 12u)));
++			unbounded = Binary(state, spv::OpIEqual, TypeBool(state), pages, ConstantU64(state, 0u));
++		}
+ 		for (uint32_t component = 0; component < components; ++component) {
+ 			auto data = composite;
+ 			if (components != 1u) {
+@@ -1835,8 +1918,30 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
+ 			const auto address = component == 0u ? base
+ 			                                     : Binary(state, spv::OpIAdd, TypeU64(state), base,
+ 			                                              ConstantU64(state, component * 4u));
+-			const auto in_bounds = AndCondition(
++			auto in_bounds = AndCondition(
+ 			    state, valid_format, IndirectBufferInBounds(state, buffer, component * 4u, ConstantU32(state, 4u), false));
++			if (bounded) {
++				const auto inside = Binary(state, spv::OpLogicalAnd, TypeBool(state),
++				                           Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, first),
++				                           Binary(state, spv::OpULessThan, TypeBool(state), address, end));
++				const auto allowed = Binary(state, spv::OpLogicalOr, TypeBool(state), unbounded, inside);
++				const auto dropped = Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds,
++				                            Unary(state, spv::OpLogicalNot, TypeBool(state), allowed));
++				if (component == 0u) {
++					EmitIfCondition(state, dropped, [&]() {
++						const auto bitmap = PackU64(state, EmitShaderDataDwordLoad(state, track), EmitShaderDataDwordLoad(state, track + 1u));
++						EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), bitmap, ConstantU64(state, 0u)), [&]() {
++							const uint64_t page   = (ShaderRecompiler::WriteTrackCoverage >> 12u) - 1u - (state.program.shader_hash & 1023u);
++							const auto     target = Binary(state, spv::OpIAdd, TypeU64(state), bitmap, ConstantU64(state, (page >> 5u) * 4u));
++							const auto     flag   = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), target);
++							state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(), flag,
++							                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
++							                          ConstantU32(state, 1u << static_cast<uint32_t>(page & 31u)));
++						});
++					});
++				}
++				in_bounds = Binary(state, spv::OpLogicalAnd, TypeBool(state), in_bounds, allowed);
++			}
+ 			EmitIfCondition(state, in_bounds, [&]() {
+ 				const auto bda     = GetBdaPointer(state, address);
+ 				const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
+@@ -1845,6 +1950,10 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
+ 					state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
+ 					constexpr uint32_t alignment = sizeof(uint32_t);
+ 					state.builder.AddFunction(spv::OpStore, pointer, data, spv::MemoryAccessAlignedMask, alignment);
++					// The host may bind an older, smaller range for this buffer (a load that forms its V# did
++					// not wait): the store itself says which page it wrote (first and last dword of the store).
++					// (No write-tracking bit: the host marks the buffer's range, or its bound, whole. RecordAddressWrite
++					// is for a binding the host makes a tracked one.)
+ 				});
+ 			});
+ 		}
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+index 11315d61..11cc6670 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+@@ -398,15 +398,11 @@ uint32_t EmitStorageElementInBounds(EmitterState& state, const MemoryResourceAcc
+ 	return EmitMemoryElementInBounds(state, access, index);
+ }
+ 
+-void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte) {
+-	if (access.track_base == 0u) return;
++// Sets the write-tracking bit of the guest page of address (a U64 id) where enabled is true.
++static void RecordTrackedPage(EmitterState& state, uint32_t address, uint32_t enabled) {
+ 	const auto track   = state.program.bindings.write_track_dword;
+-	const auto address = Binary(state, spv::OpIAdd, TypeU64(state), access.track_base,
+-	                            Unary(state, spv::OpUConvert, TypeU64(state), byte));
+ 	const auto page    = Binary(state, spv::OpShiftRightLogical, TypeU64(state), address, ConstantU64(state, 12u));
+-	// The host passes 0 for a binding it marks whole: its pages are downloaded anyway.
+-	const auto valid = Binary(state, spv::OpLogicalAnd, TypeBool(state),
+-	                          Binary(state, spv::OpINotEqual, TypeBool(state), access.track_base, ConstantU64(state, 0u)),
++	const auto valid = Binary(state, spv::OpLogicalAnd, TypeBool(state), enabled,
+ 	                          Binary(state, spv::OpULessThan, TypeBool(state), page,
+ 	                                 ConstantU64(state, ShaderRecompiler::WriteTrackCoverage >> 12u)));
+ 	EmitIfCondition(state, valid, [&] {
+@@ -451,6 +447,25 @@ void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& acc
+ 	});
+ }
+ 
++void RecordTrackedWriteByte(EmitterState& state, const MemoryResourceAccess& access, uint32_t byte) {
++	if (access.track_base == 0u) return;
++	const auto address = Binary(state, spv::OpIAdd, TypeU64(state), access.track_base,
++	                            Unary(state, spv::OpUConvert, TypeU64(state), byte));
++	// The host passes 0 for a binding it marks whole: its pages are downloaded anyway.
++	RecordTrackedPage(state, address,
++	                  Binary(state, spv::OpINotEqual, TypeBool(state), access.track_base, ConstantU64(state, 0u)));
++}
++
++void RecordAddressWrite(EmitterState& state, uint32_t address, uint32_t enabled) {
++	const auto track = state.program.bindings.write_track_dword;
++	if (track == IR::PushData::NoStart) return;
++	// The bitmap's address is 0 when write tracking is not compiled in or the host has none.
++	const auto bitmap = PackU64(state, EmitShaderDataDwordLoad(state, track), EmitShaderDataDwordLoad(state, track + 1u));
++	RecordTrackedPage(state, address,
++	                  Binary(state, spv::OpLogicalAnd, TypeBool(state), enabled,
++	                         Binary(state, spv::OpINotEqual, TypeBool(state), bitmap, ConstantU64(state, 0u))));
++}
++
+ void RecordTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, uint32_t index) {
+ 	if (access.track_base == 0u) return;
+ 	const auto shift = static_cast<uint32_t>(std::countr_zero(std::max(access.element_bits / 8u, 1u)));
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index c2b11a81..592caf1a 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -275,7 +275,8 @@ void DefineDescriptors(EmitterState& state) {
+ 		bindings.memory_offset_dword += 2u;
+ 	}
+ 	if (std::ranges::any_of(info.buffers, [](const auto& buffer) {
+-		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
++		    // (a buffer written by address records its pages too: RecordAddressWrite)
++		    return (buffer.track_writes || (buffer.by_address && buffer.written)) && buffer.descriptor_index != UINT32_MAX;
+ 	    })) {
+ 		bindings.write_track_dword = bindings.memory_offset_dword;
+ 		bindings.memory_offset_dword += 2u + 2u * counts[static_cast<size_t>(Kind::Buffers)];
+@@ -789,11 +790,11 @@ void DefineModule(EmitterState& state) {
+ 	    state.program.info.uses_device_address || state.program.info.ray_query ||
+ 	    (state.program.stage == ShaderType::Mesh && DiagMeshCounterAddress() != 0) ||
+ 	    std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
+-		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
++		    return (buffer.track_writes || (buffer.by_address && buffer.written)) && buffer.descriptor_index != UINT32_MAX;
+ 	    }) ||
+ 	    state.program.info.uses_dispatch_threads;
+ 	if (std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
+-		    return buffer.track_writes && buffer.descriptor_index != UINT32_MAX;
++		    return (buffer.track_writes || (buffer.by_address && buffer.written)) && buffer.descriptor_index != UINT32_MAX;
+ 	    })) {
+ 		// RecordTrackedWriteByte combines a wave's bits.
+ 		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+diff --git a/src/graphics/shader/recompiler/ir/Program.cpp b/src/graphics/shader/recompiler/ir/Program.cpp
+index 61d8b37f..e6e74f2c 100644
+--- a/src/graphics/shader/recompiler/ir/Program.cpp
++++ b/src/graphics/shader/recompiler/ir/Program.cpp
+@@ -459,7 +459,8 @@ void ValidateProgram(const Program& program) {
+ 				}
+ 				if (memory.kind == ResourceKind::IndirectBuffer &&
+ 				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode()) &&
+-				    !(memory.window && memory.SupportsIndirectBufferStore(inst.GetOpcode()))) {
++				    !(memory.window && (memory.SupportsIndirectBufferStore(inst.GetOpcode()) ||
++				                        memory.SupportsIndirectBufferAtomic(inst.GetOpcode())))) {
+ 					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
+ 					            "or formatted DWORD load");
+ 				}
+diff --git a/src/graphics/shader/recompiler/ir/ResourceSnapshot.h b/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
+index 13e513d9..c88cf431 100644
+--- a/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
++++ b/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
+@@ -42,6 +42,13 @@ struct ResourceSnapshot {
+ 	// GPU-written and only the shader uses them, so the renderer copies them on the GPU into the
+ 	// uploaded flat buffer instead of the host waiting for the GPU to read them.
+ 	std::vector<std::pair<uint32_t, uint64_t>> gpu_fills;
++	// Buffers written by address whose V# was formed without waiting for the GPU: the range the renderer binds
++	// and holds the shader to instead of the V#'s own (descriptor source, first byte, bytes; whole pages).
++	struct WindowBound {
++		uint32_t source = 0;
++		uint64_t begin = 0, size = 0;
++	};
++	std::vector<WindowBound> window_bounds;
+ };
+ 
+ } // namespace Libs::Graphics::ShaderRecompiler::IR
+diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
+index 7c36156d..d1c3fc5e 100644
+--- a/src/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -103,6 +103,27 @@ struct MemoryInfo {
+ 		        opcode == ValueOpcode::StoreBufferU32x3 || opcode == ValueOpcode::StoreBufferU32x4);
+ 	}
+ 
++	// The atomics the by-address path supports: the 32-bit ones on raw DWORDs.
++	[[nodiscard]] bool SupportsIndirectBufferAtomic(ValueOpcode opcode) const {
++		if (data_bits != 32u || formatted || typed) return false;
++		switch (opcode) {
++			case ValueOpcode::BufferAtomicSwap32:
++			case ValueOpcode::BufferAtomicCmpSwap32:
++			case ValueOpcode::BufferAtomicIAdd32:
++			case ValueOpcode::BufferAtomicISub32:
++			case ValueOpcode::BufferAtomicSMin32:
++			case ValueOpcode::BufferAtomicUMin32:
++			case ValueOpcode::BufferAtomicSMax32:
++			case ValueOpcode::BufferAtomicUMax32:
++			case ValueOpcode::BufferAtomicAnd32:
++			case ValueOpcode::BufferAtomicOr32:
++			case ValueOpcode::BufferAtomicXor32:
++			case ValueOpcode::BufferAtomicFMin32:
++			case ValueOpcode::BufferAtomicFMax32: return true;
++			default: return false;
++		}
++	}
++
+ 	bool operator==(const MemoryInfo& other) const = default;
+ };
+ 
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index 5fb6b589..9ef3caba 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -3105,6 +3105,7 @@ bool MaterializeImpl(const ResourcePlan& program, const SrtRuntime& runtime,
+ 		snapshot.flattened_srt = prewalk->flat;
+ 		if (capture_reads) reads.insert(reads.end(), prewalk->reads.begin(), prewalk->reads.end());
+ 		snapshot.gpu_fills.clear();
++		snapshot.window_bounds.clear();
+ 		walked = true;
+ 		diag_scope.Mark(1);
+ 	} else {
+@@ -3112,6 +3113,8 @@ bool MaterializeImpl(const ResourcePlan& program, const SrtRuntime& runtime,
+ 		walked = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
+ 		diag_scope.Mark(1); // [diag] walker
+ 		snapshot.gpu_fills = SrtWalkerTakeGpuFills();
++		SrtWalkerShadowPoke(snapshot.flattened_srt);
++		snapshot.window_bounds = SrtWalkerTakeWindowBounds();
+ 		SrtWalkerAllowGpuFills(false);
+ 		if (SrtWalkerYielded()) return false; // abandoned for a queue yield: the dispatch runs again later
+ 	}
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+index 5e7a70d9..c54674db 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+@@ -4799,8 +4799,10 @@ private:
+ 				                    memory.SupportsIndirectBufferLoad(op);
+ 				const bool store  = access == BufferAccess::Write && memory.kind == ResourceKind::Buffer &&
+ 				                    memory.SupportsIndirectBufferStore(op);
++				const bool atomic = access == BufferAccess::Atomic && memory.kind == ResourceKind::Buffer &&
++				                    memory.SupportsIndirectBufferAtomic(op);
+ 				seen.loads_only = seen.loads_only && direct && load;
+-				seen.supported  = seen.supported && direct && (load || store);
++				seen.supported  = seen.supported && direct && (load || store || atomic);
+ 				seen.first_pc = std::min(seen.first_pc, flags.pc);
+ 				seen.loads++;
+ 			}
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+index 19ffc6b9..1937f69e 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+@@ -254,6 +254,8 @@ thread_local uint8_t t_last_site_uses = 0;
+ // GPU copy of shader-only flat DWORDs (MaterializeResources' walk only).
+ thread_local bool                                       t_allow_gpu_fills = false;
+ thread_local std::vector<std::pair<uint32_t, uint64_t>> t_gpu_fills;
++// [diag] KYTY_WINDOW_SHADOW=3/4: (flat DWORD index, value) written over the walk's flat table afterwards.
++thread_local std::vector<std::pair<uint32_t, uint32_t>> t_shadow_pokes;
+ 
+ class RuntimeValidator {
+ public:
+@@ -1670,7 +1672,10 @@ void WalkerCompiler::ClassifyLoads(const std::vector<Operand>& conditions, const
+ 		if (found == indices.end()) continue;
+ 		site.uses    = use[found->second];
+ 		site.sources = node_sources[found->second];
+-		if (site.uses == UseFlat) site.flat = identity[found->second];
++		// (Also for a load whose value forms a descriptor besides: a load that does not wait - WindowSiteFlat - leaves
++		// its flat slots to the GPU like one that only fills flat slots. Without them the shader formed its V# from
++		// the walker's older value: every no-wait run up to 2026-12-24 hung the GPU on exactly that.)
++		if ((site.uses & UseFlat) != 0u) site.flat = identity[found->second];
+ 	}
+ 	std::sort(sites.begin(), sites.end());
+ 	std::scoped_lock lock(g_load_sites_mutex);
+@@ -1879,7 +1884,38 @@ namespace {
+ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip);
+ } // namespace
+ 
++// [diag] The slow loads of the running walk (address, value, 1 = did not wait: by-address window), for the dump
++// the renderer asks for when a V# of the walk turns out to be garbage.
++struct DiagWalkLoad {
++	uint64_t address = 0;
++	uint32_t value = 0, nowait = 0;
++};
++static std::vector<DiagWalkLoad> g_diag_walk_loads;
++static bool                      g_diag_load_nowait = false;
++static uint32_t SrtWalkerSlowLoadImpl(uint64_t address, uint64_t rip);
++
+ uint32_t SrtWalkerSlowLoad(uint64_t address, uint64_t rip) {
++	g_diag_load_nowait = false;
++	const auto value = SrtWalkerSlowLoadImpl(address, rip);
++	if (!t_walk_worker && g_diag_walk_loads.size() < 512u) g_diag_walk_loads.push_back({address, value, g_diag_load_nowait ? 1u : 0u});
++	return value;
++}
++
++uint64_t SrtWalkerDiagFirstLoad() {
++	return g_diag_walk_loads.empty() ? 0u : g_diag_walk_loads.front().address;
++}
++
++void SrtWalkerDiagDumpWalk(const char* why) {
++	static uint32_t dumps = 0;
++	if (dumps++ >= 6u) return;
++	std::string text;
++	for (const auto& load: g_diag_walk_loads)
++		text += fmt::format(" [0x{:x} = 0x{:x}{}]", load.address, load.value, load.nowait != 0u ? " NOWAIT" : "");
++	std::fprintf(stderr, "[diag] walk dump (%s): %zu slow loads:%s\n", why, g_diag_walk_loads.size(), text.c_str());
++	std::fflush(stderr);
++}
++
++static uint32_t SrtWalkerSlowLoadImpl(uint64_t address, uint64_t rip) {
+ 	if (t_walk_worker) {
+ 		t_walk_bail = true; // the GPU thread walks this one again
+ 		return 0;
+@@ -2021,7 +2057,9 @@ void NoteDescriptorWait(uint64_t rip) {
+ 			// Written ones (they become by-address windows, see ResourceTracking.cpp) with the file
+ 			// C:/Dev/kyty_rtbufw_on in addition.
+ 			static const bool written_too = std::filesystem::exists("C:/Dev/kyty_rtbufw_on");
+-			const bool simple = !buffer.atomic && buffer.indirect_root == BufferResource::NoIndirectBuffer &&
++			// (Atomics too: ResourceTracking decides whether every access of the buffer is one the by-address path
++			// supports.)
++			const bool simple = buffer.indirect_root == BufferResource::NoIndirectBuffer &&
+ 			                    buffer.indirect_resources.empty() && !buffer.by_address;
+ 			const bool plain  = simple && (buffer.read || buffer.written) && (!buffer.written || written_too);
+ 			const bool asked  = plain && RequestRuntimeBuffer(plan.shader_hash, buffer.first_use_pc);
+@@ -2030,11 +2068,276 @@ void NoteDescriptorWait(uint64_t rip) {
+ 			             static_cast<unsigned long long>(plan.shader_hash), RuntimeBufferWaits, buffer.first_use_pc,
+ 			             buffer.read ? "R" : "", buffer.written ? "W" : "",
+ 			             asked ? "asked to be accessed by address" : plain ? "asked before" : "atomic, indirect or written: stays");
++			if (!plain)
++				std::fprintf(stderr, "[rtbuf]   pc %u: atomic %d, indirect root %d, %zu indirect resources, by address already %d, "
++				             "scalar %d, formatted %d\n", buffer.first_use_pc, buffer.atomic ? 1 : 0,
++				             buffer.indirect_root != BufferResource::NoIndirectBuffer ? 1 : 0, buffer.indirect_resources.size(),
++				             buffer.by_address ? 1 : 0, buffer.scalar ? 1 : 0, buffer.formatted ? 1 : 0);
+ 		}
+ 	}
+ 	std::fflush(stderr);
+ }
+ 
++// By-address windows without waiting (stage 2; on: the file C:/Dev/kyty_window_nowait_on). A load whose value
++// only goes to the flat table and into the V# of buffers the shader accesses by address (BufferResource::
++// by_address) need not wait for the GPU: the shader gets the real value (its flat slots are filled on the GPU,
++// as for a load that only goes to the flat table), and the host takes the newest value it knows for the range
++// it binds and marks: every such load also has its DWORD read back without waiting (BufferCache::CopyGpuDwords,
++// index UINT32_MAX), so that value is what the GPU had about a frame ago. Where the value has changed since,
++// the host binds a slightly older range for that one dispatch; the GPU reads and writes the right memory all
++// the same and records the pages it wrote in the write-tracking bitmap (RecordAddressWrite). An address that
++// never was synchronized waits once; so does one whose value is older than WindowMaxAgeNs.
++struct WindowValue {
++	uint32_t value   = 0;
++	int64_t  seen_ns = 0;
++};
++constexpr int64_t                         WindowMaxAgeNs = 400'000'000ll;
++std::unordered_map<uint64_t, WindowValue> g_window_verified; // GPU thread
++std::atomic<uint64_t> g_diag_window_nowait {0}, g_diag_window_waited {0}, g_diag_window_old {0}, g_diag_window_refreshed {0},
++    g_diag_window_changed {0};
++
++// [diag] The address of the walk's last load that forms the V# of a by-address buffer (0: none in this walk):
++// how far from it does the buffer lie (descriptors.cpp, KYTY_DIAG_WINDOW)?
++uint64_t g_diag_window_load = 0;
++
++// BOUND AND DROP: per (shader, descriptor source) where the buffer lay from the address of the walk's last load
++// that feeds the source (the object's header: known on the CPU), over the synchronized walks. Once learned, such
++// a load does not wait: the host binds [anchor + lo, anchor + hi) with a wide margin and the shader drops and
++// flags every store outside it (StoreIndirectBuffer), so nothing is written that the buffer cache does not know.
++struct WindowExtent {
++	uint32_t count = 0;
++	int64_t  lo = INT64_MAX, hi = INT64_MIN;
++	// The anchors seen, up to WindowLearned of them: a bound is only trusted for a buffer that follows its
++	// anchor at MANY places (an object's header and its records). One that was seen at a few addresses (a
++	// per-frame pointer: 0xd18a..., 13 MB off in another scene) keeps waiting - a store dropped there left a
++	// dependent dispatch hanging (title, 2026-12-23).
++	std::unordered_set<uint64_t> anchors;
++	bool                         announced = false;
++};
++struct WindowAnchor {
++	uint64_t shader_hash = 0, address = 0;
++	uint32_t source = 0, site = 0; // (site: the load's code offset - the extents are learned per load site: a
++	                               // load in another structure, megabytes away, is no anchor for the buffer)
++};
++constexpr uint32_t                             WindowLearned  = 128;
++constexpr uint64_t                             WindowMaxBound = uint64_t {32} << 20u;
++std::unordered_map<uint64_t, WindowExtent>     g_window_extents;  // GPU thread
++std::vector<WindowAnchor>                      g_window_anchors;  // of the running walk
++std::vector<ResourceSnapshot::WindowBound>     g_window_bounds;   // of the running walk
++std::unordered_set<uint64_t>                   g_window_shaders, g_window_refused;
++// The (shader, source, load site) keys whose load was ever seen reading GPU-written memory (WindowNoteAnchor).
++std::unordered_set<uint64_t>                   g_window_seen;
++std::atomic<uint64_t> g_diag_window_bounds {0}, g_diag_window_bound_bytes {0}, g_diag_window_unlearned {0};
++
++// [diag] Why a load that forms a V# of a compute shader still waits: per (shader, load site, reason).
++// Reasons: 1 no extent yet, 2 fewer than WindowLearned anchors, 3 bound too wide, 4 bound below 0, 5 bound not mapped
++// or smaller than what was seen; 10 not in KYTY_WINDOW_NOWAIT_ONLY, 11 the source is an indirect descriptor, 12 a
++// buffer of the source is not accessed by address, 13 the source is no buffer; 6 another load of the source is
++// not learned yet; 20 first sight of the address,
++// 21 the shader was sent back to waiting; 30 the no-wait switch is off.
++struct WindowWhy {
++	uint64_t hash = 0, count = 0;
++	uint32_t site = 0, reason = 0, source = 0;
++	int64_t  lo = 0, hi = 0;
++	size_t   anchors = 0;
++};
++std::mutex                              g_diag_window_why_mutex;
++std::unordered_map<uint64_t, WindowWhy> g_diag_window_why;
++thread_local uint32_t                   t_window_why = 0, t_window_why_site = 0, t_window_why_source = 0;
++thread_local int64_t                    t_window_why_lo = 0, t_window_why_hi = 0;
++thread_local size_t                     t_window_why_anchors = 0;
++
++void WindowNoteWhy(uint64_t hash) {
++	if (t_window_why == 0u) return;
++	std::scoped_lock lock(g_diag_window_why_mutex);
++	if (g_diag_window_why.size() > 4096u) return;
++	auto& why = g_diag_window_why[(hash * 0x9E3779B97F4A7C15ull + t_window_why_site) * 64u + t_window_why];
++	why.hash = hash, why.site = t_window_why_site, why.reason = t_window_why, why.source = t_window_why_source;
++	why.lo = t_window_why_lo, why.hi = t_window_why_hi, why.anchors = t_window_why_anchors;
++	why.count++;
++}
++
++uint64_t WindowExtentKey(uint64_t shader_hash, uint32_t source, uint32_t site) {
++	return (shader_hash * 0x9E3779B97F4A7C15ull + source) * 0xC2B2AE3D27D4EB4Full + site;
++}
++
++uint64_t WindowExtentKey(uint64_t shader_hash, uint32_t source, uint32_t site);
++
++void WindowNoteAnchor(uint64_t shader_hash, uint32_t source, uint32_t site, uint64_t address) {
++	if (g_window_seen.size() < (size_t {1} << 16u)) g_window_seen.insert(WindowExtentKey(shader_hash, source, site));
++	for (auto& anchor: g_window_anchors) {
++		if (anchor.shader_hash == shader_hash && anchor.source == source && anchor.site == site) {
++			anchor.address = address;
++			return;
++		}
++	}
++	g_window_anchors.push_back({shader_hash, address, source, site});
++}
++
++// The bound for a source anchored at the load of this site at address, or false: not learned yet, too wide, or
++// not mapped.
++bool WindowBoundFor(uint64_t shader_hash, uint32_t source, uint32_t site, uint64_t address,
++                    ResourceSnapshot::WindowBound& bound) {
++	const auto found = g_window_extents.find(WindowExtentKey(shader_hash, source, site));
++	t_window_why_source = source;
++	t_window_why_lo = t_window_why_hi = 0;
++	t_window_why_anchors = 0;
++	if (found == g_window_extents.end()) {
++		t_window_why = 1;
++		return false;
++	}
++	t_window_why_lo = found->second.lo, t_window_why_hi = found->second.hi, t_window_why_anchors = found->second.anchors.size();
++	if (found->second.anchors.size() < WindowLearned) {
++		t_window_why = 2;
++		return false;
++	}
++	auto&      extent = found->second;
++	const auto below  = extent.lo < 0 ? static_cast<uint64_t>(-extent.lo) * 2u + 65536u : 0u;
++	const auto above  = static_cast<uint64_t>(std::max<int64_t>(extent.hi, 0)) * 2u + (uint64_t {1} << 20u);
++	if (!extent.announced) {
++		extent.announced = true;
++		std::fprintf(stderr, "[window] shader 0x%016llx source %u load at +%u: it stops waiting; the buffer lay in [%lld, %lld) "
++		             "from the load's address at %zu places, bound = %llu bytes below and %llu above\n",
++		             static_cast<unsigned long long>(shader_hash), source, site, static_cast<long long>(extent.lo),
++		             static_cast<long long>(extent.hi), extent.anchors.size(), static_cast<unsigned long long>(below),
++		             static_cast<unsigned long long>(above));
++		std::fflush(stderr);
++	}
++	if (below > address || below + above > WindowMaxBound) {
++		t_window_why = below > address ? 4 : 3;
++		return false;
++	}
++	const auto begin  = (address - below) & ~uint64_t {4095};
++	const auto wanted = ((address + above + 4095u) & ~uint64_t {4095}) - begin;
++	const auto mapped = Libs::LibKernel::Memory::TryClampRangeSize(begin, wanted) & ~uint64_t {4095};
++	// (what was seen must fit at least)
++	if (mapped == 0u || begin + mapped < address + static_cast<uint64_t>(std::max<int64_t>(extent.hi, 0))) {
++		t_window_why = 5;
++		return false;
++	}
++	bound = {source, begin, mapped};
++	return true;
++}
++
++// The shader's flag of a store outside its bound (BufferCache::TakeWindowDrops): that shader waits again.
++void WindowPollDrops() {
++	static int64_t last = 0;
++	const auto     now  = Common::CoarseNowNs();
++	if (now == last) return;
++	last = now;
++	static std::vector<uint32_t> slots;
++	slots.clear();
++	Libs::LibKernel::Memory::TakeGpuWindowDrops(slots);
++	for (const auto slot: slots) {
++		bool named = false;
++		for (const auto hash: g_window_shaders) {
++			if ((hash & 1023u) != slot || g_window_refused.contains(hash)) continue;
++			named = true;
++			g_window_refused.insert(hash);
++			std::fprintf(stderr, "[window] shader 0x%016llx stored outside the bound its host range was given: its loads "
++			             "wait for the GPU again\n", static_cast<unsigned long long>(hash));
++		}
++		if (!named) {
++			std::fprintf(stderr, "[window] a store outside its bound was flagged in slot %u by no known shader: every shader "
++			             "waits again\n", slot);
++			g_window_refused.insert(g_window_shaders.begin(), g_window_shaders.end());
++		}
++		std::fflush(stderr);
++	}
++}
++
++int64_t WindowNowNs() {
++	return std::chrono::steady_clock::now().time_since_epoch().count();
++}
++
++// Takes the read-back values the GPU has finished (at most every 2 ms: the check asks the GPU for its tick).
++void WindowRefresh(int64_t now) {
++	static int64_t                                    last = 0;
++	static std::vector<std::pair<uint64_t, uint32_t>> values;
++	if (now - last < 2'000'000ll) return;
++	last = now;
++	values.clear();
++	Libs::LibKernel::Memory::TakeGpuDwordReadbacks(values);
++	for (const auto& [address, value]: values) {
++		const auto known = g_window_verified.find(address);
++		if (known == g_window_verified.end()) continue;
++		g_diag_window_refreshed.fetch_add(1, std::memory_order_relaxed);
++		if (known->second.value != value) g_diag_window_changed.fetch_add(1, std::memory_order_relaxed);
++		known->second = {value, now};
++	}
++}
++
++bool WindowNoWaitOn() {
++	static int64_t checked = 0;
++	static bool    on      = false;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = std::filesystem::exists("C:/Dev/kyty_window_nowait_on");
++	}
++	return on;
++}
++
++// The load at rip is such a load: its flat slots, or nothing.
++const LoadSite* WindowSiteFlat(uint64_t rip) {
++	if (!t_allow_gpu_fills || t_running_walker == nullptr || t_walk_plan == nullptr || t_walk_plan->stage != ShaderType::Compute)
++		return nullptr;
++	const auto offset = static_cast<uint32_t>(rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()));
++	std::scoped_lock lock(g_load_sites_mutex);
++	const auto found = g_load_sites.find(t_running_walker);
++	if (found == g_load_sites.end()) return nullptr;
++	LoadSite key;
++	key.offset      = offset;
++	const auto site = std::lower_bound(found->second.begin(), found->second.end(), key);
++	if (site == found->second.end() || site->offset != offset) return nullptr;
++	constexpr uint8_t Allowed = UseFlat | UseDescriptor4 | UseDescriptor8;
++	if ((site->uses & ~Allowed) != 0u || (site->uses & (UseDescriptor4 | UseDescriptor8)) == 0u || site->sources.empty())
++		return nullptr;
++	const auto& plan = *t_walk_plan;
++	t_window_why_site = offset;
++	t_window_why_lo = t_window_why_hi = 0;
++	t_window_why_anchors = 0;
++	{
++		// [diag] KYTY_WINDOW_NOWAIT_ONLY=<hex hash>[,<hex hash>...]: only these shaders (to tell them apart: with
++		// all of them the title's scene change hung the GPU, 2026-12-23).
++		static const std::vector<uint64_t> only = [] {
++			std::vector<uint64_t> list;
++			const char*           value = std::getenv("KYTY_WINDOW_NOWAIT_ONLY");
++			while (value != nullptr && *value != 0) {
++				char* end = nullptr;
++				list.push_back(std::strtoull(value, &end, 16));
++				if (end == nullptr || *end != ',') break;
++				value = end + 1;
++			}
++			return list;
++		}();
++		if (!only.empty() && std::ranges::find(only, plan.shader_hash) == only.end()) {
++			t_window_why = 10;
++			return nullptr;
++		}
++	}
++	for (const auto source: site->sources) {
++		t_window_why_source = source;
++		if (source >= plan.descriptor_sources.size() || plan.descriptor_sources[source].indirect_descriptor.has_value()) {
++			t_window_why = 11;
++			return nullptr;
++		}
++		bool any = false;
++		for (const auto& buffer: plan.info.buffers) {
++			if (buffer.source != source) continue;
++			if (!buffer.by_address) {
++				t_window_why = 12;
++				return nullptr;
++			}
++			any = true;
++		}
++		if (!any) {
++			t_window_why = 13; // (the V# of something else)
++			return nullptr;
++		}
++	}
++	return &*site; // (the sites of a walker never change once it is generated)
++}
++
+ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
+ 	// As KytyExceptionHandler does for a faulting walker load.
+ 	if (Libs::LibKernel::Memory::SrtGpuCopyCandidate(address, sizeof(uint32_t)) && SrtWalkerDeferToGpu(rip, address)) {
+@@ -2057,6 +2360,150 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
+ 	uint32_t   stale   = 0;
+ 	const bool pending = Libs::LibKernel::Memory::GpuBytesPending(address, sizeof(uint32_t)) &&
+ 	                     Libs::LibKernel::Memory::TryReadBacking(address, &stale, sizeof(stale));
++	t_window_why = 0;
++	const auto* const window = pending && g_runtime_buffers_enabled.load(std::memory_order_relaxed) ? WindowSiteFlat(rip) : nullptr;
++	const auto window_now = window != nullptr ? WindowNowNs() : 0;
++	if (window != nullptr) g_diag_window_load = address;
++	if (window != nullptr) {
++		for (const auto source: window->sources) WindowNoteAnchor(t_walk_plan->shader_hash, source, window->offset, address);
++	}
++	if (window != nullptr && WindowNoWaitOn()) {
++		WindowPollDrops();
++		// The value itself is not needed any more (the host binds the bound, the shader has the real one): the
++		// last one seen keeps the V# the host decodes a valid one.
++		const auto hash  = t_walk_plan->shader_hash;
++		const auto known = g_window_verified.find(address);
++		if (known == g_window_verified.end()) t_window_why = 20;
++		else if (g_window_refused.contains(hash)) t_window_why = 21;
++		if (known != g_window_verified.end() && !g_window_refused.contains(hash)) {
++			static std::vector<ResourceSnapshot::WindowBound> bounds;
++			bounds.clear();
++			// A source that already has a bound in this walk (another load of it did not wait) needs no second
++			// one. Such a load can never learn an extent of its own: the extents are learned from the V# the host
++			// binds, and it only reads GPU-written memory in walks where the first load did not wait - the first
++			// load's wait downloads the header both lie in (a194's +5643 behind +4788, 2026-12-24).
++			bool learned = true;
++			for (const auto source: window->sources) {
++				if (std::ranges::any_of(g_window_bounds, [&](const auto& existing) { return existing.source == source; })) continue;
++				ResourceSnapshot::WindowBound bound;
++				if (!WindowBoundFor(hash, source, window->offset, address, bound)) {
++					learned = false;
++					break;
++				}
++				bounds.push_back(bound);
++			}
++			if (learned) {
++				for (const auto& bound: bounds) {
++					bool replaced = false;
++					for (auto& existing: g_window_bounds) {
++						if (existing.source != bound.source) continue;
++						// Two loads feed this source: each bound holds the buffer, so does their intersection.
++						const auto begin = std::max(existing.begin, bound.begin);
++						const auto end   = std::min(existing.begin + existing.size, bound.begin + bound.size);
++						if (begin < end) existing = {bound.source, begin, end - begin};
++						replaced = true;
++					}
++					if (!replaced) g_window_bounds.push_back(bound);
++					g_diag_window_bounds.fetch_add(1, std::memory_order_relaxed);
++					g_diag_window_bound_bytes.fetch_add(bound.size, std::memory_order_relaxed);
++				}
++				g_window_shaders.insert(hash);
++				g_diag_load_nowait = true;
++				for (const auto flat: window->flat) t_gpu_fills.emplace_back(flat, address);
++				if (window->flat.empty()) {
++					// [diag] No flat slot takes this load's value itself: where does the shader have it from?
++					static std::unordered_set<uint64_t> seen;
++					if (seen.size() < 32u && seen.insert(hash ^ (uint64_t {window->offset} << 48u)).second)
++						std::fprintf(stderr, "[window] shader 0x%016llx load +%u does not wait and fills NO flat slot (uses %u)\n",
++						             static_cast<unsigned long long>(hash), window->offset, static_cast<unsigned>(window->uses));
++				}
++				g_diag_window_nowait.fetch_add(1, std::memory_order_relaxed);
++				SrtWalkerClearFault();
++				t_sync_pending = false;
++				{
++					// [diag] KYTY_WINDOW_SHADOW=1: the bound, the fills and the clamp stay, but the walk goes on with
++					// the GPU's value (it waits): does the hang come from the walk continuing with an older value?
++					// =2: the wait and the download happen as with 1, but the walk still goes on with the OLDER value
++					// (is it the value, or what the wait does to the cache and the queue?).
++					// =3: the walk goes on with the GPU's value, but its flat slots are uploaded with the OLDER one: only
++					// the GPU fill copies give the shader the real value (do the fills deliver?).
++					// =4: the walk goes on with the OLDER value, but its flat slots are uploaded with the GPU's one: the
++					// fills are not needed (does the older value leak through the walk's other outputs?).
++					static const int shadow = [] {
++						const char* value = std::getenv("KYTY_WINDOW_SHADOW");
++						return value != nullptr && value[0] >= '1' && value[0] <= '4' ? value[0] - '0' : 0;
++					}();
++					if (shadow != 0) {
++						uint32_t now_value = 0;
++						if (Libs::LibKernel::Memory::TryReadBufferBacking(address, &now_value, sizeof(now_value))) {
++							static uint64_t same = 0, differ = 0;
++							static int64_t  reported = 0;
++							(now_value == known->second.value ? same : differ)++;
++							if (now_value != known->second.value) {
++								static uint32_t logged = 0;
++								if (logged++ < 40u)
++									std::fprintf(stderr, "[window] shadow: shader 0x%016llx load +%u at 0x%llx: the walk would have gone on "
++									             "with 0x%x, the GPU has 0x%x\n", static_cast<unsigned long long>(hash), window->offset,
++									             static_cast<unsigned long long>(address), known->second.value, now_value);
++							}
++							if (const auto now = Common::CoarseNowNs(); now - reported > 2'000'000'000ll) {
++								reported = now;
++								std::fprintf(stderr, "[window] shadow 2s: %llu loads had the value the walk knew, %llu a different one\n",
++								             (unsigned long long)same, (unsigned long long)differ);
++								same = differ = 0;
++							}
++							if (shadow == 2) return known->second.value;
++							if (shadow == 3) {
++								for (const auto flat: window->flat) t_shadow_pokes.emplace_back(flat, known->second.value);
++								return now_value;
++							}
++							if (shadow == 4) {
++								for (const auto flat: window->flat) t_shadow_pokes.emplace_back(flat, now_value);
++								return known->second.value;
++							}
++							known->second.value = now_value;
++							return now_value;
++						}
++					}
++				}
++				return known->second.value;
++			}
++			g_diag_window_unlearned.fetch_add(1, std::memory_order_relaxed);
++		}
++	}
++	if (window != nullptr && t_window_why == 0u) t_window_why = 30;
++	if (pending && t_walk_plan != nullptr) WindowNoteWhy(t_walk_plan->shader_hash);
++	if (pending && t_walk_plan != nullptr && (t_window_why == 1u || t_window_why == 6u || t_window_why == 12u)) {
++		// [diag] Once per walker: its loads that feed descriptors and the plan's buffers.
++		static std::unordered_set<const void*> dumped;
++		if (dumped.size() < 24u && dumped.insert(t_running_walker).second) {
++			const auto& plan = *t_walk_plan;
++			std::fprintf(stderr, "[window] walker %p of shader 0x%016llx (plan %p, %zu sources, reason %u at +%u):\n",
++			             static_cast<const void*>(t_running_walker), static_cast<unsigned long long>(plan.shader_hash),
++			             static_cast<const void*>(&plan), plan.descriptor_sources.size(), t_window_why, t_window_why_site);
++			{
++				std::scoped_lock lock(g_load_sites_mutex);
++				if (const auto found = g_load_sites.find(t_running_walker); found != g_load_sites.end()) {
++					for (const auto& site: found->second) {
++						if (site.sources.empty()) continue;
++						std::string sources;
++						for (const auto source: site.sources) sources += fmt::format(" {}", source);
++						std::fprintf(stderr, "[window]   load +%u uses %u, %zu flat slots, sources%s\n", site.offset,
++						             static_cast<unsigned>(site.uses), site.flat.size(), sources.c_str());
++					}
++				}
++			}
++			for (size_t i = 0; i < plan.info.buffers.size(); ++i) {
++				const auto& buffer = plan.info.buffers[i];
++				std::fprintf(stderr, "[window]   buffer %zu: source %u pc %u %s%s by_address %d atomic %d indirect root %d, %zu indirect "
++				             "resources, scalar %d formatted %d, descriptor index %d\n", i, buffer.source, buffer.first_use_pc,
++				             buffer.read ? "R" : "", buffer.written ? "W" : "", buffer.by_address ? 1 : 0, buffer.atomic ? 1 : 0,
++				             buffer.indirect_root != BufferResource::NoIndirectBuffer ? 1 : 0, buffer.indirect_resources.size(),
++				             buffer.scalar ? 1 : 0, buffer.formatted ? 1 : 0, static_cast<int>(buffer.descriptor_index));
++			}
++			std::fflush(stderr);
++		}
++	}
+ 	uint32_t   value = 0;
+ 	const bool read  = Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+ 	SrtWalkerClearFault();
+@@ -2064,6 +2511,11 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
+ 		g_diag_walker_check.synced++;
+ 		t_sync_pending = pending;
+ 		t_sync_stale   = stale;
++		if (window != nullptr) {
++			if (g_window_verified.size() > (size_t {1} << 20u)) g_window_verified.clear();
++			g_window_verified[address] = {value, window_now};
++			g_diag_window_waited.fetch_add(1, std::memory_order_relaxed);
++		}
+ 		if (pending) {
+ 			NoteDescriptorWait(rip);
+ 			g_diag_walker_check.pending++;
+@@ -2083,6 +2535,29 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
+ 
+ void SrtWalkerEnableRuntimeBuffers(bool on) {
+ 	g_runtime_buffers_enabled.store(on, std::memory_order_relaxed);
++	// [diag] KYTY_RTBUF_FORCE=<hex hash>:<pc>,<pc>;<hex hash>:<pc>: these buffers are accessed by address from the
++	// start, without the walker having waited for them (to try one shader's by-address program on its own).
++	static const bool forced = [] {
++		const char* value = std::getenv("KYTY_RTBUF_FORCE");
++		while (value != nullptr && *value != 0) {
++			char*      end  = nullptr;
++			const auto hash = std::strtoull(value, &end, 16);
++			if (end == nullptr || *end != ':') break;
++			value = end + 1;
++			for (;;) {
++				const auto pc = static_cast<uint32_t>(std::strtoul(value, &end, 10));
++				const bool asked = RequestRuntimeBuffer(hash, pc);
++				std::fprintf(stderr, "[rtbuf] forced: shader 0x%016llx buffer first used at pc %u%s\n",
++				             static_cast<unsigned long long>(hash), pc, asked ? "" : " (asked before)");
++				if (end == nullptr || *end != ',') break;
++				value = end + 1;
++			}
++			if (end == nullptr || *end != ';') break;
++			value = end + 1;
++		}
++		return true;
++	}();
++	(void)forced;
+ }
+ 
+ void SrtWalkerDiagReport() {
+@@ -2090,6 +2565,29 @@ void SrtWalkerDiagReport() {
+ 	const auto  now  = std::chrono::steady_clock::now();
+ 	if (now - last < std::chrono::seconds(2)) return;
+ 	last = now;
++	if (const auto nowait = g_diag_window_nowait.exchange(0), waited = g_diag_window_waited.exchange(0); nowait != 0u || waited != 0u)
++	{
++		const auto bounds = g_diag_window_bounds.exchange(0);
++		std::fprintf(stderr, "[diag] by-address windows 2s: %llu loads that form their V# did not wait (the host binds a "
++		             "bound around the load's address: %llu bounds, %llu bytes on average), %llu waited (first sight of the "
++		             "address, a shader sent back to waiting, or the switch is off; %llu of them: the bound is not learned "
++		             "yet or too wide); %zu shaders run so, %zu sent back\n",
++		             (unsigned long long)nowait, (unsigned long long)bounds,
++		             (unsigned long long)(bounds != 0u ? g_diag_window_bound_bytes.exchange(0) / bounds : 0u),
++		             (unsigned long long)waited, (unsigned long long)g_diag_window_unlearned.exchange(0),
++		             g_window_shaders.size(), g_window_refused.size());
++		std::vector<WindowWhy> whys;
++		{
++			std::scoped_lock lock(g_diag_window_why_mutex);
++			for (const auto& [key, why]: g_diag_window_why) whys.push_back(why);
++			g_diag_window_why.clear();
++		}
++		std::ranges::sort(whys, [](const WindowWhy& a, const WindowWhy& b) { return a.count > b.count; });
++		for (size_t i = 0; i < whys.size() && i < 10u; ++i)
++			std::fprintf(stderr, "[diag]   still waiting: shader 0x%016llx load +%u source %u: %llux, reason %u (extent [%lld, %lld) at %zu "
++			             "places)\n", (unsigned long long)whys[i].hash, whys[i].site, whys[i].source, (unsigned long long)whys[i].count,
++			             whys[i].reason, (long long)whys[i].lo, (long long)whys[i].hi, whys[i].anchors);
++	}
+ 	std::fprintf(stderr, "[diag] walker check 2s: %llu loads of GPU-written pages without a fault (%llu left to the "
+ 	             "GPU copy, %llu synchronized)%s\n",
+ 	             (unsigned long long)g_diag_walker_check.slow.exchange(0),
+@@ -2204,9 +2702,42 @@ bool SrtWalkerDeferToGpu(uint64_t rip, uint64_t address) {
+ 	return true;
+ }
+ 
++uint64_t SrtWalkerDiagWindowLoad() {
++	return g_diag_window_load;
++}
++
++std::vector<ResourceSnapshot::WindowBound> SrtWalkerTakeWindowBounds() {
++	return std::exchange(g_window_bounds, {});
++}
++
++void SrtWalkerNoteWindowRange(uint64_t shader_hash, uint32_t source, uint64_t begin, uint64_t end) {
++	if (g_window_extents.size() > (size_t {1} << 16u)) g_window_extents.clear();
++	for (const auto& anchor: g_window_anchors) {
++		if (anchor.shader_hash != shader_hash || anchor.source != source) continue;
++		auto& extent = g_window_extents[WindowExtentKey(shader_hash, source, anchor.site)];
++		extent.count += extent.count < UINT32_MAX ? 1u : 0u;
++		if (extent.anchors.size() < WindowLearned) extent.anchors.insert(anchor.address);
++		extent.lo = std::min(extent.lo, static_cast<int64_t>(begin - anchor.address));
++		extent.hi = std::max(extent.hi, static_cast<int64_t>(end - anchor.address));
++	}
++}
++
+ void SrtWalkerAllowGpuFills(bool allow) {
++	if (allow) {
++		g_diag_walk_loads.clear();
++		g_diag_window_load = 0;
++		g_window_anchors.clear();
++		g_window_bounds.clear();
++	}
+ 	t_allow_gpu_fills = allow;
+ 	t_gpu_fills.clear();
++	if (allow) t_shadow_pokes.clear();
++}
++
++void SrtWalkerShadowPoke(std::vector<uint32_t>& flat) {
++	for (const auto& [index, value]: t_shadow_pokes)
++		if (index < flat.size()) flat[index] = value;
++	t_shadow_pokes.clear();
+ }
+ 
+ std::vector<std::pair<uint32_t, uint64_t>> SrtWalkerTakeGpuFills() {
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+index 945c859e..4eed566e 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+@@ -1,6 +1,7 @@
+ #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SRTWALKER_H_
+ #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SRTWALKER_H_
+ 
++#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+ 
+ #include <algorithm>
+@@ -140,7 +141,16 @@ void        SrtWalkerClearFault();
+ // the slots and the address are recorded for the renderer to copy on the GPU.
+ bool                                       SrtWalkerDeferToGpu(uint64_t rip, uint64_t address);
+ void                                       SrtWalkerAllowGpuFills(bool allow);
++uint64_t                                   SrtWalkerDiagWindowLoad(); // [diag]
++void                                       SrtWalkerDiagDumpWalk(const char* why); // [diag]
++uint64_t                                   SrtWalkerDiagFirstLoad();               // [diag] 0: no slow load in the walk
++// By-address windows: the bounds of the walk just made (see ResourceSnapshot::window_bounds), and the renderer's
++// report of where a buffer written by address really lay (a synchronized walk), from which the bounds are learned.
++std::vector<ResourceSnapshot::WindowBound> SrtWalkerTakeWindowBounds();
++void SrtWalkerNoteWindowRange(uint64_t shader_hash, uint32_t source, uint64_t begin, uint64_t end);
+ std::vector<std::pair<uint32_t, uint64_t>> SrtWalkerTakeGpuFills();
++// [diag] KYTY_WINDOW_SHADOW=3/4: writes the recorded values over the walk's flat table.
++void                                       SrtWalkerShadowPoke(std::vector<uint32_t>& flat);
+ 
+ // Nonnegative affine coefficients: element zero is constant, remaining elements are
+ // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 3c318d87..f8f9138b 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -840,6 +840,16 @@ bool GpuBytesPending(uint64_t vaddr, uint64_t size) {
+ 	       GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
+ }
+ 
++void TakeGpuDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out) {
++	if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) return;
++	GetGpuResources().GetBufferCache().TakeDwordReadbacks(out);
++}
++
++void TakeGpuWindowDrops(std::vector<uint32_t>& slots) {
++	if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) return;
++	GetGpuResources().GetBufferCache().TakeWindowDrops(slots);
++}
++
+ void* FindContiguousBacking(uint64_t vaddr, uint64_t size) {
+ 	return g_guest_address_space != nullptr ? g_guest_address_space->ContiguousBacking(vaddr, size) : nullptr;
+ }
+diff --git a/src/kernel/memory.h b/src/kernel/memory.h
+index 34c94fe6..d7edea84 100644
+--- a/src/kernel/memory.h
++++ b/src/kernel/memory.h
+@@ -5,6 +5,9 @@
+ #include "common/common.h"
+ #include "common/virtualMemory.h"
+ 
++#include <utility>
++#include <vector>
++
+ namespace Libs::Graphics {
+ class RenderContext;
+ enum class PageFaultAccess;
+@@ -149,6 +152,10 @@ bool                   SrtGpuCopyCandidate(uint64_t vaddr, uint64_t size);
+ void*                  FindContiguousBacking(uint64_t vaddr, uint64_t size);
+ // GPU thread: whether GPU-written bytes not yet in guest memory may cover the range (byte level).
+ bool                   GpuBytesPending(uint64_t vaddr, uint64_t size);
++// GPU thread: the DWORDs BufferCache::CopyGpuDwords was asked to read back, once the GPU got there.
++void                   TakeGpuDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out);
++// GPU thread: the flag slots (shader hash & 1023) of stores by address that fell outside their bound.
++void                   TakeGpuWindowDrops(std::vector<uint32_t>& slots);
+ // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
+ // A buffer readback is needed only for GPU-written bytes in the requested range.
+ void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);

@@ -1,0 +1,90 @@
+diff --git a/src/graphics/host_gpu/renderer/masterSemaphore.cpp b/src/graphics/host_gpu/renderer/masterSemaphore.cpp
+index d4cc30eb..01ad8f37 100644
+--- a/src/graphics/host_gpu/renderer/masterSemaphore.cpp
++++ b/src/graphics/host_gpu/renderer/masterSemaphore.cpp
+@@ -2,9 +2,13 @@
+ 
+ #include "common/assert.h"
+ #include "common/debugCounters.h"
++#include "common/diagSwitch.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ 
++#include <cstdlib>
++#include <filesystem>
++#include <immintrin.h>
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+@@ -204,6 +208,28 @@ bool MasterSemaphore::WaitFor(uint64_t tick, uint64_t timeout_ns) {
+ 	return IsFree(tick);
+ }
+ 
++// A short poll before a GPU wait blocks (run-time file C:/Dev/kyty_waitspin_on; KYTY_WAIT_SPIN_US, default 300): the
++// kernel's wake-up after the GPU signalled costs 0.1-0.2 ms, about as much as a small download's round trip itself.
++namespace {
++uint64_t WaitSpinNs() {
++	static std::atomic<int64_t> checked {0};
++	static std::atomic<bool>    on {false};
++	static const uint64_t       spin_ns = [] {
++		const char* value = std::getenv("KYTY_WAIT_SPIN_US");
++		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 300u) * 1000u;
++	}();
++	const auto now = Common::CoarseNowNs();
++	if (auto last = checked.load(std::memory_order_relaxed);
++	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
++		std::error_code ec;
++		on.store(std::filesystem::exists("C:/Dev/kyty_waitspin_on", ec), std::memory_order_relaxed);
++	}
++	return on.load(std::memory_order_relaxed) ? spin_ns : 0u;
++}
++std::atomic<uint64_t> g_diag_spin_done {0}, g_diag_spin_blocked {0}, g_diag_spin_ns {0}, g_diag_spin_block_ns {0};
++std::atomic<int64_t>  g_diag_spin_last {0};
++} // namespace
++
+ void MasterSemaphore::Wait(uint64_t tick) {
+ 	if (IsFree(tick)) {
+ 		return;
+@@ -253,7 +279,41 @@ void MasterSemaphore::Wait(uint64_t tick) {
+ 	const auto diag_start = std::chrono::steady_clock::now();
+ 	const auto diag_host  = DiagHostClock();
+ 	auto result = vk::Result::eTimeout;
+-	if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) {
++	if (const auto spin_ns = WaitSpinNs(); spin_ns != 0u) {
++		const auto until = diag_start + std::chrono::nanoseconds(spin_ns);
++		for (;;) {
++			bool done = true;
++			for (uint32_t i = 0; i < wait_info.semaphoreCount && done; ++i) {
++				uint64_t value = 0;
++				done = m_graphics.device.getSemaphoreCounterValue(wait_info.pSemaphores[i], &value) == vk::Result::eSuccess &&
++				       value >= wait_info.pValues[i];
++			}
++			if (done) {
++				result = vk::Result::eSuccess;
++				break;
++			}
++			if (std::chrono::steady_clock::now() >= until) break;
++			_mm_pause();
++			_mm_pause();
++		}
++		const auto spun = static_cast<uint64_t>(
++		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - diag_start).count());
++		(result == vk::Result::eSuccess ? g_diag_spin_done : g_diag_spin_blocked).fetch_add(1, std::memory_order_relaxed);
++		(result == vk::Result::eSuccess ? g_diag_spin_ns : g_diag_spin_block_ns).fetch_add(spun, std::memory_order_relaxed);
++		const auto now = Common::CoarseNowNs();
++		if (auto last = g_diag_spin_last.load(std::memory_order_relaxed);
++		    now - last > 2'000'000'000ll && g_diag_spin_last.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
++			std::fprintf(stderr, "[diag] wait spin 2s: %llu GPU waits ended in the poll (%.0f ms in all), %llu went on to block (after "
++			             "%.0f ms of polling)\n",
++			             static_cast<unsigned long long>(g_diag_spin_done.exchange(0)),
++			             static_cast<double>(g_diag_spin_ns.exchange(0)) / 1e6,
++			             static_cast<unsigned long long>(g_diag_spin_blocked.exchange(0)),
++			             static_cast<double>(g_diag_spin_block_ns.exchange(0)) / 1e6);
++		}
++	}
++	if (result == vk::Result::eSuccess) {
++		// (the poll saw it done)
++	} else if (g_wait_service != nullptr && g_wait_service_applies != nullptr && g_wait_service_applies()) {
+ 		constexpr uint64_t Slice = 20'000; // ns
+ 		bool               reported = false;
+ 		while ((result = m_graphics.device.waitSemaphores(&wait_info, Slice)) == vk::Result::eTimeout) {

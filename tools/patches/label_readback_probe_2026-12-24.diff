@@ -1,0 +1,151 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4e3580b0..252a7cde 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -804,6 +804,77 @@ bool BufferCache::HotWritePending(uint64_t begin, uint64_t end) const {
+ 	return false;
+ }
+ 
++namespace {
++std::mutex                            g_label_mutex;
++std::map<uint64_t, uint32_t>          g_label_addresses; // address -> bytes (4 or 8)
++std::array<std::atomic<uint64_t>, 5>  g_diag_labels_kept {};
++
++// GPU bytes go to guest memory (the backing store), except over the label addresses in the range: see
++// BufferCache::NoteLabelAddress.
++bool WriteBackingKeepingLabels(uint64_t vaddr, const void* data, uint64_t size, uint32_t path, bool must) {
++	struct Kept {
++		uint64_t address = 0;
++		uint32_t size    = 0;
++		uint8_t  bytes[8] {};
++	};
++	std::array<Kept, 32> kept;
++	uint32_t             count = 0;
++	{
++		std::scoped_lock lock(g_label_mutex);
++		if (!g_label_addresses.empty()) {
++			for (auto it = g_label_addresses.lower_bound(vaddr >= 8u ? vaddr - 7u : 0u);
++			     it != g_label_addresses.end() && it->first < vaddr + size && count < kept.size(); ++it) {
++				if (it->first + it->second <= vaddr) continue;
++				auto& k   = kept[count];
++				k.address = it->first;
++				k.size    = it->second;
++				if (Libs::LibKernel::Memory::TryReadBacking(k.address, k.bytes, k.size)) ++count;
++			}
++		}
++	}
++	bool written = true;
++	if (must) {
++		Libs::LibKernel::Memory::WriteBacking(vaddr, data, size);
++	} else {
++		written = Libs::LibKernel::Memory::TryWriteBacking(vaddr, data, size);
++	}
++	if (!written) return false;
++	for (uint32_t i = 0; i < count; ++i) {
++		const auto& k = kept[i];
++		// (Only a label that lies in the range whole is compared for the count; every one is put back.)
++		const bool inside = k.address >= vaddr && k.address + k.size <= vaddr + size;
++		const bool differ = inside && std::memcmp(k.bytes, static_cast<const uint8_t*>(data) + (k.address - vaddr), k.size) != 0;
++		if (!inside || differ) (void)Libs::LibKernel::Memory::TryWriteBacking(k.address, k.bytes, k.size);
++		if (differ) {
++			const auto total = g_diag_labels_kept[path].fetch_add(1, std::memory_order_relaxed);
++			static std::atomic<uint32_t> logged {0};
++			if (total < 8u && logged.fetch_add(1) < 24u) {
++				uint64_t held = 0, copied = 0;
++				std::memcpy(&held, k.bytes, k.size);
++				std::memcpy(&copied, static_cast<const uint8_t*>(data) + (k.address - vaddr), k.size);
++				std::fprintf(stderr, "[label] 0x%llx keeps 0x%llx: a copy of GPU bytes over 0x%llx+0x%llx (path %u) held 0x%llx there\n",
++				             static_cast<unsigned long long>(k.address), static_cast<unsigned long long>(held),
++				             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size), path,
++				             static_cast<unsigned long long>(copied));
++			}
++		}
++	}
++	return true;
++}
++} // namespace
++
++void BufferCache::NoteLabelAddress(uint64_t vaddr, uint32_t size) {
++	if (size != 4u && size != 8u) return;
++	std::scoped_lock lock(g_label_mutex);
++	if (g_label_addresses.size() > (size_t {1} << 16u)) g_label_addresses.clear();
++	auto& noted = g_label_addresses[vaddr];
++	noted       = std::max(noted, size);
++}
++
++uint64_t BufferCache::DiagLabelsKept(uint32_t path) {
++	return path < g_diag_labels_kept.size() ? g_diag_labels_kept[path].load(std::memory_order_relaxed) : 0u;
++}
++
+ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst,
+                                 uint64_t dst_offset) {
+ 	if (fills.empty()) return;
+@@ -1498,7 +1569,7 @@ void BufferCache::PublishTrackedCollect(uint64_t id) {
+ 			g_diag_collect.skipped++;
+ 			continue;
+ 		}
+-		if (Libs::LibKernel::Memory::TryWriteBacking(address, pages + i * 4096u, 4096u)) g_diag_collect.pages++;
++		if (WriteBackingKeepingLabels(address, pages + i * 4096u, 4096u, 1u, false)) g_diag_collect.pages++;
+ 	}
+ }
+ 
+@@ -1593,7 +1664,7 @@ void BufferCache::DownloadTrackedNow(uint64_t vaddr, uint64_t size) {
+ 	m_scheduler.Wait(m_scheduler.CurrentTick());
+ 	download.buffer->Invalidate(download.offset, pages.size() * 4096u);
+ 	for (size_t i = 0; i < pages.size(); ++i)
+-		(void)Libs::LibKernel::Memory::TryWriteBacking(pages[i] << 12u, download.mapped + i * 4096u, 4096u);
++		(void)WriteBackingKeepingLabels(pages[i] << 12u, download.mapped + i * 4096u, 4096u, 2u, false);
+ 	g_diag_collect.sync_pages += pages.size();
+ }
+ 
+@@ -1619,7 +1690,7 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 		m_gpu_modified_ranges.ForEachInRange(copy.vaddr, copy.size,
+ 		                                     [&](uint64_t b, uint64_t e) { dirty.emplace_back(b, e); });
+ 		for (const auto& [b, e]: dirty) {
+-			if (!Libs::LibKernel::Memory::TryWriteBacking(b, staging + copy.offset + (b - copy.vaddr), e - b)) continue;
++			if (!WriteBackingKeepingLabels(b, staging + copy.offset + (b - copy.vaddr), e - b, 0u, false)) continue;
+ 			DiagEventNote('P', b, e, m_scheduler.CurrentTick(), static_cast<uint32_t>(batch.seq));
+ 			m_gpu_modified_ranges.Subtract(b, e - b);
+ 			ForgetKnownDwords(b, e - b);
+@@ -1974,8 +2045,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			EXIT_IF(side_copy.device.resetFences(1, &side_copy.fence) != vk::Result::eSuccess);
+ 			download.buffer->Invalidate(download.offset, total_size);
+ 			for (const auto& copy: copies) {
+-				Libs::LibKernel::Memory::WriteBacking(buffer_address + copy.srcOffset,
+-				                                      download.mapped + (copy.dstOffset - download.offset), copy.size);
++				(void)WriteBackingKeepingLabels(buffer_address + copy.srcOffset,
++				                                download.mapped + (copy.dstOffset - download.offset), copy.size, 3u, true);
+ 			}
+ 			auto& d = g_diag_downloads;
+ 			d.side++;
+@@ -2043,9 +2114,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			}
+ 		}
+ 		for (const auto& copy: copies) {
+-			Libs::LibKernel::Memory::WriteBacking(
+-			    buffer_address + copy.srcOffset,
+-			    download.mapped + (copy.dstOffset - download.offset), copy.size);
++			(void)WriteBackingKeepingLabels(buffer_address + copy.srcOffset,
++			                                download.mapped + (copy.dstOffset - download.offset), copy.size, 4u, true);
+ 		}
+ 	};
+ 	if constexpr (async) {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index a66a2c7b..a3141f8f 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -125,6 +125,14 @@ public:
+ 	void CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> fills, vk::Buffer dst, uint64_t dst_offset);
+ 	// GPU thread: (guest address, value) of the read-back DWORDs whose GPU work is done, oldest first.
+ 	void TakeDwordReadbacks(std::vector<std::pair<uint64_t, uint32_t>>& out);
++	// Labels (end-of-pipe data the command processor writes to guest memory for the GPU) are the guest's bytes: no
++	// shader writes them. Bytes copied back from a GPU buffer over a label's address would bring an older value
++	// with them - the buffer holds the page as it was last uploaded - so every such copy keeps what guest memory
++	// holds at the label addresses noted here. Any thread.
++	static void NoteLabelAddress(uint64_t vaddr, uint32_t size);
++	// [diag] Label values kept so far where the copied bytes differed, by copy path (0 readback publish, 1 tracked
++	// collect, 2 page download, 3 side copy, 4 download).
++	[[nodiscard]] static uint64_t DiagLabelsKept(uint32_t path);
+ 	// GPU thread: the flags shaders set for stores by address outside their bound (the last 1024 bits of the
+ 	// write-tracking bitmap, which no guest page reaches: bit of page 2^28 - 1 - (shader hash & 1023)); cleared.
+ 	void TakeWindowDrops(std::vector<uint32_t>& slots);

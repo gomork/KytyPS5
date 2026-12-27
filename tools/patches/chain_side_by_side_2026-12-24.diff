@@ -1,0 +1,890 @@
+diff --git a/src/common/spscQueue.h b/src/common/spscQueue.h
+index f1e17872..c02dacdd 100644
+--- a/src/common/spscQueue.h
++++ b/src/common/spscQueue.h
+@@ -255,6 +255,19 @@ public:
+ 		return Element(head);
+ 	}
+ 
++	// Consumer: the element n places behind the one Pop() would return next, left in the ring, or null while the
++	// ring does not hold that many. It stays valid until the consumer pops it.
++	[[nodiscard]] const T* PeekAt(uint64_t n) {
++		const auto head = m_head.load(std::memory_order_relaxed);
++		if (m_consumer_tail - head <= n) {
++			m_consumer_tail = m_tail.load(std::memory_order_acquire);
++			if (m_consumer_tail - head <= n) {
++				return nullptr;
++			}
++		}
++		return Element(head + n);
++	}
++
+ 	// Any thread: wakes the consumer, whose Pop() returns nothing once the ring is empty.
+ 	void Stop() {
+ 		m_stopped.store(true, std::memory_order_seq_cst);
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index af2bbd82..be5ffeaf 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -45,6 +45,8 @@ namespace Libs::Graphics {
+ 
+ static thread_local Pm4Execution* g_current_execution = nullptr;
+ static thread_local GuestGpu*     g_gpu_state         = nullptr;
++static thread_local bool          t_pipeline_execution = false; // the execution thread of a pipelined GPU
++static thread_local uint64_t      t_operation_sequence = 0;     // of the operation it is executing
+ // Staged pipeline: set on the command processor thread of a pipelined GPU (it does not own the renderer).
+ static thread_local GuestGpu*     g_cp_gpu            = nullptr;
+ static void DiagSetCurrentGuestQueue(int queue); // [diag] defined with g_diag_current_queue below
+@@ -638,6 +640,7 @@ void CommandProcessor::NoteGuestWrite(uint64_t sequence, uint64_t address, uint6
+ 
+ void CommandProcessor::Execute(GpuOperation& operation) {
+ 	EXIT_IF(operation.processor != this);
++	t_operation_sequence = operation.sequence;
+ 	if (m_pipeline != nullptr) {
+ 		DiagSetCurrentGuestQueue(static_cast<int>(QueueIndex()));
+ 		if (operation.end_draw_window) m_renderer.GetBufferCache().EndDrawWindow();
+@@ -2627,6 +2630,7 @@ void CommandProcessor::ExecuteTriggerEvent(uint32_t event_type, uint32_t event_i
+ 		// CsPartialFlush: what follows sees what the compute dispatches before it wrote. They are
+ 		// batched without barriers (ComputeBatchDispatch), so this is where the guest's sync lands.
+ 		case 0x00000007:
++			if (DiagSeqOn()) DiagSeq("G guest CS_PARTIAL_FLUSH (batch %s)", ComputeBatchPending() ? "open" : "not open");
+ 			if (ComputeBatchPending() && GetScheduler().Active()) {
+ 				const ComputeBatchScope scope; // taking the handle must not close the batch
+ 				ComputeBatchSync(GetScheduler().Current().Handle());
+@@ -2807,6 +2811,32 @@ void GuestGpu::RunUrgentCommands() {
+ 	m_idle.SignalAll();
+ }
+ 
++bool GuestGpu::PeekOperation(uint32_t n, UpcomingOperation& out) {
++	const auto* const next = (m_resolving ? m_resolved : m_operations).PeekAt(n);
++	if (next == nullptr) return false;
++	out          = {};
++	out.sequence = next->sequence;
++	if (next->kind != GpuOperationKind::DispatchDirect && next->kind != GpuOperationKind::DispatchIndirect) return true;
++	if (next->state.shaders == nullptr) return true;
++	out.dispatch  = true;
++	out.indirect  = next->kind == GpuOperationKind::DispatchIndirect;
++	out.mode      = next->dispatch.mode;
++	out.args_addr = next->dispatch.args_addr;
++	const auto& regs  = next->state.shaders->GetCs().cs_regs;
++	out.group_size[0] = regs.num_thread_x;
++	out.group_size[1] = regs.num_thread_y;
++	out.group_size[2] = regs.num_thread_z;
++	return true;
++}
++
++bool GpuPeekOperation(uint32_t n, UpcomingOperation& out) {
++	return t_pipeline_execution && g_gpu_state != nullptr && g_gpu_state->PeekOperation(n, out);
++}
++
++uint64_t GpuOperationSequence() {
++	return t_pipeline_execution ? t_operation_sequence : 0u;
++}
++
+ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::function<void()>& before_commands) {
+ 	EXIT_IF(!m_urgent_running || m_executing_nested);
+ 	m_executing_nested = true;
+@@ -2861,7 +2891,8 @@ void GuestGpu::ExecuteWhile(const std::function<bool()>& waiting, const std::fun
+ // processor thread emitted them. Commands other threads send run before its next operation.
+ void GuestGpu::ExecutionThread() {
+ 	KYTY_PROFILER_THREAD("Thread_GpuExecute");
+-	g_gpu_state = this;
++	g_gpu_state          = this;
++	t_pipeline_execution = true;
+ 	SetMasterWaitService(&ServeFastRequestsInWait, &FastRequestsInWaitApply);
+ 	DiagMarkGpuThread();
+ 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index 56d2e765..2153563c 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -23,6 +23,7 @@
+ namespace Libs::Graphics {
+ 
+ class RenderContext;
++struct UpcomingOperation; // render.h
+ 
+ class GuestGpu final {
+ public:
+@@ -117,6 +118,8 @@ public:
+ 	// Pipelined, execution thread: a command from another thread (a game fault) that has to wait for the GPU can
+ 	// have the following operations executed meanwhile. Only between two operations, and not nested.
+ 	[[nodiscard]] bool CanExecuteWhileWaiting() const noexcept { return m_urgent_running && !m_executing_nested; }
++	// Execution thread: the operation n places behind the one being executed (GpuPeekOperation).
++	[[nodiscard]] bool PeekOperation(uint32_t n, UpcomingOperation& out);
+ 	// Executes operations while waiting() holds and operations are queued. Commands that other threads send
+ 	// meanwhile run between the operations, after before_commands() (the caller's own command is still in
+ 	// progress: what it must have done before a later command runs, it does there).
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 90f9aa89..4e3580b0 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -838,6 +838,7 @@ void BufferCache::CopyGpuDwords(std::span<const std::pair<uint32_t, uint64_t>> f
+ 	}
+ 	if (copies.empty() && readbacks.empty()) return;
+ 	const DiagGpuScope gpu_scope(m_scheduler, "walker dword fills");
++	if (DiagSeqOn()) DiagSeq("F fill copies: %zu flat dwords, %zu read back (barrier, copies, barrier)", copies.size(), readbacks.size());
+ 	auto& command = m_scheduler.Current();
+ 	command.EndRendering();
+ 	const auto        native = command.Handle();
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index ad0c1e38..9bfe94b2 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -23,6 +23,7 @@
+ #include "graphics/host_gpu/renderer/image/imageView.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
++#include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+@@ -1327,8 +1328,48 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	}
+ 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
+ 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
+-		m_context.GetBufferCache().CopyGpuDwords(snapshot.gpu_fills, prepared.flattened_srt.buffer,
+-		                                         prepared.flattened_srt.offset);
++		// Flat DWORDs the walker left to the GPU. A program made for it reads them by address itself (ShaderInfo::
++		// flat_by_address; ChainParallel, part 1): it gets the addresses. Otherwise they are copied into the
++		// uploaded table here, between two barriers - and a compute program that keeps needing that is asked for
++		// in the other form.
++		bool       by_address = false;
++		const auto fill       = layout.flat_fill_dword;
++		const bool wanted     = (ChainParallel() & 1u) != 0u;
++		if (fill != ShaderRecompiler::IR::PushData::NoStart) {
++			std::fill_n(prepared.shader_data.begin() + fill, 2u * layout.flat_fill_slots, 0u);
++			// (A slot past the table has no scalar read left in the program: nothing reads its DWORD.)
++			by_address = wanted;
++			{
++				// [diag] Once per program: the table and the slots of this dispatch's fills.
++				thread_local std::unordered_set<uint64_t> shown;
++				if (shown.size() < 64u && shown.insert(program.shader_hash).second) {
++					std::string slots;
++					for (const auto& entry: snapshot.gpu_fills) slots += fmt::format(" {}", entry.first);
++					std::fprintf(stderr, "[chainpar] shader 0x%016llx reads by address: table of %u slots at dword %u, fills at slots%s\n",
++					             static_cast<unsigned long long>(program.shader_hash), layout.flat_fill_slots, fill, slots.c_str());
++				}
++			}
++			if (by_address) {
++				for (const auto& [index, address]: snapshot.gpu_fills) {
++					if (index >= layout.flat_fill_slots) continue;
++					// (As the copy: a DWORD outside mapped memory keeps the value the walk had.)
++					if (!m_context.IsMapped(address, sizeof(uint32_t))) continue;
++					prepared.shader_data[fill + 2u * index]      = static_cast<uint32_t>(address);
++					prepared.shader_data[fill + 2u * index + 1u] = static_cast<uint32_t>(address >> 32u);
++				}
++			}
++		} else if (wanted && !snapshot.gpu_fills.empty() && program.stage == ShaderType::Compute) {
++			thread_local std::unordered_map<uint64_t, uint32_t> seen;
++			if (seen.size() > 4096u) seen.clear();
++			if (++seen[program.shader_hash] == 64u && ShaderRecompiler::IR::RequestFlatByAddress(program.shader_hash)) {
++				std::fprintf(stderr, "[chainpar] shader 0x%016llx: its flat DWORDs left to the GPU are read by address from now on\n",
++				             static_cast<unsigned long long>(program.shader_hash));
++			}
++		}
++		if (!by_address) {
++			m_context.GetBufferCache().CopyGpuDwords(snapshot.gpu_fills, prepared.flattened_srt.buffer,
++			                                         prepared.flattened_srt.offset);
++		}
+ 	}
+ 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
+ 		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp
+index 2288a1a7..6a384001 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <chrono>
+ #include <bit>
+ #include <deque>
+@@ -19,9 +20,11 @@
+ #include <unordered_map>
+ 
+ #include <fmt/format.h>
++#include <cstdarg>
+ #include <cstdio>
+ #include <cstring>
+ #include <filesystem>
++#include <mutex>
+ #include <utility>
+ #include <vector>
+ 
+@@ -205,8 +208,14 @@ uint64_t OtherRecorderOpenFirst(); // the oldest tick the other recorder's open
+ void     RecorderConflict(const char* why);
+ void     RecorderSideBySide(bool other_open); // [diag]
+ 
++static void* g_diag_close_caller = nullptr; // [diag] who took the handle that closed a batch
++
+ void CommandBufferHook(CommandRecorder buffer) {
+-	if (RecorderBatchCloseDue()) ComputeBatchClose(buffer);
++	if (RecorderBatchCloseDue()) {
++		g_diag_close_caller = _ReturnAddress();
++		ComputeBatchClose(buffer);
++		g_diag_close_caller = nullptr;
++	}
+ 	if (RecorderPlainWatch()) {
+ 		if (CbNow().plain) {
+ 			CbNow().first_opcode = g_diag_cb_opcode;
+@@ -701,6 +710,7 @@ void OverlapSizing(uint64_t tick, uint64_t done) {
+ }
+ 
+ void CommandBufferBegin(uint64_t tick) {
++	if (DiagSeqOn()) DiagSeq("B a new command buffer (tick %llu)", static_cast<unsigned long long>(tick));
+ 	OvNow()                = {};
+ 	OvNow().tick           = tick;
+ 	CbNow().plain          = true;
+@@ -842,9 +852,13 @@ struct ComputeBatch {
+ 	bool in_scope       = false; // a dispatch of the batch is being recorded
+ 	bool reads_anything = false; // a dispatch of the batch can read memory outside its buffers
+ 	bool has_writes     = false;
++	// ChainParallel, same-program runs: the program all dispatches since the last barrier are of (0: several),
++	// and whether there was none yet; untracked: such a run recorded more ranges than the lists take.
++	uint64_t run_program = 0;
++	bool     run_fresh   = true, untracked = false;
+ 	std::vector<std::pair<uint64_t, uint64_t>> written, read; // [begin, end)
+ 	// [diag] per 2 s
+-	uint64_t dispatches = 0, started = 0, conflicts = 0, overflows = 0, guest_syncs = 0, closes = 0;
++	uint64_t dispatches = 0, started = 0, conflicts = 0, overflows = 0, guest_syncs = 0, closes = 0, same_run = 0;
+ 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+ } g_batch_by[2]; // per recorder
+ ComputeBatch& BatchNow() { return g_batch_by[g_gpu_recorder]; }
+@@ -870,9 +884,67 @@ void ClearRanges() {
+ 	BatchNow().read.clear();
+ 	BatchNow().reads_anything = false;
+ 	BatchNow().has_writes     = false;
++	BatchNow().run_program    = 0;
++	BatchNow().run_fresh      = true;
++	BatchNow().untracked      = false;
+ }
+ } // namespace
+ 
++namespace {
++std::FILE* g_seq_file  = nullptr;
++int        g_seq_state = 0; // 0: not asked for yet, 1: tracing, 2: done
++uint32_t   g_seq_left  = 0;
++std::mutex g_seq_mutex;
++} // namespace
++
++bool DiagSeqOn() {
++	if (g_seq_state == 1) return true;
++	static int64_t checked = 0;
++	static int     index   = 0;
++	const auto     now     = Common::CoarseNowNs();
++	if (now - checked < 1'000'000'000ll) return false;
++	checked           = now;
++	const bool wanted = std::filesystem::exists("C:/Dev/kyty_dispatch_seq_on");
++	const std::lock_guard lock(g_seq_mutex);
++	if (g_seq_state == 2 && !wanted) g_seq_state = 0; // (the switch removed and set again: another trace)
++	if (g_seq_state != 0 || !wanted) return g_seq_state == 1;
++	g_seq_file = std::fopen(fmt::format("C:/Dev/kyty_dispatch_seq{}.txt", index++).c_str(), "w");
++	g_seq_left = 60000u;
++	g_seq_state = g_seq_file != nullptr ? 1 : 2;
++	return g_seq_state == 1;
++}
++
++void DiagSeq(const char* format, ...) {
++	const std::lock_guard lock(g_seq_mutex);
++	if (g_seq_state != 1) return;
++	std::fprintf(g_seq_file, "q%d r%u ", DiagCurrentGuestQueue(), static_cast<unsigned>(g_gpu_recorder));
++	va_list args;
++	va_start(args, format);
++	std::vfprintf(g_seq_file, format, args);
++	va_end(args);
++	std::fputc('\n', g_seq_file);
++	if (--g_seq_left == 0u) {
++		std::fclose(g_seq_file);
++		g_seq_file  = nullptr;
++		g_seq_state = 2;
++		std::fprintf(stderr, "[diag] dispatch sequence written (C:/Dev/kyty_dispatch_seq<n>.txt)\n");
++	}
++}
++
++uint32_t ChainParallel() {
++	static const uint32_t mask = [] {
++		const char* value = std::getenv("KYTY_CHAINPAR");
++		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 15u;
++	}();
++	static std::atomic<int64_t>  checked {0};
++	static std::atomic<uint32_t> on {0};
++	if (const auto now = Common::CoarseNowNs(); now - checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
++		checked.store(now, std::memory_order_relaxed);
++		on.store(std::filesystem::exists("C:/Dev/kyty_chainpar_on") ? mask : 0u, std::memory_order_relaxed);
++	}
++	return on.load(std::memory_order_relaxed);
++}
++
+ bool ComputeBatchEnabled() {
+ 	static int64_t checked = 0;
+ 	static bool    on      = true;
+@@ -893,6 +965,13 @@ void ComputeBatchClose(CommandRecorder vk_buffer) {
+ 	BatchNow().pending = false;
+ 	ClearRanges();
+ 	BatchNow().closes++;
++	if (DiagSeqOn()) {
++		static std::unordered_map<void*, std::string> names; // (a symbol lookup per event is slow)
++		auto [name, inserted] = names.try_emplace(g_diag_close_caller);
++		if (inserted) name->second = g_diag_close_caller != nullptr ? DiagSymbolName(g_diag_close_caller).substr(0, 90) : "(not a handle)";
++		DiagSeq("C batch closed by: opcode %02x %s, from %s", g_diag_cb_opcode, g_diag_cb_op != nullptr ? g_diag_cb_op : "",
++		        name->second.c_str());
++	}
+ 	// The barrier every dispatch used to end with.
+ 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eDrawIndirect);
+ }
+@@ -902,23 +981,36 @@ void ComputeBatchSync(CommandRecorder vk_buffer) {
+ 	ComputeSyncBarrier(vk_buffer);
+ 	ClearRanges();
+ 	BatchNow().guest_syncs++;
++	if (DiagSeqOn()) DiagSeq("S barrier at the guest's sync");
+ }
+ 
+-void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything) {
++void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything,
++                          uint64_t program) {
+ 	auto& b          = BatchNow();
+-	bool  has_writes = false;
++	bool  has_writes = false, same_run = false;
+ 	for (const auto& access: accesses) has_writes |= access.written;
+ 	if (!b.pending) {
+ 		// The first of a batch comes after whatever was recorded before, as every writer used to.
+ 		if (has_writes) ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 		b.pending = true;
+ 		b.started++;
++		ClearRanges();
++	} else if ((ChainParallel() & 4u) != 0u && program != 0u && !b.run_fresh && b.run_program == program) {
++		// Another dispatch of the run's program: no barrier (see ChainParallel).
++		same_run = true;
++		b.same_run++;
+ 	} else {
+-		bool conflict = (reads_anything && b.has_writes) || (has_writes && b.reads_anything);
++		bool conflict = b.untracked || (reads_anything && b.has_writes) || (has_writes && b.reads_anything);
++		if (conflict && DiagSeqOn())
++			DiagSeq("X conflict: %s", reads_anything && b.has_writes ? "it reads anywhere, the batch wrote" : "it writes, the batch reads anywhere");
+ 		for (size_t i = 0; i < accesses.size() && !conflict; ++i) {
+ 			const auto begin = accesses[i].address;
+ 			const auto end   = begin + accesses[i].size;
+ 			conflict = Overlaps(b.written, begin, end) || (accesses[i].written && Overlaps(b.read, begin, end));
++			if (conflict && DiagSeqOn())
++				DiagSeq("X conflict: its %s of 0x%llx+0x%llx overlaps what the batch %s", accesses[i].written ? "write" : "read",
++				        static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin),
++				        Overlaps(b.written, begin, end) ? "wrote" : "read");
+ 		}
+ 		const bool overflow = b.written.size() + b.read.size() + accesses.size() > ComputeBatch::MaxRanges;
+ 		if (conflict || overflow) {
+@@ -927,8 +1019,14 @@ void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAcce
+ 			(conflict ? b.conflicts : b.overflows)++;
+ 		}
+ 	}
+-	for (const auto& access: accesses)
+-		(access.written ? b.written : b.read).emplace_back(access.address, access.address + access.size);
++	if (same_run && b.written.size() + b.read.size() + accesses.size() > ComputeBatch::MaxRanges) {
++		b.untracked = true; // (the next dispatch of another program gets its barrier)
++	} else {
++		for (const auto& access: accesses)
++			(access.written ? b.written : b.read).emplace_back(access.address, access.address + access.size);
++	}
++	b.run_program = b.run_fresh || b.run_program == program ? program : 0u;
++	b.run_fresh   = false;
+ 	b.has_writes |= has_writes;
+ 	b.reads_anything |= reads_anything;
+ 	b.dispatches++;
+@@ -942,11 +1040,13 @@ void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAcce
+ 	}
+ 	if (const auto now = std::chrono::steady_clock::now(); now - b.last > std::chrono::seconds(2)) {
+ 		std::fprintf(stderr, "[diag] compute batches 2s: %llu dispatches in %llu batches; barriers inside: %llu for a range "
+-		             "conflict, %llu for too many ranges, %llu at guest syncs; %llu closed by other work\n",
++		             "conflict, %llu for too many ranges, %llu at guest syncs; %llu closed by other work; %llu joined a run of "
++		             "their own program without a check\n",
+ 		             static_cast<unsigned long long>(b.dispatches), static_cast<unsigned long long>(b.started),
+ 		             static_cast<unsigned long long>(b.conflicts), static_cast<unsigned long long>(b.overflows),
+-		             static_cast<unsigned long long>(b.guest_syncs), static_cast<unsigned long long>(b.closes));
+-		b.dispatches = b.started = b.conflicts = b.overflows = b.guest_syncs = b.closes = 0;
++		             static_cast<unsigned long long>(b.guest_syncs), static_cast<unsigned long long>(b.closes),
++		             static_cast<unsigned long long>(b.same_run));
++		b.dispatches = b.started = b.conflicts = b.overflows = b.guest_syncs = b.closes = b.same_run = 0;
+ 		b.last = now;
+ 	}
+ }
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h
+index 1d95ca18..7f133df5 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h
++++ b/src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h
+@@ -40,11 +40,32 @@ struct ComputeAccess {
+ 	uint64_t size    = 0;
+ 	bool     written = false;
+ };
++// [diag] Dispatch sequence: with the file C:/Dev/kyty_dispatch_seq_on the next 60000 events of the compute
++// dispatch stream go to C:/Dev/kyty_dispatch_seq<n>.txt (n counts the traces of the run; remove the file and set it
++// again for another): what the guest issues in which order, where it syncs, and which of our own recordings (fills,
++// count conversions, barriers) stand between two dispatches.
++[[nodiscard]] bool DiagSeqOn();
++void               DiagSeq(const char* format, ...);
++// Chain dispatches side by side (OPT-IN: the file C:/Dev/kyty_chainpar_on, polled). Wolverine issues each
++// shader of its per-object chain for all objects in a row, with its own sync only between the runs (trace of
++// 2026-12-24), so a run could execute side by side; what kept every dispatch apart was ours. The parts (bits;
++// [diag] KYTY_CHAINPAR=<mask> takes a subset):
++//  1  flat DWORDs the walker left to the GPU are read by address in the shader (ShaderInfo::flat_by_address)
++//     instead of copied into the uploaded table between two barriers;
++//  2  GPU-held thread counts are converted for the whole run of dispatches at its first one (the operations
++//     that follow are known: GpuPeekOperation), with one barrier, and such dispatches join a batch;
++//  4  consecutive dispatches of ONE program do not conflict with each other in a batch: the guest issues them
++//     without a sync between, on the console they run side by side;
++//  8  linked programs (function code) join batches like plain ones.
++// Nothing is reordered: only barriers go.
++[[nodiscard]] uint32_t ChainParallel();
+ [[nodiscard]] bool ComputeBatchEnabled();
+ [[nodiscard]] bool ComputeBatchPending();
+ // Records the dispatch about to be issued: the barrier it needs, then its accesses.
+ // reads_anything: it can read memory outside its buffers (device-address loads).
+-void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything);
++// program: its shader hash (0: none), for ChainParallel's same-program runs.
++void ComputeBatchDispatch(CommandRecorder vk_buffer, std::span<const ComputeAccess> accesses, bool reads_anything,
++                          uint64_t program = 0);
+ // A guest compute sync point: what follows must see what the batch wrote.
+ void ComputeBatchSync(CommandRecorder vk_buffer);
+ // While alive, CommandBuffer::Handle() leaves the batch open (a dispatch of it is being recorded).
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 0212d0f6..9b46d54e 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -121,6 +121,22 @@ extern uint32_t    g_diag_cb_opcode;
+ extern const char* g_diag_cb_op;
+ void               CommandBufferNotePacket(uint32_t opcode); // [diag] a guest packet is processed
+ 
++// Pipelined GPU, execution thread: the operations that follow the one being executed, as far as the command
++// processor has produced them (graphicsRun.cpp). A dispatch's thread counts can be converted for the whole run of
++// dispatches it starts (RenderExecutor::RecordThreadDimsConversion).
++struct UpcomingOperation {
++	uint64_t sequence      = 0; // GpuOperation::sequence
++	bool     dispatch      = false;
++	bool     indirect      = false;
++	uint32_t mode          = 0;
++	uint64_t args_addr     = 0;
++	uint32_t group_size[3] = {};
++};
++// False: no operation n places behind the one being executed is known (yet, or the caller is not that thread).
++[[nodiscard]] bool GpuPeekOperation(uint32_t n, UpcomingOperation& out);
++// The sequence of the operation being executed (0: none, or no pipelined GPU).
++[[nodiscard]] uint64_t GpuOperationSequence();
++
+ // The caller's place in the thread split by guest queue: 1 on the thread of the compute queues, 0 on
+ // every other thread (commandScheduler.cpp).
+ extern thread_local uint32_t g_gpu_thread_role;
+@@ -371,7 +387,14 @@ private:
+ 	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in
+ 	// m_thread_dims_ring.
+ 	uint64_t RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
+-	                                    const uint32_t (&group_size)[3]);
++	                                    const uint32_t (&group_size)[3], uint64_t args_addr = 0);
++	// Chain dispatches side by side (ChainParallel): the counts converted ahead by the first dispatch of a run,
++	// for the operations that follow it (by GpuOperation::sequence).
++	struct CountsAhead {
++		uint64_t sequence = 0, args_addr = 0, offset = 0;
++		uint32_t group_size[3] = {};
++	};
++	std::vector<CountsAhead>              m_counts_ahead;
+ 	std::vector<UpscalerContext>          m_upscaler_contexts;
+ 	std::array<MipStatsCounter, 256>      m_mip_stats {};
+ 
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index a861d137..f36ebe67 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -309,6 +309,12 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
+ 	const auto& user = stage.resources->user_data;
+ 	for (const auto [low, high]: info.address_bases) back(flat[low], flat[high]);
+ 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
++	// Flat DWORDs the shader reads by address (ShaderInfo::flat_by_address): their buffers exist before the page
++	// table is prepared.
++	if (stage.module->info.bindings.flat_fill_dword != ShaderRecompiler::IR::PushData::NoStart) {
++		for (const auto& [index, address]: stage.resources->gpu_fills)
++			if (context.IsMapped(address, sizeof(uint32_t))) (void)context.GetBufferCache().FindBuffer(address, sizeof(uint32_t));
++	}
+ }
+ 
+ // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
+@@ -383,7 +389,9 @@ bool ComputeBatchAccesses(const ShaderComputeInputInfo& input_info, const Prepar
+ 	if (!ComputeBatchEnabled()) return false;
+ 	const auto& module  = *input_info.stage.module;
+ 	const auto& program = module.info;
+-	if (!module.function_code.empty() || program.split_fingerprint != 0u || split_pass != 0u) return false;
++	if (program.split_fingerprint != 0u || split_pass != 0u) return false;
++	// (A linked program's accesses are its own like a plain one's: ChainParallel, part 8.)
++	if (!module.function_code.empty() && (ChainParallel() & 8u) == 0u) return false;
+ 	if (!program.info.images.empty() || program.info.uses_image_heap || program.info.uses_gds ||
+ 	    program.has_address_writes || input_info.lds_storage || bindings.shared_memory.buffer != nullptr ||
+ 	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
+@@ -401,6 +409,35 @@ bool ComputeBatchAccesses(const ShaderComputeInputInfo& input_info, const Prepar
+ 	reads_anything = program.info.uses_dma;
+ 	return true;
+ }
++
++// [diag] One line of the dispatch sequence (DiagSeq): the program, how it is issued, what keeps it out of a batch,
++// its buffers as the walk decoded them (W written, a by address) and the bounds bound for its windows.
++void DiagSeqDispatch(const char* how, const ShaderComputeInputInfo& input_info, const PreparedBindings& bindings,
++                     uint32_t split_pass, uint64_t args_addr) {
++	const auto& module  = *input_info.stage.module;
++	const auto& program = module.info;
++	std::string text;
++	if (!module.function_code.empty()) text += " linked";
++	if (program.split_fingerprint != 0u || split_pass != 0u) text += " split";
++	if (!program.info.images.empty()) text += " images";
++	if (program.info.uses_image_heap) text += " heap";
++	if (program.info.uses_gds) text += " gds";
++	if (program.has_address_writes) text += " address-writes";
++	if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) text += " shared-memory";
++	if (program.info.uses_dma) text += " dma";
++	if (args_addr != 0u) text += fmt::format(" args:{:x}", args_addr);
++	const auto& resources = *input_info.stage.resources;
++	for (size_t i = 0; i < resources.buffers.size() && i < program.info.buffers.size(); ++i) {
++		ShaderBufferResource descriptor;
++		std::memcpy(descriptor.fields, resources.buffers[i].dwords.data(), sizeof(descriptor.fields));
++		const auto& buffer = program.info.buffers[i];
++		text += fmt::format(" {}{}:{:x}+{:x}", buffer.written ? 'W' : 'R', buffer.by_address ? "a" : "", descriptor.Base48(),
++		                    descriptor.GetSize());
++	}
++	for (const auto& bound: resources.window_bounds) text += fmt::format(" bound:{:x}+{:x}", bound.begin, bound.size);
++	if (!resources.gpu_fills.empty()) text += fmt::format(" fills:{}", resources.gpu_fills.size());
++	DiagSeq("D %016llx %s%s", static_cast<unsigned long long>(program.shader_hash), how, text.c_str());
++}
+ } // namespace
+ 
+ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
+@@ -438,7 +475,7 @@ bool ThreadDimsOnCpuEnabled() {
+ 	return on;
+ }
+ struct DiagThreadDims {
+-	uint64_t cpu = 0, gpu = 0, gpu_known = 0, by_fill = 0;
++	uint64_t cpu = 0, gpu = 0, gpu_known = 0, by_fill = 0, ahead = 0;
+ 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+ } g_diag_thread_dims;
+ 
+@@ -1449,13 +1486,14 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
+ 	const bool batched = ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
+ 	                                          batch_accesses, batch_reads_anything);
+ 	g_diag_cb_op = batched ? "direct, batched" : "direct, not batchable";
++	if (DiagSeqOn()) DiagSeqDispatch(g_diag_cb_op, input_info, bindings, m_context.GetPipelineCache().SplitPass(), 0u);
+ 	std::optional<ComputeBatchScope> batch_scope;
+ 	if (batched) batch_scope.emplace();
+ 	const auto vk_buffer = buffer.Handle();
+ 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+ 	               std::span {&descriptor_stage, 1u});
+ 	if (batched) {
+-		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything);
++		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything, input_info.stage.module->info.shader_hash);
+ 	} else if (HasStorageWrites(input_info, bindings)) {
+ 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
+ 		// while allowing the queue to execute asynchronously.
+@@ -1758,6 +1796,7 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
+ 	// converts them on the GPU for an indirect dispatch, which costs a second dispatch and a barrier
+ 	// that the first one must finish behind. Wolverine issues ~4000 such dispatches a second.
+ 	bool     cpu_groups = false;
++	bool     counts_ahead = false; // the counts are in the conversion ring behind a barrier already (ChainParallel)
+ 	uint32_t groups[3] {};
+ 	if (thread_dimensions) {
+ 		const uint32_t group_size[3] = {input_info.threads_num[0], input_info.threads_num[1],
+@@ -1786,19 +1825,50 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
+ 				bindings.shader_data[dword + 4u] = static_cast<uint32_t>(threads_address >> 32u);
+ 			}
+ 			m_diag_thread_dims_tag = cs_regs.cs_regs.data_addr;
+-			g_diag_cb_op = "thread-count conversion on the GPU";
+-			args_offset = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size);
++			// Converted ahead by the first dispatch of this run (ChainParallel, part 2)?
++			bool ahead = false;
++			if (const auto sequence = GpuOperationSequence(); sequence != 0u && !m_counts_ahead.empty()) {
++				for (const auto& entry: m_counts_ahead) {
++					if (entry.sequence != sequence) continue;
++					if (entry.args_addr == args_addr && std::equal(std::begin(group_size), std::end(group_size), entry.group_size)) {
++						args_offset = entry.offset;
++						ahead       = true;
++					}
++					break;
++				}
++				// (Entries of operations that are behind us were never asked for: gone with the rest of their run.)
++				std::erase_if(m_counts_ahead, [&](const auto& entry) { return entry.sequence <= sequence; });
++			}
++			if (ahead) {
++				g_diag_thread_dims.ahead++;
++				counts_ahead = true;
++				if (DiagSeqOn()) DiagSeq("t thread counts were converted ahead");
++			} else {
++				g_diag_cb_op = "thread-count conversion on the GPU";
++				args_offset  = RecordThreadDimsConversion(buffer.Handle(), threads_address, group_size, args_addr);
++				counts_ahead = (ChainParallel() & 2u) != 0u;
++				// The conversions ahead looked buffers up: this dispatch's own stand as they are (FindBuffers
++				// ran), but the counts' buffer may have been merged.
++				if (counts_ahead && dword != ShaderRecompiler::IR::PushData::NoStart) {
++					const auto [again_buffer, again_offset] =
++					    m_context.GetBufferCache().ObtainBuffer(args_addr, sizeof(vk::DispatchIndirectCommand), false);
++					const auto again = again_buffer->BufferDeviceAddress() + again_offset;
++					bindings.shader_data[dword + 3u] = static_cast<uint32_t>(again);
++					bindings.shader_data[dword + 4u] = static_cast<uint32_t>(again >> 32u);
++				}
++				(args_known ? g_diag_thread_dims.gpu_known : g_diag_thread_dims.gpu)++;
++			}
+ 			args_buffer = m_thread_dims_ring.get();
+-			(args_known ? g_diag_thread_dims.gpu_known : g_diag_thread_dims.gpu)++;
+ 		}
+ 		if (const auto now = std::chrono::steady_clock::now(); now - g_diag_thread_dims.last > std::chrono::seconds(2)) {
+ 			std::fprintf(stderr, "[diag] thread-count dispatches 2s: %llu with counts read on the CPU (direct; %llu indirect "
+ 			             "dispatches of any kind had their counts from fills), %llu converted on the GPU (%llu of them "
+-			             "readable, path off)\n",
++			             "readable, path off), %llu more had theirs converted ahead by the first of their run\n",
+ 			             static_cast<unsigned long long>(g_diag_thread_dims.cpu),
+ 			             static_cast<unsigned long long>(g_diag_thread_dims.by_fill),
+ 			             static_cast<unsigned long long>(g_diag_thread_dims.gpu + g_diag_thread_dims.gpu_known),
+-			             static_cast<unsigned long long>(g_diag_thread_dims.gpu_known));
++			             static_cast<unsigned long long>(g_diag_thread_dims.gpu_known),
++			             static_cast<unsigned long long>(g_diag_thread_dims.ahead));
+ 			g_diag_thread_dims      = {};
+ 			g_diag_thread_dims.last = now;
+ 		}
+@@ -1822,16 +1892,18 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
+ 		if (overlap_module.info.info.uses_gds) OverlapNoteShared("GDS");
+ 		if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) OverlapNoteShared("a shared memory buffer");
+ 	}
+-	const bool batched = cpu_groups && ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
+-	                                                        batch_accesses, batch_reads_anything);
++	const bool batched = (cpu_groups || counts_ahead) &&
++	                     ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(), batch_accesses,
++	                                          batch_reads_anything);
+ 	g_diag_cb_op = batched ? "indirect, batched" : cpu_groups ? "indirect, not batchable" : "indirect, counts on the GPU";
++	if (DiagSeqOn()) DiagSeqDispatch(g_diag_cb_op, input_info, bindings, m_context.GetPipelineCache().SplitPass(), args_addr);
+ 	std::optional<ComputeBatchScope> batch_scope;
+ 	if (batched) batch_scope.emplace();
+ 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+ 	               std::span {&descriptor_stage, 1u});
+ 	const auto vk_buffer = buffer.Handle();
+ 	if (batched) {
+-		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything);
++		ComputeBatchDispatch(vk_buffer, batch_accesses, batch_reads_anything, input_info.stage.module->info.shader_hash);
+ 	} else if (HasStorageWrites(input_info, bindings)) {
+ 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 	}
+@@ -1857,8 +1929,46 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
+ 
+ 
+ uint64_t RenderExecutor::RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
+-                                                    const uint32_t (&group_size)[3]) {
++                                                    const uint32_t (&group_size)[3], uint64_t args_addr) {
+ 	const DiagGpuScope gpu_scope(m_context.GetCommandScheduler(), "thread-count conversion");
++	// ChainParallel, part 2: the dispatches that follow this one with nothing but dispatches between (no guest
++	// sync, no label, no draw) and GPU-held thread counts have theirs converted here too, between the same two
++	// barriers. The guest issues such a run without waiting for anything in it, so no count of it depends on a
++	// dispatch of it (on the console the command processor reads the counts while earlier dispatches still run).
++	struct Ahead {
++		uint64_t sequence, args_addr, threads_address;
++		uint32_t group_size[3];
++	};
++	thread_local std::vector<Ahead> ahead;
++	ahead.clear();
++	if (args_addr != 0u && (ChainParallel() & 2u) != 0u && GpuOperationSequence() != 0u) {
++		auto&             cache = m_context.GetBufferCache();
++		UpcomingOperation next;
++		for (uint32_t n = 0; n < 512u && ahead.size() < 256u && GpuPeekOperation(n, next) && next.dispatch; ++n) {
++			if (!next.indirect || (next.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) == 0u) continue;
++			if (next.args_addr == 0u || (next.args_addr & 3u) != 0u ||
++			    !m_context.IsMapped(next.args_addr, sizeof(vk::DispatchIndirectCommand))) continue;
++			// Only counts the GPU wrote, in a buffer the cache has (no lookup here creates or merges one). The others
++			// are looked at when their dispatch executes: the CPU may read them, or the game is still writing them.
++			constexpr uint64_t CountsSize = sizeof(vk::DispatchIndirectCommand);
++			if (!cache.HasGpuDirtyBytes(next.args_addr, CountsSize) || cache.IsHot(next.args_addr, CountsSize) ||
++			    !cache.IsRegionRegistered(next.args_addr, CountsSize))
++				continue;
++			ahead.push_back({next.sequence, next.args_addr, 0u, {next.group_size[0], next.group_size[1], next.group_size[2]}});
++		}
++		// The buffers first (a lookup can merge cache buffers), then their addresses.
++		for (const auto& entry: ahead) (void)cache.ObtainBuffer(entry.args_addr, sizeof(vk::DispatchIndirectCommand), false);
++		for (auto& entry: ahead) {
++			const auto [counts_buffer, counts_offset] = cache.ObtainBuffer(entry.args_addr, sizeof(vk::DispatchIndirectCommand), false);
++			entry.threads_address = counts_buffer->BufferDeviceAddress() + counts_offset;
++		}
++		if (!ahead.empty()) {
++			const auto [own_buffer, own_offset] = cache.ObtainBuffer(args_addr, sizeof(vk::DispatchIndirectCommand), false);
++			threads_address = own_buffer->BufferDeviceAddress() + own_offset;
++			command         = m_context.GetCommandScheduler().Current().Handle(); // (a merge records copies: the handle again)
++		}
++	}
++	if (DiagSeqOn()) DiagSeq("T thread counts converted on the GPU (barrier, helper dispatch, barrier), %zu more ahead", ahead.size());
+ 	constexpr uint64_t Slot  = 16u; // VkDispatchIndirectCommand, padded
+ 	constexpr uint32_t Slots = 4096u;
+ 	auto&              graphics = m_context.GetGraphics();
+@@ -1924,6 +2034,17 @@ uint64_t RenderExecutor::RecordThreadDimsConversion(CommandRecorder command, uin
+ 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_thread_dims_pipeline);
+ 	command.pushConstants(m_thread_dims_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
+ 	command.dispatch(1, 1, 1);
++	for (const auto& entry: ahead) {
++		// (Each writes a slot of its own: no barrier between them.)
++		const uint64_t slot = Slot * (m_thread_dims_next++ % Slots);
++		parameters.threads  = entry.threads_address;
++		parameters.groups   = m_thread_dims_ring->BufferDeviceAddress() + slot;
++		std::copy(std::begin(entry.group_size), std::end(entry.group_size), parameters.size);
++		command.pushConstants(m_thread_dims_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
++		command.dispatch(1, 1, 1);
++		if (m_counts_ahead.size() >= 1024u) m_counts_ahead.erase(m_counts_ahead.begin());
++		m_counts_ahead.push_back({entry.sequence, entry.args_addr, slot, {entry.group_size[0], entry.group_size[1], entry.group_size[2]}});
++	}
+ 	vk::MemoryBarrier after {};
+ 	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+ 	after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead;
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 6184af74..8a57e487 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -1789,7 +1789,17 @@ uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
+ 	                          state.flattened_srt_variable, ConstantU32(state, 0),
+ 	                          ctx.Arg(inst, 1));
+-	return EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
++	const auto flat = EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
++	// Flat DWORDs by address (ShaderInfo::flat_by_address): where the host names the guest address of the value
++	// (a load the walker left to the GPU), the shader reads it there, through the page table.
++	const auto& bindings = state.program.bindings;
++	const auto  slot     = inst.Arg(1).Resolve();
++	if (bindings.flat_fill_dword == IR::PushData::NoStart || !slot.IsImmediate() || slot.U32() >= bindings.flat_fill_slots)
++		return flat;
++	const auto address = PackU64(state, EmitShaderDataDwordLoad(state, bindings.flat_fill_dword + 2u * slot.U32()),
++	                             EmitShaderDataDwordLoad(state, bindings.flat_fill_dword + 2u * slot.U32() + 1u));
++	const auto by_address = Binary(state, spv::OpINotEqual, TypeBool(state), address, ConstantU64(state, 0u));
++	return EmitValueOrDefaultIfCondition(state, by_address, TypeU32(state), flat, [&] { return LoadBdaDword(ctx, address); });
+ }
+ 
+ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index 592caf1a..a2f696e9 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -266,6 +266,18 @@ void DefineDescriptors(EmitterState& state) {
+ 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
+ 		bindings.memory_offset_dword += 5u;
+ 	}
++	if (info.flat_by_address) {
++		// Per flat slot of a scalar read: the guest address the shader reads the value at (0: the table has it).
++		bindings.flat_fill_dword = bindings.memory_offset_dword;
++		for (const auto* block: state.program.blocks) {
++			for (const auto& inst: *block) {
++				if (inst.GetOpcode() != IR::ValueOpcode::ReadConst) continue;
++				if (const auto slot = inst.Arg(1).Resolve(); slot.IsImmediate() && slot.U32() < 4096u)
++					bindings.flat_fill_slots = std::max(bindings.flat_fill_slots, slot.U32() + 1u);
++			}
++		}
++		bindings.memory_offset_dword += 2u * bindings.flat_fill_slots;
++	}
+ 	if (info.ray_query) {
+ 		bindings.ray_query_dword = bindings.memory_offset_dword;
+ 		bindings.memory_offset_dword += 2u;
+diff --git a/src/graphics/shader/recompiler/ir/Serialize.h b/src/graphics/shader/recompiler/ir/Serialize.h
+index 4766d0b8..ecbecd90 100644
+--- a/src/graphics/shader/recompiler/ir/Serialize.h
++++ b/src/graphics/shader/recompiler/ir/Serialize.h
+@@ -157,7 +157,7 @@ KYTY_IO_FIELDS(SampledResourcePair, a, b, c)
+ KYTY_IO_FIELDS(StageInput, a, b, c, d, e)
+ KYTY_IO_FIELDS(StageOutput, a, b, c, d)
+ KYTY_IO_FIELDS(ShaderInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z,
+-               A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, U)
++               A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, U, V)
+ KYTY_IO_FIELDS(DescriptorSource::IndirectDescriptor::SelectorRead::CountedRows, a, b)
+ KYTY_IO_FIELDS(DescriptorSource::IndirectDescriptor::SelectorRead::MaskRanks, a, b, c)
+ KYTY_IO_FIELDS(DescriptorSource::IndirectDescriptor::SelectorRead, a, b, c, d, e, f, g, h, i, j, k,
+@@ -174,7 +174,7 @@ KYTY_IO_FIELDS(ResourceSpecialization::Buffer, a, b, c, d, e, f, g, h, i)
+ KYTY_IO_FIELDS(ResourceSpecialization::Image, a, b, c, d, e, f, g, h, i, j, k, l, m)
+ KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c, d)
+ KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)
+-KYTY_IO_FIELDS(Bindings, a, b, c, d, e, f, g, h)
++KYTY_IO_FIELDS(Bindings, a, b, c, d, e, f, g, h, i, j)
+ KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h, i)
+ KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h)
+ KYTY_IO_FIELDS(ShaderTessellationInputInfo, a, b, c, d, e, f, g, h, i)
+diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
+index d1c3fc5e..af4517ad 100644
+--- a/src/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -575,6 +575,10 @@ struct Bindings {
+ 	// Write-tracking bitmap address, then per buffer binding the guest address of its first byte
+ 	// (0 = untracked), each 2 dwords.
+ 	uint32_t write_track_dword     = PushData::NoStart;
++	// Flat DWORDs read by address (ShaderInfo::flat_by_address): per flat slot of a scalar read the guest address
++	// the shader reads its value at, 2 dwords each (0 = the flat table holds the value).
++	uint32_t flat_fill_dword       = PushData::NoStart;
++	uint32_t flat_fill_slots       = 0;
+ 	uint32_t memory_offset_dword = 0;
+ 
+ 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
+@@ -632,6 +636,9 @@ struct ShaderInfo {
+ 	bool                            uses_image_heap               = false;
+ 	bool                            uses_device_address           = false;
+ 	bool                            uses_dispatch_threads         = false;
++	// Compute, on request (RequestFlatByAddress): a scalar read of the flat table (ReadConst) reads guest memory by
++	// address instead when the host names one - a value the walker left to the GPU needs no copy into the table.
++	bool                            flat_by_address               = false;
+ 	bool                            bvh                           = false;
+ 	bool                            bvh8                          = false;
+ 	bool                            bvh_stack                     = false;
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+index c54674db..136fddc1 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+@@ -73,6 +73,12 @@ bool RequestRuntimeBuffer(uint64_t shader_hash, uint32_t first_use_pc) {
+ 	return true;
+ }
+ 
++// (Kept with the buffer requests as a first-use pc no buffer has: it goes into RuntimeBufferKey with them.)
++constexpr uint32_t FlatByAddressPc = UINT32_MAX;
++bool RequestFlatByAddress(uint64_t shader_hash) {
++	return RequestRuntimeBuffer(shader_hash, FlatByAddressPc);
++}
++
+ uint64_t RuntimeBufferKey(uint64_t shader_hash) {
+ 	if (g_runtime_buffer_shaders.load(std::memory_order_acquire) == 0u || RuntimeBuffersPaused()) return 0;
+ 	auto&           requests = RuntimeRequests();
+@@ -4766,6 +4772,8 @@ private:
+ 	void PlanRuntimeBuffers() {
+ 		const auto pcs = RuntimeBufferPcs(m_program.shader_hash);
+ 		if (pcs.empty()) return;
++		m_info.flat_by_address = m_program.stage == ShaderType::Compute && !m_program.srt_reads.empty() &&
++		                         std::ranges::find(pcs, FlatByAddressPc) != pcs.end();
+ 		struct Seen {
+ 			bool     loads_only = true;
+ 			bool     supported  = true; // loads and stores of the by-address path only
+@@ -4813,6 +4821,7 @@ private:
+ 			return true;
+ 		};
+ 		for (const auto pc: pcs) {
++			if (pc == FlatByAddressPc) continue; // (not a buffer: RequestFlatByAddress)
+ 			// The buffer first used at pc: the handle used there and the handles with its words.
+ 			const Inst* first = nullptr;
+ 			for (const auto& [handle, seen]: handles)
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.h b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.h
+index 9b89561d..e0f89a9a 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.h
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.h
+@@ -35,6 +35,11 @@ private:
+ // shader with requests is another program to the pipeline cache (RuntimeBufferKey goes into its key).
+ // True if the request is new.
+ bool RequestRuntimeBuffer(uint64_t shader_hash, uint32_t first_use_pc);
++// Flat DWORDs by address: the walker leaves a load that only fills flat slots to the GPU, and the renderer copied
++// the DWORD into the uploaded table in front of the dispatch (a copy between two barriers: the GPU ran such
++// dispatches one at a time). On request the shader reads the DWORD by address itself (ShaderInfo::flat_by_address).
++// A request like RequestRuntimeBuffer's (another program to the pipeline cache). True if the request is new.
++bool RequestFlatByAddress(uint64_t shader_hash);
+ // 0 without requests for the shader, else a value that changes with every new request.
+ [[nodiscard]] uint64_t RuntimeBufferKey(uint64_t shader_hash);
+ 
+diff --git a/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp b/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp
+index 5565392a..9f7253a1 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp
+@@ -610,6 +610,9 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
+ 	info.uses_flattened_srt |= std::ranges::any_of(info.buffers, uses_mapping) ||
+ 	                           std::ranges::any_of(info.images, uses_mapping) ||
+ 	                           std::ranges::any_of(info.samplers, uses_mapping);
++	// Flat DWORDs by address (RequestFlatByAddress): the reads go through the page table.
++	info.flat_by_address = info.flat_by_address && info.uses_flattened_srt && program.stage == ShaderType::Compute;
++	info.uses_dma |= info.flat_by_address;
+ 	// The sampler heap is a binding of the image heap's set.
+ 	info.uses_image_heap = std::ranges::any_of(info.images, &ImageResource::heap) ||
+ 	                       std::ranges::any_of(info.samplers, &SamplerResource::heap);

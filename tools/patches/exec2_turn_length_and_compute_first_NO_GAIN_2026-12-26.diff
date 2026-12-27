@@ -1,0 +1,55 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 7428555b..b7d57123 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -3632,10 +3632,31 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
+ 	const uint32_t other      = 1u - lane;
+ 	auto&          operations = lane == 0u ? m_resolved : m_resolved1;
+ 	// A lane that could go on hands the renderer over after this long when the other one waits for it.
+-	static const uint64_t slice_ns = [] {
++	static const uint64_t slice_short_ns = [] {
+ 		const char* value = std::getenv("KYTY_EXEC2_SLICE_US");
+ 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 300u) * 1000u;
+ 	}();
++	// [diag] Run-time A/B of the turn length: the file C:/Dev/kyty_exec2_longslice_on selects KYTY_EXEC2_SLICE_LONG_US
++	// (default 2000).
++	static const uint64_t slice_long_ns = [] {
++		const char* value = std::getenv("KYTY_EXEC2_SLICE_LONG_US");
++		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 2000u) * 1000u;
++	}();
++	static std::atomic<uint64_t> slice_now {slice_short_ns};
++	static std::atomic<int64_t>  slice_checked {0};
++	// [diag] C:/Dev/kyty_exec2_prio_on: the compute lane first - the graphics lane hands the renderer over after the
++	// operation it is in as soon as the compute lane waits for it, the compute lane keeps the long turn.
++	static std::atomic<bool> slice_prio {false};
++	const auto slice = [lane] {
++		if (const auto now = Common::CoarseNowNs(); now - slice_checked.load(std::memory_order_relaxed) > 2'000'000'000ll) {
++			slice_checked.store(now, std::memory_order_relaxed);
++			slice_now.store(std::filesystem::exists("C:/Dev/kyty_exec2_longslice_on") ? slice_long_ns : slice_short_ns,
++			                std::memory_order_relaxed);
++			slice_prio.store(std::filesystem::exists("C:/Dev/kyty_exec2_prio_on"), std::memory_order_relaxed);
++		}
++		if (slice_prio.load(std::memory_order_relaxed)) return lane == 0u ? uint64_t {0} : slice_long_ns;
++		return slice_now.load(std::memory_order_relaxed);
++	};
+ 	// With the renderer: the commands other threads sent.
+ 	const auto serve = [this] {
+ 		if (m_urgent_pending.load(std::memory_order_acquire) != 0) RunUrgentCommands();
+@@ -3743,6 +3764,8 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
+ 		// Two command streams: a lane that takes the renderer settles the order with the other recorder's buffer.
+ 		if (m_exec_streams) m_renderer.GetCommandScheduler().FlushOtherStream();
+ 		uint32_t unnotified = 0, since_check = 0;
++		const uint64_t turn_slice = slice();
++		const uint32_t check_mask = turn_slice == 0u ? 0u : 7u;
+ 		for (;;) {
+ 			serve();
+ 			// (A command that waited may have executed operations of this lane itself: ExecuteWhile.)
+@@ -3793,7 +3816,7 @@ void GuestGpu::ExecutionLane(uint32_t lane) {
+ 				++diag_yields;
+ 				break;
+ 			}
+-			if ((++since_check & 7u) == 0u && m_turn.HasWaiter() && TraceNs() - hold_begin > slice_ns) {
++			if ((++since_check & check_mask) == 0u && m_turn.HasWaiter() && TraceNs() - hold_begin > turn_slice) {
+ 				++diag_yields;
+ 				break;
+ 			}

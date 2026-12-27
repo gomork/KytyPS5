@@ -1,0 +1,140 @@
+From 8fd7493b9f814bc1cc6222c8b146d3e0263d7e78 Mon Sep 17 00:00:00 2001
+From: gomork <gomork@gmail.com>
+Date: Fri, 25 Dec 2026 05:58:22 +0100
+Subject: [PATCH] Image heap: sample the mapped levels of a partly mapped
+ (streamed) texture
+
+Marvel's Wolverine drew Logan's skin black (face, arms) at the title and without
+trousers in gameplay. Both were textures reading as the null image.
+
+The game streams textures: a texture stores its levels from the smallest up,
+and the memory of the detailed levels is mapped only when they arrive; MIN_LOD
+in the descriptor keeps samples off the levels that are not there yet (e.g.
+4096x4096 with 10 levels, min lod 4.0: memory mapped for levels 4..9). An image
+heap descriptor whose whole range was not mapped resolved to the null image, so
+every texture that was not fully streamed in read black: about 3300 selected
+heap elements without an image at the title.
+
+The levels whose memory is mapped have the layout of the same texture without
+its first levels (checked level by level against the full layout). That image
+is resolved instead, and the view's base level, level count and min lod are
+counted from its first level. Applies to sampled, single-layer textures without
+metadata; arrays and textures with nothing usable mapped stay null as before.
+
+FindImage's rule that an image heap lookup creates no second extent at an
+address (dynamic-resolution render targets) no longer holds back block-compressed
+textures: a streamed texture gains levels at one address and is guest data at
+every extent.
+
+With the change 352 selected elements have no image at the title (348 of them
+held render-target extents, as before). Gameplay: same speed in steady state
+(12.3-14.6 fps, 6.9-7.6 us of CPU per operation, as before the change).
+
+KYTY_HEAP_PARTIAL=0 restores the null image. KYTY_DIAG_HEAP_PARTIAL=1 lists the
+partly mapped textures ("[heappartial]").
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../host_gpu/renderer/cache/textureCache.cpp  |  4 +-
+ .../renderer/pipeline/descriptors.cpp         | 62 ++++++++++++++++++-
+ 2 files changed, 64 insertions(+), 2 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index fbb3d8f4..31984ccc 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1627,7 +1627,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+ 			}
+ 			// PS5: image heaps hold a descriptor per dynamic-resolution extent of a render target,
+ 			// and only one extent at an address holds data, so heap lookups create no second one.
+-			if (!result && desc.heap &&
++			// A block-compressed texture is guest data at every extent (a streamed texture gains
++			// levels at one address), so it is not held back.
++			if (!result && desc.heap && !desc.info.IsBlock() &&
+ 			    std::any_of(candidates.begin(), candidates.end(), [&](ImageId id) {
+ 				    const auto* image = m_slot_images.try_get(id);
+ 				    return image != nullptr && image->registered &&
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 9bfe94b2..89408809 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -753,8 +753,60 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 	}
+ 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
+ 	// their layout.
++	// PS5 (Marvel's Wolverine): a streamed texture stores its levels from the smallest up and maps the
++	// memory of the detailed ones as they arrive; MIN_LOD keeps samples off the levels that are not there
++	// yet. The levels whose memory is mapped have the layout of the same texture without its first
++	// levels: that image is sampled. (Held null, such a texture reads black: skin, faces, cloth masks.)
++	// KYTY_HEAP_PARTIAL=0 restores the null image; KYTY_DIAG_HEAP_PARTIAL=1 lists these textures.
++	uint32_t dropped_levels = 0;
+ 	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {
+-		return {.layout = vk::ImageLayout::eGeneral};
++		static const bool partial = [] {
++			const char* value = std::getenv("KYTY_HEAP_PARTIAL");
++			return value == nullptr || value[0] != '0';
++		}();
++		static const bool diag = [] {
++			const char* value = std::getenv("KYTY_DIAG_HEAP_PARTIAL");
++			return value != nullptr && value[0] == '1';
++		}();
++		const auto full_size = desc.info.data.size;
++		if (!storage && !multisampled && !volume && image_layers == 1u && levels == physical_levels && levels > 1u &&
++		    desc.info.metadata.kind == ImageMetadataKind::None && m_context.IsMapped(address, 4096u)) {
++			for (uint32_t drop = 1; drop < levels && dropped_levels == 0u; ++drop) {
++				if (static_cast<uint32_t>(last_level) < drop) break;
++				auto       part   = desc.info;
++				const auto extent = desc.info.MipExtent(drop);
++				part.extent           = {extent.width, extent.height, 1u};
++				part.resources.levels = levels - drop;
++				part.pitch            = 0;
++				part.data.size        = 0;
++				part.UpdateSize();
++				bool same = part.data.size < full_size;
++				for (uint32_t level = 0; same && level < part.resources.levels; ++level) {
++					same = part.mip_layout[level].offset == desc.info.mip_layout[level + drop].offset &&
++					       part.mip_layout[level].size == desc.info.mip_layout[level + drop].size;
++				}
++				if (!same) break;
++				if (m_context.IsMapped(address, part.data.size)) {
++					if (partial) desc.info = part;
++					dropped_levels = drop;
++				}
++			}
++		}
++		if (diag) {
++			// [diag] each partly mapped heap texture once per set of mapped levels
++			static std::vector<uint64_t> shown;
++			const auto key = address ^ (static_cast<uint64_t>(dropped_levels) << 56u) ^ (static_cast<uint64_t>(descriptor.MinLod()) << 44u);
++			if (m_context.IsMapped(address, 4096u) && shown.size() < 4000u && std::ranges::find(shown, key) == shown.end()) {
++				shown.push_back(key);
++				std::fprintf(stderr, "[heappartial] 0x%llx+0x%llx %ux%u levels %u layers %u format %u min lod %u: memory mapped for the levels from "
++				             "%u on (0 = none found)%s\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(full_size),
++				             width, height, levels, image_layers, static_cast<unsigned>(format), descriptor.MinLod(), dropped_levels,
++				             dropped_levels != 0u && partial ? " -> sampled" : "");
++			}
++		}
++		if (dropped_levels == 0u || !partial) {
++			return {.layout = vk::ImageLayout::eGeneral};
++		}
+ 	}
+ 	const auto alignment = desc.info.DataAlignment();
+ 	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
+@@ -773,6 +825,14 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 	desc.view_info = TextureViewInfo(resource, descriptor, view_format, surface_format, storage,
+ 	                                 view_levels, desc.info.resources.layers);
+ 	desc.view_info.base_level = view_base;
++	if (dropped_levels != 0u) {
++		// The view starts at its first level that is there; its clamp is counted from that level.
++		const auto first   = std::max<uint32_t>(base_level, dropped_levels);
++		const auto skipped = first - base_level;
++		desc.view_info.base_level  = first - dropped_levels;
++		desc.view_info.level_count = static_cast<uint32_t>(last_level) - first + 1u;
++		desc.view_info.min_lod     = desc.view_info.min_lod > skipped * 256u ? desc.view_info.min_lod - skipped * 256u : 0u;
++	}
+ 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
+ 	desc.heap = resource.heap;
+ 
+-- 
+2.24.0.windows.2
+

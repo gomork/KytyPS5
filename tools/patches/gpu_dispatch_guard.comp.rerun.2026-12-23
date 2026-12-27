@@ -1,0 +1,71 @@
+#version 460
+// Guarded dispatch (see LoadPrediction, ResourceSnapshot.h). The host prepared a compute dispatch from values
+// it read in guest memory although a shader may still rewrite them (it did not wait for the GPU). This one
+// invocation runs right before that dispatch, on the GPU timeline: it reads the values as they really are and
+// writes the dispatch's workgroup counts for vkCmdDispatchIndirect - the real ones when every value is what the
+// host assumed, zeros otherwise (the dispatch then does nothing) together with a report the host reads later:
+// it then runs that dispatch again, this time waiting for the values (GuestGpu::HandleGuardReport).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Dword {
+	uint value;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Source {
+	uint count[3];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Groups {
+	uint count[3];
+};
+// Mismatches: counted in `count`, the newest 256 recorded as {tag, assumed, actual, guard << 2 | 1}.
+// [diag] With a limit: counts whose product exceeds it are zeroed too and recorded as {x, y, z, guard << 2 | 2}.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Report {
+	uint count;
+	uint pad[3];
+	uint events[];
+};
+
+layout(push_constant, std430) uniform Parameters {
+	Groups   groups;      // where the workgroup counts go
+	Source   source;      // the counts as an earlier step left them on the GPU, or 0: `direct`
+	Report   report;
+	uint     checks;      // number of checks (up to 16)
+	uint     limit;       // [diag] workgroup limit, 0 = none
+	uvec4    direct;      // xyz: the counts the host worked out
+	uint64_t address[16]; // device addresses of the values
+	uint     assumed[16];
+	uint     tag;         // of the first value; the following ones count up
+	uint     guard;       // number of this check (30 bits)
+} p;
+
+void main() {
+	bool ok = true;
+	for (uint i = 0u; i < min(p.checks, 16u); ++i) {
+		const uint actual = Dword(p.address[i]).value;
+		if (actual != p.assumed[i]) {
+			ok = false;
+			const uint base = (atomicAdd(p.report.count, 1u) & 255u) * 4u;
+			p.report.events[base + 0u] = p.tag + i;
+			p.report.events[base + 1u] = p.assumed[i];
+			p.report.events[base + 2u] = actual;
+			p.report.events[base + 3u] = (p.guard << 2u) | 1u;
+		}
+	}
+	uint  groups[3];
+	float total = 1.0;
+	for (int axis = 0; axis < 3; ++axis) {
+		groups[axis] = uint64_t(p.source) != 0ul ? p.source.count[axis] : p.direct[axis];
+		total *= float(groups[axis]);
+	}
+	if (ok && p.limit != 0u && total > float(p.limit)) {
+		ok = false;
+		const uint base = (atomicAdd(p.report.count, 1u) & 255u) * 4u;
+		p.report.events[base + 0u] = groups[0];
+		p.report.events[base + 1u] = groups[1];
+		p.report.events[base + 2u] = groups[2];
+		p.report.events[base + 3u] = (p.guard << 2u) | 2u;
+	}
+	for (int axis = 0; axis < 3; ++axis) p.groups.count[axis] = ok ? groups[axis] : 0u;
+}

@@ -1,0 +1,303 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4e3580b0..36bc8130 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -462,6 +462,13 @@ struct DiagReadback {
+ 	uint64_t batches = 0, recorded_bytes = 0, published_bytes = 0, skipped_newer = 0, released_pages = 0;
+ } g_diag_readback;
+ 
++// [diag] ReadDirect: loads answered from the mapping (of them: after a wait for their writers / tracked pages the
++// GPU did not write, answered by guest memory), and loads left to a download by reason.
++struct DiagDirect {
++	uint64_t done = 0, waited = 0, unwritten = 0, not_mapped = 0, unstamped = 0, shared = 0, unreadable = 0;
++	double   wait_ms = 0;
++} g_diag_direct;
++
+ struct DiagWriteTrack {
+ 	uint64_t filtered_pages = 0, kept_pages = 0, windows = 0, skipped_windows = 0, not_settled = 0;
+ 	uint64_t waits_done = 0; // newest tracked writer already finished
+@@ -1641,6 +1648,117 @@ void BufferCache::PublishReadback(uint64_t id) {
+ 	}
+ }
+ 
++bool BufferCache::MappedBuffersOn() {
++	static const bool on = [] {
++		const char* value   = std::getenv("KYTY_MAPPED_BUFFERS");
++		const bool  enabled = (value != nullptr && value[0] == '1') || std::filesystem::exists("C:/Dev/kyty_mappedbuffers_on");
++		if (enabled) std::fprintf(stderr, "[mapped] game buffers are created CPU-readable where the device allows it\n");
++		return enabled;
++	}();
++	return on;
++}
++
++bool BufferCache::ReadDirect(uint64_t vaddr, uint64_t size) {
++	if (!MappedBuffersOn() || size == 0u || size > 256u) return false;
++	{
++		static int64_t checked = 0;
++		static bool    paused  = false;
++		if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++			checked = now;
++			paused  = std::filesystem::exists("C:/Dev/kyty_directread_pause");
++		}
++		if (paused) return false;
++	}
++	if (!m_gpu_modified_ranges.Intersects(vaddr, size)) return false;
++	const auto id = FindBuffer(vaddr, size);
++	if (IsBufferInvalid(id)) return false;
++	auto& buffer = m_slot_buffers[id];
++	if (buffer.shared || buffer.sparse) {
++		g_diag_direct.shared++;
++		return false;
++	}
++	if (buffer.Mapped().empty() || vaddr < buffer.CpuAddress() || vaddr + size > buffer.CpuAddress() + buffer.Size()) {
++		g_diag_direct.not_mapped++;
++		return false;
++	}
++	const auto end        = vaddr + size;
++	const auto first_page = vaddr >> 12u, last_page = (end - 1u) >> 12u;
++	// A write whose dispatch is still being prepared has no tick yet.
++	for (const auto& [begin, bytes]: m_unstamped_writes) {
++		if ((begin >> 12u) > last_page || ((begin + bytes - 1u) >> 12u) < first_page) continue;
++		g_diag_direct.unstamped++;
++		return false;
++	}
++	// Every writer of the bytes' pages must have finished: the newest tick that wrote them (StampWrites).
++	uint64_t newest = NewestLargeMark(first_page << 12u, (last_page + 1u) << 12u);
++	for (uint64_t page = first_page; page <= last_page; ++page) {
++		const auto found = g_diag_page_tick.find(page);
++		newest           = std::max(newest, found != g_diag_page_tick.end() ? found->second : g_page_tick_cleared);
++	}
++	if (const auto tick = std::min(newest, m_scheduler.CurrentTick()); tick != 0u && !m_scheduler.IsFree(tick)) {
++		const auto start = std::chrono::steady_clock::now();
++		DiagSetWaitKind(g_diag_download_site);
++		m_scheduler.Wait(tick);
++		DiagSetWaitKind(nullptr);
++		g_diag_direct.waited++;
++		g_diag_direct.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++	}
++	// Tracked bytes (a bound wider than what the shader writes): only a page whose bit the shader set was
++	// written; guest memory holds the others as they are (DownloadBufferMemory skips them the same way).
++	bool written = true;
++	if (m_tracked_ranges.Intersects(vaddr, size) && m_write_track != nullptr && !WriteTrackOff() &&
++	    end <= ShaderRecompiler::WriteTrackCoverage) {
++		uint64_t pages_written = 0;
++		for (uint64_t page = first_page; page <= last_page; ++page) {
++			uint32_t   word   = 0;
++			const auto offset = page >> 5u << 2u;
++			m_write_track->Invalidate(offset, sizeof(word));
++			std::memcpy(&word, m_write_track->Mapped().data() + offset, sizeof(word));
++			if ((word >> (page & 31u) & 1u) != 0u || (!m_force_download.empty() && m_force_download.contains(page))) ++pages_written;
++		}
++		// (A load over a written and an unwritten page: left to the download, which treats each page by its bit.)
++		if (pages_written != 0u && pages_written != last_page + 1u - first_page) return false;
++		written = pages_written != 0u;
++	}
++	if (written) {
++		uint8_t bytes[256];
++		if (!buffer.ReadBack(buffer.Offset(vaddr), bytes, size) || !Libs::LibKernel::Memory::TryWriteBacking(vaddr, bytes, size)) {
++			g_diag_direct.unreadable++;
++			return false;
++		}
++	} else {
++		g_diag_direct.unwritten++;
++	}
++	// Bytes the GPU wrote are settled as far as they were read; a tracked page it did not write is settled
++	// whole (its other loads need not come here), within the tracked ranges only.
++	std::vector<std::pair<uint64_t, uint64_t>> settled;
++	if (written) {
++		settled.emplace_back(vaddr, end);
++	} else {
++		m_tracked_ranges.ForEachInRange(first_page << 12u, (last_page + 1u - first_page) << 12u,
++		                                [&](uint64_t begin, uint64_t stop) { settled.emplace_back(begin, stop); });
++	}
++	for (const auto& [begin, stop]: settled) {
++		DiagEventNote('S', begin, stop, m_scheduler.CurrentTick(), 7u);
++		m_gpu_modified_ranges.Subtract(begin, stop - begin);
++		ForgetKnownDwords(begin, stop - begin);
++		m_tracked_ranges.Subtract(begin, stop - begin);
++		ForgetColorMetadataChecks(begin, stop - begin);
++	}
++	// (A load that also has untracked GPU-written bytes on such a page: the download brings those.)
++	if (!written && m_gpu_modified_ranges.Intersects(vaddr, size)) return false;
++	// A tracker page is clean once none of its bytes are GPU-written any more (as PublishReadback).
++	for (uint64_t page = vaddr >> CACHING_PAGEBITS; page <= (end - 1u) >> CACHING_PAGEBITS; ++page) {
++		const auto address = page << CACHING_PAGEBITS;
++		if (!m_gpu_modified_ranges.Intersects(address, CACHING_PAGESIZE) && m_memory_tracker.IsRegionGpuModified(address, CACHING_PAGESIZE)) {
++			DiagNoteUnmark(address, CACHING_PAGESIZE, 5u, m_scheduler.CurrentTick());
++			m_memory_tracker.UnmarkRegionAsGpuModified(address, CACHING_PAGESIZE);
++		}
++	}
++	g_diag_direct.done++;
++	return true;
++}
++
+ void BufferCache::DiagNoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
+ 	m_unstamped_writes.emplace_back(vaddr, size);
+ 	if (m_unstamped_writes.size() > (1u << 16u)) {
+@@ -2281,6 +2399,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			             (unsigned long long)r.batches, r.recorded_bytes / 1048576.0, r.published_bytes / 1048576.0,
+ 			             (unsigned long long)r.skipped_newer, (unsigned long long)r.released_pages);
+ 			r = {};
++			if (MappedBuffersOn()) {
++				auto& x = g_diag_direct;
++				std::fprintf(stderr, "[diag] direct reads 2s: %llu walker loads answered from the buffer's mapping (%llu after a wait "
++				             "for their writers, %.1f ms; %llu tracked and not written); left to a download: %llu not mapped, "
++				             "%llu not stamped, %llu shared, %llu unreadable\n",
++				             (unsigned long long)x.done, (unsigned long long)x.waited, x.wait_ms, (unsigned long long)x.unwritten,
++				             (unsigned long long)x.not_mapped, (unsigned long long)x.unstamped, (unsigned long long)x.shared,
++				             (unsigned long long)x.unreadable);
++				x = {};
++			}
+ 			auto& c = g_diag_collect;
+ 			std::fprintf(stderr, "[diag] tracked collect 2s: hot %llu pages (+%llu marked, %llu expired, %llu over limit); "
+ 			             "%llu collects of %llu hot entries, %llu pages published, %llu skipped dirty, %llu without slot; "
+@@ -2628,6 +2756,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+ 			}
+ 		} fault_command {remote, walker_read};
+ 		DownloadTrackedNow(vaddr, size); // hot pages only
++		// A walker's load of a few bytes: from the buffer's mapping when it has one (ReadDirect).
++		if (walker_read && ReadDirect(vaddr, size)) return;
+ 		if (is_write && !IsRegionRegistered(vaddr, size)) {
+ 			return;
+ 		}
+@@ -2900,7 +3030,8 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 		}
+ 	}
+ 	if (!created)
+-		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin, flags, length);
++		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin, flags, length,
++		                           MappedBuffersOn());
+ 	const auto& buffer = m_slot_buffers[id];
+ 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
+ 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index a66a2c7b..f7da300c 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -99,6 +99,15 @@ public:
+ 	[[nodiscard]] static bool HonestLabelsEnabled(); // KYTY_HONEST_LABELS (on unless 0)
+ 	[[nodiscard]] uint64_t    RecordReadback();
+ 	void                      PublishReadback(uint64_t batch);
++	// CPU-readable game buffers (start-up switch: file C:/Dev/kyty_mappedbuffers_on or KYTY_MAPPED_BUFFERS=1; only
++	// where the device's whole video memory is visible to the CPU). A walker's load of a few GPU-written bytes is
++	// then answered from the buffer's mapping once the bytes' writers have finished, instead of a copy command,
++	// its submission and a wait per load: Wolverine's per-object chain reads one header dword per object
++	// (0x0f28200e45df66db, ~28 round trips a frame, 15-17% of the execution thread on 2026-12-24). Exact: the
++	// bytes a download would bring. False: not done (not mapped, shared, writers not stamped): the caller
++	// downloads as before. Pause at run time: file C:/Dev/kyty_directread_pause (polled).
++	[[nodiscard]] static bool MappedBuffersOn();
++	[[nodiscard]] bool        ReadDirect(uint64_t vaddr, uint64_t size);
+ 	// Phase 3b: a read fault on tracked GPU-written memory makes the faulting pages "hot": tracked
+ 	// bindings leave hot pages readable (write-protected only), and at each label a compute pass
+ 	// copies the hot pages their shaders wrote (bitmap) to staging, published at completion. Hot
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 58dfd5ba..86e79750 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -57,10 +57,26 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
+ 	return true;
+ }
+ 
++// Memory types that are video memory AND visible to the CPU, on a heap that is the device's video memory as a
++// whole (with a resizable BAR; not the 256 MB window of older setups, which other buffers need). 0: none.
++[[nodiscard]] uint32_t HostReadableDeviceTypes(const GraphicContext& graphics) {
++	const auto& properties = graphics.physical_device_memory_properties;
++	uint32_t    types      = 0;
++	for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
++		const auto  flags = properties.memoryTypes[i].propertyFlags;
++		const auto& heap  = properties.memoryHeaps[properties.memoryTypes[i].heapIndex];
++		if ((flags & vk::MemoryPropertyFlagBits::eDeviceLocal) && (flags & vk::MemoryPropertyFlagBits::eHostVisible) &&
++		    (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && heap.size >= (uint64_t {4} << 30u)) {
++			types |= 1u << i;
++		}
++	}
++	return types;
++}
++
+ } // namespace
+ 
+ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
+-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size)
++               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_readable)
+     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
+       m_size(size) {
+ 	KYTY_PROFILER_FUNCTION();
+@@ -82,9 +98,34 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 
+ 	VmaAllocationInfo allocation_result {};
+ 	VkBuffer          native_buffer = VK_NULL_HANDLE;
+-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
+-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+-	    &native_buffer, &m_allocation, &allocation_result));
++	auto              result        = vk::Result::eErrorUnknown;
++	if (host_readable && usage == MemoryUsage::DeviceLocal) {
++		if (const auto types = HostReadableDeviceTypes(graphics); types != 0u) {
++			VmaAllocationCreateInfo readable_info {};
++			readable_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
++			readable_info.usage          = VMA_MEMORY_USAGE_UNKNOWN;
++			readable_info.requiredFlags  = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++			readable_info.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++			readable_info.memoryTypeBits = types;
++			result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
++			                                                 &readable_info, &native_buffer, &m_allocation, &allocation_result));
++			if (result != vk::Result::eSuccess) {
++				// As any other device-local buffer then (its reads go through copies).
++				static uint32_t logged = 0;
++				if (logged++ < 8u)
++					std::fprintf(stderr, "[mapped] buffer of 0x%llx bytes not created CPU-readable: %s\n",
++					             static_cast<unsigned long long>(size), vk::to_string(result).c_str());
++				native_buffer     = VK_NULL_HANDLE;
++				m_allocation      = nullptr;
++				allocation_result = {};
++			}
++		}
++	}
++	if (result != vk::Result::eSuccess) {
++		result = static_cast<vk::Result>(vmaCreateBuffer(
++		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
++		    &native_buffer, &m_allocation, &allocation_result));
++	}
+ 	if (result != vk::Result::eSuccess) {
+ 		graphics.LogMemoryBudget();
+ 		std::fprintf(stderr, "[diag] buffer creation failed: %s, size 0x%llx\n", vk::to_string(result).c_str(),
+@@ -363,6 +404,15 @@ void Buffer::Flush(uint64_t offset, uint64_t size) {
+ 	}
+ }
+ 
++bool Buffer::ReadBack(uint64_t offset, void* out, uint64_t size) const {
++	if (m_mapped.empty() || offset > Size() || size > Size() - offset) return false;
++	if (!IsCoherent() && size != 0) {
++		if (vmaInvalidateAllocation(m_graphics->allocator, m_allocation, offset, size) != VK_SUCCESS) return false;
++	}
++	std::memcpy(out, m_mapped.data() + offset, size);
++	return true;
++}
++
+ void Buffer::Invalidate(uint64_t offset, uint64_t size) {
+ 	EXIT_IF((m_usage != MemoryUsage::Download && m_usage != MemoryUsage::Stream) || offset > Size() ||
+ 	        size > Size() - offset);
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.h b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+index 2388bd97..95dc06d1 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -40,8 +40,10 @@ inline constexpr vk::BufferUsageFlags AllFlags =
+ 
+ class Buffer {
+ public:
++	// host_readable (DeviceLocal only): the buffer goes to video memory the CPU can read too, where the device has
++	// such a memory type over its whole video memory (HostReadableDeviceTypes), and stays mapped: ReadBack.
+ 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
+-	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
++	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_readable = false);
+ 	// A buffer on imported host memory (VK_EXT_external_memory_host) at host_pointer: the GPU uses
+ 	// those bytes themselves. Handle() is null when the import failed.
+ 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+@@ -65,6 +67,8 @@ public:
+ 	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
+ 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
+ 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
++	// The bytes as the device holds them now (whatever wrote them must have finished). False: not mapped.
++	[[nodiscard]] bool               ReadBack(uint64_t offset, void* out, uint64_t size) const;
+ 	[[nodiscard]] VmaAllocation      Allocation() const noexcept { return m_allocation; }
+ 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
+ 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }

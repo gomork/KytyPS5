@@ -1,0 +1,531 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b552c64b..75653da1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -369,6 +369,7 @@ add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
+ add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
+ add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
+ add_gpu_blit_shader(gpu_dispatch_threads gpu_dispatch_threads.comp)
++add_gpu_blit_shader(gpu_dispatch_guard gpu_dispatch_guard.comp)
+ add_gpu_blit_shader(gpu_queue_probe gpu_queue_probe.comp)
+ add_gpu_blit_shader(gpu_fingerprint_or gpu_fingerprint_or.comp)
+ add_gpu_blit_shader(gpu_tracked_collect gpu_tracked_collect.comp)
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 0212d0f6..575e579a 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1,6 +1,7 @@
+ #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
+ #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
+ 
++#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
+ #include "common/abi.h"
+ #include "common/assert.h"
+ #include "common/common.h"
+@@ -370,6 +371,19 @@ private:
+ 	uint64_t                              m_diag_thread_dims_tag   = 0; // [diag] CS address of the conversion
+ 	// Records the conversion; returns the offset of the converted VkDispatchIndirectCommand in
+ 	// m_thread_dims_ring.
++	// Guarded prediction (ShaderRecompiler::IR::LoadPrediction): records the check in front of a compute dispatch
++	// prepared from predicted loads. The dispatch then takes its workgroup counts from the returned offset of
++	// m_guard_ring (vkCmdDispatchIndirect): when every prediction holds on the GPU, `groups` - or the counts an
++	// earlier step left on the GPU, at the device address source_device or in the cache buffer over the guest
++	// address source_guest - and zeros otherwise.
++	uint64_t RecordDispatchGuard(CommandBuffer& buffer, std::span<const ShaderRecompiler::IR::LoadPrediction> predictions,
++	                             uint64_t source_device, uint64_t source_guest, const uint32_t (&groups)[3]);
++	vk::PipelineLayout      m_guard_layout   = nullptr;
++	vk::Pipeline            m_guard_pipeline = nullptr;
++	std::unique_ptr<Buffer> m_guard_ring;
++	std::unique_ptr<Buffer> m_guard_report;
++	uint32_t                m_guard_next     = 0;
++	uint32_t                m_guard_reported = 0; // mismatches read from m_guard_report so far
+ 	uint64_t RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
+ 	                                    const uint32_t (&group_size)[3]);
+ 	std::vector<UpscalerContext>          m_upscaler_contexts;
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index a861d137..6ce29217 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -53,6 +53,7 @@
+ #include <vector>
+ 
+ #include "gpu_blit_shaders/gpu_dispatch_threads_spv.h"
++#include "gpu_blit_shaders/gpu_dispatch_guard_spv.h"
+ #include "gpu_blit_shaders/gpu_fingerprint_or_spv.h"
+ 
+ namespace Libs::Graphics {
+@@ -1377,7 +1378,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
+ 
+ 	const auto& program   = input_info.stage.module->info;
+ 	const auto& resources = *input_info.stage.resources;
+-	if (resources.specialization_reads.empty() &&
++	if (resources.specialization_reads.empty() && resources.predictions.empty() &&
+ 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
+ 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+ 	                           thread_group_z, mode))) {
+@@ -1431,6 +1432,13 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
+ 	}
+ 	RebindImages(bindings);
+ 	BindSharedMemory(m_context, input_info, bindings);
++	// Prepared from predicted loads: the check goes first and gives the dispatch its counts.
++	const bool guarded      = !resources.predictions.empty();
++	uint64_t   guard_offset = 0;
++	if (guarded) {
++		const uint32_t direct_groups[3] = {thread_group_x, thread_group_y, thread_group_z};
++		guard_offset                    = RecordDispatchGuard(buffer, resources.predictions, 0u, 0u, direct_groups);
++	}
+ 	RebindBuffers(bindings);
+ 
+ 	// From here to the dispatch nothing but this dispatch is recorded: a batch stays open.
+@@ -1446,9 +1454,9 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
+ 		if (overlap_module.info.info.uses_gds) OverlapNoteShared("GDS");
+ 		if (input_info.lds_storage || bindings.shared_memory.buffer != nullptr) OverlapNoteShared("a shared memory buffer");
+ 	}
+-	const bool batched = ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
+-	                                          batch_accesses, batch_reads_anything);
+-	g_diag_cb_op = batched ? "direct, batched" : "direct, not batchable";
++	const bool batched = !guarded && ComputeBatchAccesses(input_info, bindings, m_context.GetPipelineCache().SplitPass(),
++	                                                      batch_accesses, batch_reads_anything);
++	g_diag_cb_op = batched ? "direct, batched" : guarded ? "direct, guarded" : "direct, not batchable";
+ 	std::optional<ComputeBatchScope> batch_scope;
+ 	if (batched) batch_scope.emplace();
+ 	const auto vk_buffer = buffer.Handle();
+@@ -1530,6 +1538,7 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
+ 	                                   std::max(input_info.threads_num[2], 1u);
+ 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+ 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
++		EXIT_NOT_IMPLEMENTED(guarded); // (GDS programs are not predicted: SrtWalker.cpp LearnPrediction)
+ 		// A single guest wave per group can run in launch order without a device-wide
+ 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
+ 		for (uint32_t z = 0; z < thread_group_z; ++z) {
+@@ -1560,7 +1569,11 @@ void RenderExecutor::DispatchDirectPass(CommandBuffer& buffer, uint32_t thread_g
+ 		}
+ 		const auto crumb = DiagBreadcrumbBegin(vk_buffer, 1u, input_info.stage.module->info.shader_hash,
+ 		                                       (uint64_t {g_diag_split_id} << 32u | g_diag_split_pass), thread_group_x, thread_group_y, thread_group_z);
+-		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
++		if (guarded) {
++			vk_buffer.dispatchIndirect(m_guard_ring->Handle(), guard_offset);
++		} else {
++			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
++		}
+ 		DiagBreadcrumbEnd(vk_buffer, crumb);
+ 		m_context.GetBufferCache().StampWrites();
+ 		DiagGpuTimerEnd(vk_buffer, diag_timer);
+@@ -1803,6 +1816,19 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
+ 			g_diag_thread_dims.last = now;
+ 		}
+ 	}
++	// Prepared from predicted loads: the check goes first and gives the dispatch its counts (the ones worked out
++	// here, or the ones an earlier step left on the GPU).
++	if (const auto& predictions = input_info.stage.resources->predictions; !predictions.empty()) {
++		// (The counts in guest memory's cache buffer go by their guest address: obtaining the buffers of the
++		// predicted values can merge cache buffers, after which args_buffer may be another one.)
++		const bool in_ring = !cpu_groups && args_buffer == m_thread_dims_ring.get();
++		const auto device  = in_ring ? args_buffer->BufferDeviceAddress() + args_offset : uint64_t {0};
++		const auto guest   = cpu_groups || in_ring ? uint64_t {0} : args_addr;
++		g_diag_cb_op       = "indirect, guarded";
++		args_offset        = RecordDispatchGuard(buffer, predictions, device, guest, groups);
++		args_buffer        = m_guard_ring.get();
++		cpu_groups         = false;
++	}
+ 	if (records_fingerprints) {
+ 		m_split_fp = cpu_groups ? decltype(m_split_fp) {.recorded = true, .arguments = 0, .groups = {groups[0], groups[1], groups[2]}}
+ 		                        : decltype(m_split_fp) {.recorded = true, .arguments = args_buffer->BufferDeviceAddress() + args_offset, .groups = {}};
+@@ -1856,6 +1882,129 @@ void RenderExecutor::DispatchIndirectPass(CommandBuffer& buffer, uint64_t args_a
+ }
+ 
+ 
++uint64_t RenderExecutor::RecordDispatchGuard(CommandBuffer& buffer, std::span<const ShaderRecompiler::IR::LoadPrediction> predictions,
++                                             uint64_t source_device, uint64_t source_guest, const uint32_t (&groups)[3]) {
++	constexpr uint64_t Slot    = 16u; // VkDispatchIndirectCommand, padded
++	constexpr uint32_t Slots   = 4096u;
++	constexpr uint32_t Reports = 256u;
++	auto&              graphics = m_context.GetGraphics();
++	if (m_guard_pipeline == nullptr) {
++		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 112u};
++		vk::PipelineLayoutCreateInfo layout_info {};
++		layout_info.pushConstantRangeCount = 1;
++		layout_info.pPushConstantRanges    = &push;
++		RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr, &m_guard_layout),
++		                     "create dispatch guard pipeline layout");
++		m_guard_pipeline = CreateComputePipeline(graphics.device, GPU_DISPATCH_GUARD_SPV, m_guard_layout,
++		                                         "create dispatch guard pipeline");
++		m_guard_ring = std::make_unique<Buffer>(
++		    graphics, m_context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
++		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndirectBuffer |
++		        vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eTransferDst,
++		    Slot * Slots);
++		m_guard_report = std::make_unique<Buffer>(graphics, m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
++		                                          vk::BufferUsageFlagBits::eStorageBuffer |
++		                                              vk::BufferUsageFlagBits::eShaderDeviceAddress |
++		                                              vk::BufferUsageFlagBits::eTransferDst,
++		                                          16u + 16u * Reports);
++		std::memset(m_guard_report->Mapped().data(), 0, m_guard_report->Mapped().size());
++	}
++	{
++		// What the checks recorded so far found wrong (read whenever a check is recorded: no waiting).
++		const auto* words = reinterpret_cast<const volatile uint32_t*>(m_guard_report->Mapped().data());
++		const auto  count = words[0];
++		if (count - m_guard_reported > Reports) m_guard_reported = count - Reports; // (older ones were overwritten)
++		for (; m_guard_reported != count; ++m_guard_reported) {
++			const volatile uint32_t* event = words + 4u + (m_guard_reported & (Reports - 1u)) * 4u;
++			if (event[3] == 0u) break; // counted, not written yet: next time
++			if (event[3] == 2u) {
++				std::fprintf(stderr, "[diag] ABSURD guarded dispatch: workgroup counts (%u, %u, %u) - zeroed\n", event[0], event[1], event[2]);
++				std::fflush(stderr);
++				continue;
++			}
++			ShaderRecompiler::IR::SrtWalkerNoteMisprediction(event[0], event[1], event[2]);
++		}
++	}
++	struct {
++		uint64_t groups;
++		uint64_t source;
++		uint64_t report;
++		uint32_t checks;
++		uint32_t limit;
++		uint32_t direct[4];
++		uint64_t address[4];
++		uint32_t assumed[4];
++		uint32_t tag[4];
++	} parameters {};
++	static_assert(sizeof(parameters) == 112u);
++	EXIT_IF(predictions.size() > ShaderRecompiler::IR::MaxLoadPredictions);
++	// The values as the GPU holds them: the cache buffers over the guest dwords. Obtaining one can merge cache
++	// buffers, so all are obtained once before any device address is taken.
++	auto& cache = m_context.GetBufferCache();
++	for (const auto& prediction: predictions) (void)cache.ObtainBuffer(prediction.address & ~uint64_t {3}, sizeof(uint32_t), false);
++	if (source_guest != 0u) (void)cache.ObtainBuffer(source_guest, sizeof(vk::DispatchIndirectCommand), false);
++	for (size_t i = 0; i < predictions.size(); ++i) {
++		auto [value_buffer, offset] = cache.ObtainBuffer(predictions[i].address & ~uint64_t {3}, sizeof(uint32_t), false);
++		parameters.address[i]       = value_buffer->BufferDeviceAddress() + offset;
++		parameters.assumed[i]       = predictions[i].value;
++		parameters.tag[i]           = predictions[i].tag;
++	}
++	if (source_guest != 0u) {
++		auto [source_buffer, offset] = cache.ObtainBuffer(source_guest, sizeof(vk::DispatchIndirectCommand), false);
++		source_device                = source_buffer->BufferDeviceAddress() + offset;
++	}
++	const uint64_t slot  = Slot * (m_guard_next++ % Slots);
++	parameters.groups    = m_guard_ring->BufferDeviceAddress() + slot;
++	parameters.source    = source_device;
++	parameters.report    = m_guard_report->BufferDeviceAddress();
++	parameters.direct[0] = groups[0];
++	parameters.direct[1] = groups[1];
++	parameters.direct[2] = groups[2];
++	parameters.checks    = static_cast<uint32_t>(predictions.size());
++	// [diag] KYTY_DIAG_GUARD_LIMIT=1 (bring-up of the guarded prediction): counts over 2^26 workgroups are zeroed
++	// and reported. Diagnostic only, not a fix: such counts hang this GPU, and the cause has to be found.
++	static const bool diag_limit = [] {
++		const char* value = std::getenv("KYTY_DIAG_GUARD_LIMIT");
++		return value != nullptr && value[0] == '1';
++	}();
++	parameters.limit = diag_limit ? (1u << 26u) : 0u;
++	{
++		// [diag] The first guarded dispatches in full.
++		static uint32_t logged = 0;
++		if (logged < 60u) {
++			++logged;
++			std::string text;
++			for (size_t i = 0; i < predictions.size(); ++i)
++				text += fmt::format(" [tag {} guest 0x{:x} device 0x{:x} assumed 0x{:08x}]", predictions[i].tag, predictions[i].address,
++				                    parameters.address[i], predictions[i].value);
++			std::fprintf(stderr, "[diag] guarded dispatch #%u: counts %s (%u, %u, %u), source device 0x%llx guest 0x%llx, slot %llu;%s\n",
++			             logged, source_device != 0u ? "from the GPU, else" : "direct", groups[0], groups[1], groups[2],
++			             static_cast<unsigned long long>(source_device), static_cast<unsigned long long>(source_guest),
++			             static_cast<unsigned long long>(slot / Slot), text.c_str());
++			std::fflush(stderr);
++		}
++	}
++	const DiagGpuScope gpu_scope(m_context.GetCommandScheduler(), "dispatch guard");
++	buffer.EndRendering();
++	const auto command = buffer.Handle();
++	// The writers of the values (and of the source counts, and earlier readers of this slot) come first.
++	vk::MemoryBarrier before {};
++	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++	before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
++	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader, {}, 1,
++	                        &before, 0, nullptr, 0, nullptr);
++	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_guard_pipeline);
++	command.pushConstants(m_guard_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters), &parameters);
++	command.dispatch(1, 1, 1);
++	vk::MemoryBarrier after {};
++	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
++	after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead;
++	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
++	                        vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eComputeShader, {}, 1,
++	                        &after, 0, nullptr, 0, nullptr);
++	return slot;
++}
++
+ uint64_t RenderExecutor::RecordThreadDimsConversion(CommandRecorder command, uint64_t threads_address,
+                                                     const uint32_t (&group_size)[3]) {
+ 	const DiagGpuScope gpu_scope(m_context.GetCommandScheduler(), "thread-count conversion");
+diff --git a/src/graphics/shader/recompiler/ir/ResourceSnapshot.h b/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
+index 13e513d9..ef43a7b2 100644
+--- a/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
++++ b/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
+@@ -30,7 +30,19 @@ struct UniformFill {
+ 	bool operator==(const UniformFill&) const = default;
+ };
+ 
++// Guarded prediction. A walker load of bytes a shader may still rewrite, answered from guest memory without
++// waiting for the GPU (the value had never differed while it was waited for). The dispatch prepared from it
++// must run only if the GPU still finds `value` at `address`: the renderer records a check in front of it
++// (RenderExecutor::RecordDispatchGuard), which cancels the dispatch otherwise and reports `tag`.
++// NOT exact: a dispatch cancelled that way is lost for the frame (decision of 2026-12-23, to be revisited).
++struct LoadPrediction {
++	uint64_t address = 0;
++	uint32_t value   = 0;
++	uint32_t tag     = 0;
++};
++
+ struct ResourceSnapshot {
++	std::vector<LoadPrediction>  predictions; // compute programs only; empty when nothing was predicted
+ 	std::vector<DescriptorValue> buffers;
+ 	std::vector<DescriptorValue> images;
+ 	std::vector<DescriptorValue> samplers;
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index 2553b21a..38267382 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -3105,14 +3105,19 @@ bool MaterializeImpl(const ResourcePlan& program, const SrtRuntime& runtime,
+ 		snapshot.flattened_srt = prewalk->flat;
+ 		if (capture_reads) reads.insert(reads.end(), prewalk->reads.begin(), prewalk->reads.end());
+ 		snapshot.gpu_fills.clear();
++		snapshot.predictions.clear();
+ 		walked = true;
+ 		diag_scope.Mark(1);
+ 	} else {
+ 		SrtWalkerAllowGpuFills(true);
++		// (Only compute dispatches record the check a predicted load needs: RenderExecutor::RecordDispatchGuard.)
++		SrtWalkerAllowPredictions(program.stage == ShaderType::Compute);
+ 		walked = WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr);
+ 		diag_scope.Mark(1); // [diag] walker
+-		snapshot.gpu_fills = SrtWalkerTakeGpuFills();
++		snapshot.gpu_fills   = SrtWalkerTakeGpuFills();
++		snapshot.predictions = SrtWalkerTakePredictions();
+ 		SrtWalkerAllowGpuFills(false);
++		SrtWalkerAllowPredictions(false);
+ 		if (SrtWalkerYielded()) return false; // abandoned for a queue yield: the dispatch runs again later
+ 	}
+ 	if (!walked) {
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+index ee8d39ab..f0db702f 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+@@ -1980,15 +1980,116 @@ namespace {
+ // Run-time buffer requests (ResourceTracking.h). A compute program (plain, or linked but no split pass) whose walk keeps waiting for the GPU at
+ // one load that forms a buffer's V#: after RuntimeBufferWaits such waits its read-only buffers with that V# are
+ // asked to be read by address. GPU thread only. On: the file C:/Dev/kyty_rtbuf_on (requests made stay).
+-std::atomic<bool> g_runtime_buffers_enabled {false};
++std::atomic<bool> g_runtime_buffers_enabled {false}; // (set with the staged pipeline; the predictions go by it too)
++
++// ---- Guarded prediction (LoadPrediction, ResourceSnapshot.h). GPU thread only, but for the counters. ----
++// A load site (program, load instruction) learns for PredictLearnWaits waits: predicted from then on if the
++// synchronized value never differed from guest memory's and the value is not followed as a pointer. And only an
++// address that was synchronized before and still holds the value it had then is predicted (g_verified): what
++// guest memory holds at an address that never was synchronized need not be such a value at all, and the host
++// prepares the dispatch from it (a first version predicted a stale 0x2fa where a pointer belonged and ended in
++// "invalid buffer discovery request"). A site with PredictWrongLimit wrong predictions goes back to waiting.
++// Off: the file C:/Dev/kyty_predict_off.
++constexpr uint32_t PredictLearnWaits   = 256;
++constexpr uint32_t PredictLearnChecked = 64; // of them at verified addresses, at most 1% of those wrong
++constexpr uint32_t PredictWrongLimit = 4;
++struct PredictSite {
++	uint32_t waits = 0, differ = 0, checked = 0;
++	uint64_t predicted = 0, wrong = 0;
++	uint8_t  state = 0; // 0 learning, 1 predicting, 2 refused
++	uint64_t shader = 0;
++};
++std::unordered_map<uint64_t, PredictSite> g_predict_sites;
++struct PredictionRecord {
++	uint64_t address = 0, site = 0;
++};
++std::vector<PredictionRecord> g_prediction_ring(65536); // by tag & 0xffff
++uint32_t                      g_prediction_next = 1;
++std::unordered_map<uint64_t, uint32_t> g_verified; // address -> the value its last synchronized load read
++thread_local bool                        t_allow_predictions = false;
++thread_local std::vector<LoadPrediction> t_predictions;
++std::atomic<uint64_t> g_diag_predicted {0}, g_diag_mispredicted {0}, g_diag_predict_sites {0};
++
++bool PredictionsOn() {
++	if (!g_runtime_buffers_enabled.load(std::memory_order_relaxed)) return false;
++	static int64_t checked = 0;
++	static bool    on      = true;
++	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
++		checked = now;
++		on      = !std::filesystem::exists("C:/Dev/kyty_predict_off");
++	}
++	return on;
++}
++
++uint64_t PredictSiteKey(uint64_t rip) {
++	const auto offset = static_cast<uint32_t>(rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()));
++	return t_walk_plan->shader_hash * 0x9E3779B97F4A7C15ull + offset;
++}
++
++// The load at rip reads bytes a shader may still rewrite (stale = what guest memory holds): answer it without
++// the GPU?
++bool TryPredictLoad(uint64_t rip, uint64_t address, uint32_t stale) {
++	if (!t_allow_predictions || t_walk_plan == nullptr || t_running_walker == nullptr || !PredictionsOn()) return false;
++	const auto key   = PredictSiteKey(rip);
++	const auto found = g_predict_sites.find(key);
++	if (found == g_predict_sites.end() || found->second.state != 1u) return false;
++	for (const auto& known: t_predictions)
++		if (known.address == address) return known.value == stale;
++	if (t_predictions.size() >= MaxLoadPredictions) return false;
++	// Only what a synchronized load of this address read, and guest memory still holds.
++	if (const auto verified = g_verified.find(address); verified == g_verified.end() || verified->second != stale) return false;
++	const auto tag                    = g_prediction_next++;
++	g_prediction_ring[tag & 0xffffu] = {address, key};
++	t_predictions.push_back({address, stale, tag});
++	found->second.predicted++;
++	g_diag_predicted.fetch_add(1, std::memory_order_relaxed);
++	return true;
++}
++
++// A load that did wait: stale = guest memory's value before, value = the synchronized one.
++void LearnPrediction(uint64_t rip, uint64_t address, uint32_t stale, uint32_t value) {
++	if (t_walk_plan == nullptr || t_running_walker == nullptr || t_walk_plan->stage != ShaderType::Compute ||
++	    DiagMaterializeKind() == 0u || !PredictionsOn()) return;
++	auto& site = g_predict_sites[PredictSiteKey(rip)];
++	if (site.state == 2u) return;
++	// Would this load have been predicted (its address verified, guest memory unchanged since), and wrongly?
++	const auto known         = g_verified.find(address);
++	const bool would_predict = known != g_verified.end() && known->second == stale;
++	// What this address really held: from now on it may be predicted while guest memory still shows that value.
++	if (g_verified.size() > (size_t {1} << 20u)) g_verified.clear();
++	g_verified[address] = value;
++	if (site.state != 0u) return;
++	site.shader = t_walk_plan->shader_hash;
++	site.waits++;
++	site.checked += would_predict ? 1u : 0u;
++	site.differ += would_predict && stale != value ? 1u : 0u;
++	// Judged on the loads that would have been predicted: enough of them, or the site goes on learning (for a
++	// while: a site whose addresses never repeat has nothing to predict).
++	const bool few_wrong = site.differ * 100u <= site.checked; // (a header that changes costs its object one dispatch)
++	if (site.waits < PredictLearnWaits || (site.checked < PredictLearnChecked && few_wrong && site.waits < 64u * PredictLearnWaits))
++		return;
++	// (GDS programs dispatch workgroup by workgroup, which the check's indirect dispatch cannot do.)
++	const bool pointer = (t_last_site_uses & UsePointer) != 0u;
++	const bool ok      = few_wrong && site.checked >= PredictLearnChecked && !pointer && !t_walk_plan->info.uses_gds;
++	site.state         = ok ? 1u : 2u;
++	if (ok) g_diag_predict_sites.fetch_add(1, std::memory_order_relaxed);
++	std::fprintf(stderr, "[predict] shader 0x%016llx: a load (uses %u) waited %u times for the GPU; %u of them would have been "
++	             "predicted, %u of those wrongly: %s\n", static_cast<unsigned long long>(site.shader), t_last_site_uses, site.waits,
++	             site.checked, site.differ,
++	             ok ? "predicted from now on (guarded on the GPU)" : pointer ? "stays waiting (the value is followed as a pointer)"
++	                                                                        : "stays waiting");
++	std::fflush(stderr);
++}
+ 
+ void NoteDescriptorWait(uint64_t rip) {
+ 	constexpr uint32_t RuntimeBufferWaits = 32;
+ 	if (!g_runtime_buffers_enabled.load(std::memory_order_relaxed)) return;
+ 	if ((t_last_site_uses & UseDescriptor4) == 0u || t_walk_plan == nullptr || t_running_walker == nullptr ||
+ 	    t_walk_plan->stage != ShaderType::Compute || (DiagMaterializeKind() != 4u && DiagMaterializeKind() != 2u)) return;
+-	// OPT-IN for now (file C:/Dev/kyty_rtbuf_on): alone it gains nothing in Wolverine - the wait moves to the next
+-	// shader of the chain, whose buffer with such a V# is a written one (see the notes of 2026-12-23).
++	// OPT-IN (file C:/Dev/kyty_rtbuf_on). Alone it gains nothing in Wolverine (the wait moves to the next shader of
++	// the chain, whose buffer with such a V# is a written one), and it is NOT SAFE as it stands: a bound buffer is
++	// made present and current on the GPU when it is bound, a read by address relies on the memory being in a
++	// cache buffer already. 2026-12-23: seconds after 0x78272daf629b667c took this path the GPU hung (device lost).
+ 	static int64_t checked = 0;
+ 	static bool    on      = false;
+ 	if (const auto now = Common::CoarseNowNs(); now - checked > 2'000'000'000ll) {
+@@ -2053,6 +2154,11 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
+ 	uint32_t   stale   = 0;
+ 	const bool pending = Libs::LibKernel::Memory::GpuBytesPending(address, sizeof(uint32_t)) &&
+ 	                     Libs::LibKernel::Memory::TryReadBacking(address, &stale, sizeof(stale));
++	if (pending && TryPredictLoad(rip, address, stale)) {
++		SrtWalkerClearFault();
++		t_sync_pending = false;
++		return stale;
++	}
+ 	uint32_t   value = 0;
+ 	const bool read  = Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+ 	SrtWalkerClearFault();
+@@ -2062,6 +2168,7 @@ uint32_t SlowLoadSynchronized(uint64_t address, uint64_t rip) {
+ 		t_sync_stale   = stale;
+ 		if (pending) {
+ 			NoteDescriptorWait(rip);
++			LearnPrediction(rip, address, stale, value);
+ 			g_diag_walker_check.pending++;
+ 			if (stale == value) {
+ 				g_diag_walker_check.same++;
+@@ -2086,6 +2193,11 @@ void SrtWalkerDiagReport() {
+ 	const auto  now  = std::chrono::steady_clock::now();
+ 	if (now - last < std::chrono::seconds(2)) return;
+ 	last = now;
++	if (const auto predicted = g_diag_predicted.exchange(0); predicted != 0u || g_diag_predict_sites.load() != 0u)
++		std::fprintf(stderr, "[diag] guarded prediction 2s: %llu loads answered from guest memory without waiting (%llu load sites "
++		             "predicting), %llu found wrong by the GPU (their dispatches did nothing)\n",
++		             (unsigned long long)predicted, (unsigned long long)g_diag_predict_sites.load(),
++		             (unsigned long long)g_diag_mispredicted.exchange(0));
+ 	std::fprintf(stderr, "[diag] walker check 2s: %llu loads of GPU-written pages without a fault (%llu left to the "
+ 	             "GPU copy, %llu synchronized)%s\n",
+ 	             (unsigned long long)g_diag_walker_check.slow.exchange(0),
+@@ -2205,6 +2317,43 @@ void SrtWalkerAllowGpuFills(bool allow) {
+ 	t_gpu_fills.clear();
+ }
+ 
++void SrtWalkerAllowPredictions(bool allow) {
++	t_allow_predictions = allow;
++	t_predictions.clear();
++}
++
++std::vector<LoadPrediction> SrtWalkerTakePredictions() {
++	return std::exchange(t_predictions, {});
++}
++
++void SrtWalkerNoteMisprediction(uint32_t tag, uint32_t assumed, uint32_t actual) {
++	const auto record = g_prediction_ring[tag & 0xffffu];
++	g_diag_mispredicted.fetch_add(1, std::memory_order_relaxed);
++	if (record.address == 0u) return;
++	g_verified.erase(record.address); // its next load waits, which brings guest memory up to date
++	const auto found = g_predict_sites.find(record.site);
++	if (found == g_predict_sites.end()) return;
++	auto& site = found->second;
++	site.wrong++;
++	static uint32_t printed = 0;
++	if (printed < 40u) {
++		++printed;
++		std::fprintf(stderr, "[predict] shader 0x%016llx: the GPU found 0x%08x at 0x%llx where 0x%08x was assumed - that dispatch "
++		             "did nothing; the address is synchronized at its next load (#%llu of %llu predictions of the site)\n",
++		             static_cast<unsigned long long>(site.shader), actual, static_cast<unsigned long long>(record.address), assumed,
++		             static_cast<unsigned long long>(site.wrong), static_cast<unsigned long long>(site.predicted));
++	}
++	// Wrong more than a few times early on, or more than 2% of the time: the site waits again.
++	if (site.state == 1u && site.wrong >= PredictWrongLimit && site.wrong * 50u > site.predicted) {
++		site.state = 2u;
++		g_diag_predict_sites.fetch_sub(1, std::memory_order_relaxed);
++		std::fprintf(stderr, "[predict] shader 0x%016llx: %llu of %llu predictions of one load were wrong: it waits again\n",
++		             static_cast<unsigned long long>(site.shader), static_cast<unsigned long long>(site.wrong),
++		             static_cast<unsigned long long>(site.predicted));
++	}
++	std::fflush(stderr);
++}
++
+ std::vector<std::pair<uint32_t, uint64_t>> SrtWalkerTakeGpuFills() {
+ 	return std::exchange(t_gpu_fills, {});
+ }
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+index 945c859e..578634d6 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+@@ -141,6 +141,14 @@ void        SrtWalkerClearFault();
+ bool                                       SrtWalkerDeferToGpu(uint64_t rip, uint64_t address);
+ void                                       SrtWalkerAllowGpuFills(bool allow);
+ std::vector<std::pair<uint32_t, uint64_t>> SrtWalkerTakeGpuFills();
++// Guarded prediction (LoadPrediction, ResourceSnapshot.h). While allowed on this thread (the walk of a compute
++// dispatch that will record the check), a load that waited for the GPU often enough without ever reading a
++// different value completes with guest memory's value and is listed. At most MaxLoadPredictions per walk.
++constexpr size_t            MaxLoadPredictions = 4;
++void                        SrtWalkerAllowPredictions(bool allow);
++std::vector<LoadPrediction> SrtWalkerTakePredictions();
++// GPU thread: the check found the prediction with this tag wrong. Its address is synchronized at its next load.
++void SrtWalkerNoteMisprediction(uint32_t tag, uint32_t assumed, uint32_t actual);
+ 
+ // Nonnegative affine coefficients: element zero is constant, remaining elements are
+ // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.

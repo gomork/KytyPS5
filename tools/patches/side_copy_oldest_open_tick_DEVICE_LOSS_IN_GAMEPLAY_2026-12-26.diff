@@ -1,0 +1,52 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 66a6606c..b9a9c84f 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -2199,8 +2199,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 	}
+ 
+ 	if constexpr (!async) {
+-		// All pages last written in a submitted command buffer: copy them on the side.
+-		const auto current = m_scheduler.CurrentTick();
++		// All pages last written in a submitted command buffer: copy them on the side. (Two lanes: "submitted" means
++		// older than BOTH recorders' open buffers - the other lane's open buffer may hold an older tick than the
++		// caller's.)
++		const auto current = m_scheduler.OldestOpenTick();
+ 		bool       side    = SideCopyEnabled() && defer_publish == nullptr;
+ 		const auto large = NewestLargeMark(vaddr, vaddr + size);
+ 		side             = side && large < current;
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index 90ea5919..bff0b415 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -2010,6 +2010,16 @@ void CommandScheduler::Bump() {
+ 	g_diag_bumps++;
+ }
+ 
++uint64_t CommandScheduler::OldestOpenTick() {
++	const auto current = CurrentTick();
++	if (!m_reserve || !g_is_gpu_thread) return current;
++	auto oldest = current;
++	for (const auto first: m_first) {
++		if (first != 0u && first < oldest) oldest = first;
++	}
++	return oldest;
++}
++
+ uint32_t CommandScheduler::DiagOpenWork() const noexcept {
+ 	if (!m_reserve || !g_is_gpu_thread) return 0u;
+ 	const auto& mine   = Cmd();
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.h b/src/graphics/host_gpu/renderer/commandScheduler.h
+index 0b2f524b..8726dd86 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.h
++++ b/src/graphics/host_gpu/renderer/commandScheduler.h
+@@ -143,6 +143,9 @@ public:
+ 	void               WaitRecorded();
+ 	[[nodiscard]] bool     OverlapPolicy();
+ 	[[nodiscard]] uint64_t OtherOpenFirst() const noexcept { return m_first[1u - Recorder()]; }
++	// The oldest tick an OPEN command buffer holds - the caller's or, with two recorders, the other one's: work
++	// stamped with an older tick has been handed to the queue (or to its recording thread). Call with the renderer.
++	[[nodiscard]] uint64_t OldestOpenTick();
+ 	void                   Conflict(const char* why);
+ 	// [diag] Bit 0: the other recorder's command buffer holds recorded work that is not submitted; bit 1: the caller's.
+ 	[[nodiscard]] uint32_t DiagOpenWork() const noexcept;

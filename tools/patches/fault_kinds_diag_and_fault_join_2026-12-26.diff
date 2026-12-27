@@ -1,0 +1,271 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 22099863..66a6606c 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -30,7 +30,9 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cstring>
++#include <condition_variable>
+ #include <memory>
++#include <mutex>
+ #include <utility>
+ #include <vector>
+ #include <vk_mem_alloc.h>
+@@ -872,8 +874,27 @@ struct DiagSparse {
+ // [diag] Faults from other threads: time until the GPU thread runs them vs time running them.
+ struct DiagFaultLatency {
+ 	uint64_t remote = 0, during_gpu_wait = 0, fast_done = 0, fast_rejected = 0;
++	// [diag] "fault kinds 2s": [0 read, 1 write][0 nothing left to do, 1 settled without a copy, 2 downloaded].
++	uint64_t kind_count[2][3] {};
++	double   kind_ms[2][3] {};
++	// Why the fast path said no: 0 blocked (walker batch / GC), 1 no buffer or not plain, 2 a guarded or waiting window,
++	// 3 no finished tracked writer known, 4 needs a copy.
++	uint64_t fast_no[5] {};
+ 	double   queue_ms = 0, work_ms = 0, during_gpu_wait_ms = 0;
+ } g_diag_fault_latency;
++// [diag] Fault join (BufferCache::FlushWriteFault), and its run-time switch: the file C:/Dev/kyty_faultjoin_on.
++std::atomic<uint64_t> g_diag_fault_joined {0}, g_diag_fault_join_saved {0}, g_diag_fault_join_ns {0};
++bool FaultJoinOn() {
++	static std::atomic<int64_t> checked {0};
++	static std::atomic<bool>    on {false};
++	const auto now = Common::CoarseNowNs();
++	if (auto last = checked.load(std::memory_order_relaxed);
++	    now - last > 2'000'000'000ll && checked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
++		std::error_code ec;
++		on.store(std::filesystem::exists("C:/Dev/kyty_faultjoin_on", ec), std::memory_order_relaxed);
++	}
++	return on.load(std::memory_order_relaxed);
++}
+ 
+ struct DiagLazy {
+ 	uint64_t scans = 0, sync_scans = 0, words = 0, written_pages = 0, unprotected_binds = 0;
+@@ -1414,39 +1435,66 @@ void BufferCache::SettleOtherDownload(uint64_t vaddr, uint64_t size) {
+ }
+ 
+ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
+-	if (m_fast_fault_blocked != 0 || m_write_track == nullptr || WriteTrackOff() || TrackedReadbackEnabled()) return false;
++	auto& diag_no = g_diag_fault_latency.fast_no;
++	if (m_fast_fault_blocked != 0 || m_write_track == nullptr || WriteTrackOff() || TrackedReadbackEnabled()) {
++		diag_no[0]++;
++		return false;
++	}
+ 	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+ 		g_diag_fault_latency.fast_done++;
+ 		return true; // settled meanwhile
+ 	}
+ 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+-	if (owner == nullptr || !*owner) return false;
++	if (owner == nullptr || !*owner) {
++		diag_no[1]++;
++		return false;
++	}
+ 	const auto& buffer = m_slot_buffers[*owner];
+-	if (!buffer.IsInBounds(vaddr, size) || buffer.shared || buffer.sparse) return false;
++	if (!buffer.IsInBounds(vaddr, size) || buffer.shared || buffer.sparse) {
++		diag_no[1]++;
++		return false;
++	}
+ 	const auto start = std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
+ 	const auto end   = std::min(std::max(start + DownloadWindowSize, vaddr + size), buffer.CpuAddress() + buffer.Size());
+-	if (end > ShaderRecompiler::WriteTrackCoverage) return false;
++	if (end > ShaderRecompiler::WriteTrackCoverage) {
++		diag_no[1]++;
++		return false;
++	}
+ 	for (size_t thread = 0; thread < 2u; ++thread) {
+-		if (m_download_guard_begin[thread] < end && start < m_download_guard_end[thread]) return false;
++		if (m_download_guard_begin[thread] < end && start < m_download_guard_end[thread]) {
++			diag_no[2]++;
++			return false;
++		}
+ 	}
+ 	// Nor the window of a fault's download inside which operations are being executed.
+-	if (g_nested_download.active && g_nested_download.begin < end && start < g_nested_download.end) return false;
++	if (g_nested_download.active && g_nested_download.begin < end && start < g_nested_download.end) {
++		diag_no[2]++;
++		return false;
++	}
+ 	// Nor a window of a walker batch whose lane handed the renderer over (either lane's).
+ 	for (const auto& set: g_batch_windows) {
+-		if (set.Covers(start, end - start)) return false;
++		if (set.Covers(start, end - start)) {
++			diag_no[2]++;
++			return false;
++		}
+ 	}
+ 	// Nor the window of a download whose thread handed the renderer over (either thread's).
+ 	for (const auto& window: g_download_windows) {
+ 		if (const auto window_end = window.end.load(std::memory_order_acquire);
+-		    window_end != 0u && window.begin.load(std::memory_order_acquire) < end && start < window_end)
++		    window_end != 0u && window.begin.load(std::memory_order_acquire) < end && start < window_end) {
++			diag_no[2]++;
+ 			return false;
++		}
+ 	}
+ 	// Every tracked writer of the window finished, as DownloadBufferMemory requires to trust the bits.
+ 	constexpr uint64_t word_bytes = uint64_t {32} << 12u;
+ 	const auto         begin_w    = Common::AlignDown(start, word_bytes);
+ 	const auto         end_w      = Common::AlignUp(end, word_bytes);
+ 	const auto         newest     = NewestLargeMark(begin_w, end_w);
+-	if (newest == 0u || newest >= m_scheduler.CurrentTick() || !m_scheduler.IsFree(newest)) return false;
++	if (newest == 0u || newest >= m_scheduler.CurrentTick() || !m_scheduler.IsFree(newest)) {
++		diag_no[3]++;
++		return false;
++	}
+ 	std::vector<uint32_t> bits((end_w - begin_w) >> 17u);
+ 	m_write_track->Invalidate(begin_w >> 17u << 2u, bits.size() * sizeof(uint32_t));
+ 	std::memcpy(bits.data(), m_write_track->Mapped().data() + (begin_w >> 17u << 2u), bits.size() * sizeof(uint32_t));
+@@ -1467,6 +1515,7 @@ bool BufferCache::TryFastReadFault(uint64_t vaddr, uint64_t size) {
+ 	});
+ 	if (needs_copy) {
+ 		g_diag_fault_latency.fast_rejected++;
++		diag_no[4]++;
+ 		return false;
+ 	}
+ 	m_memory_tracker.ForEachDownloadRange<false>(start, end - start, [&](uint64_t address, uint64_t bytes) noexcept {
+@@ -2608,6 +2657,25 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+ 			             (unsigned long long)g_diag_fault_latency.during_gpu_wait, g_diag_fault_latency.during_gpu_wait_ms,
+ 			             g_diag_fault_latency.work_ms, (unsigned long long)g_diag_fault_latency.fast_done,
+ 			             (unsigned long long)g_diag_fault_latency.fast_rejected);
++			{
++				const auto& f = g_diag_fault_latency;
++				std::fprintf(stderr,
++				             "[diag] fault kinds 2s: READ faults: %llu nothing left to do (%.0f ms), %llu settled without a copy "
++				             "(%.0f ms), %llu downloaded (%.0f ms); WRITE faults: %llu / %llu / %llu (%.0f / %.0f / %.0f ms); the fast "
++				             "path said no: %llu blocked, %llu no plain buffer, %llu a guarded window, %llu no finished tracked "
++				             "writer, %llu needs a copy\n",
++				             (unsigned long long)f.kind_count[0][0], f.kind_ms[0][0], (unsigned long long)f.kind_count[0][1],
++				             f.kind_ms[0][1], (unsigned long long)f.kind_count[0][2], f.kind_ms[0][2],
++				             (unsigned long long)f.kind_count[1][0], (unsigned long long)f.kind_count[1][1],
++				             (unsigned long long)f.kind_count[1][2], f.kind_ms[1][0], f.kind_ms[1][1], f.kind_ms[1][2],
++				             (unsigned long long)f.fast_no[0], (unsigned long long)f.fast_no[1], (unsigned long long)f.fast_no[2],
++				             (unsigned long long)f.fast_no[3], (unsigned long long)f.fast_no[4]);
++			}
++			if (const auto joined = g_diag_fault_joined.exchange(0); joined != 0u || FaultJoinOn())
++				std::fprintf(stderr, "[diag] fault join 2s: %llu write faults waited for another thread's fault in their window "
++				             "(%.0f ms), %llu of them then needed nothing from the renderer\n",
++				             (unsigned long long)joined, static_cast<double>(g_diag_fault_join_ns.exchange(0)) / 1e6,
++				             (unsigned long long)g_diag_fault_join_saved.exchange(0));
+ 			g_diag_fault_latency = {};
+ 			std::fprintf(stderr, "[diag] sparse heap 2s: %llu shared granules (%.0f MB); +%llu in %llu migrations (%.0f ms), "
+ 			             "%llu queued; %llu game read faults on the heap; %llu copies skipped, %llu writer waits (%.0f ms)\n",
+@@ -2734,11 +2802,74 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+ 	if (m_memory_tracker.IsHot(vaddr, size) && !CommandScheduler::InDeferredOperation()) {
+ 		m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size] { DownloadTrackedNow(vaddr, size); });
+ 	}
+-	m_memory_tracker.InvalidateRegion(vaddr, size,
+-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
++	m_memory_tracker.InvalidateRegion(vaddr, size, [this, vaddr, size] { FlushWriteFault(vaddr, size); });
+ 	QueueBdaSync(vaddr, size);
+ }
+ 
++// Write faults of the game's threads in flight, by 512 KB download window. Serving one settles its whole window (a
++// download, or nothing but the tracker when the write-tracking bits say "all clean"), and the game's threads write
++// neighbouring pages at the same time: two thirds of the write faults found nothing left to do when the renderer got
++// to them. So a thread that faults in a window another thread's fault is being served for waits for that one and
++// asks the tracker again - which decides and marks the page CPU-written under its lock, as for any write to memory
++// the GPU did not write. Run-time switch: the file C:/Dev/kyty_faultjoin_on.
++namespace {
++struct FaultInFlight {
++	std::mutex              mutex;
++	std::condition_variable served;
++	bool                    done = false;
++};
++std::mutex                                                   g_faults_mutex;
++std::unordered_map<uint64_t, std::shared_ptr<FaultInFlight>> g_faults_in_flight;
++} // namespace
++
++void BufferCache::FlushWriteFault(uint64_t vaddr, uint64_t size) {
++	if (GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation() || !FaultJoinOn()) {
++		ReadMemory(vaddr, size, true);
++		return;
++	}
++	const auto                     window = vaddr / DownloadWindowSize;
++	std::shared_ptr<FaultInFlight> mine;
++	for (;;) {
++		std::shared_ptr<FaultInFlight> other;
++		{
++			std::scoped_lock lock(g_faults_mutex);
++			auto [entry, inserted] = g_faults_in_flight.try_emplace(window);
++			if (inserted) {
++				entry->second = mine = std::make_shared<FaultInFlight>();
++			} else {
++				other = entry->second;
++			}
++		}
++		if (!other) break; // this thread serves the window
++		const auto begin = std::chrono::steady_clock::now();
++		{
++			std::unique_lock lock(other->mutex);
++			other->served.wait(lock, [&] { return other->done; });
++		}
++		g_diag_fault_joined.fetch_add(1, std::memory_order_relaxed);
++		g_diag_fault_join_ns.fetch_add(
++		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()),
++		    std::memory_order_relaxed);
++		// The window was served. Is this page still GPU-written (a part the other fault left, or written again)?
++		bool again = false;
++		m_memory_tracker.InvalidateRegion(vaddr, size, [&again] { again = true; });
++		if (!again) {
++			g_diag_fault_join_saved.fetch_add(1, std::memory_order_relaxed);
++			return; // (the tracker marked it CPU-written; InvalidateMemory queues the BDA sync)
++		}
++	}
++	ReadMemory(vaddr, size, true);
++	{
++		std::scoped_lock lock(g_faults_mutex);
++		g_faults_in_flight.erase(window);
++	}
++	{
++		std::scoped_lock lock(mine->mutex);
++		mine->done = true;
++	}
++	mine->served.notify_all();
++}
++
+ namespace {
+ // [diag] Game write faults (file C:/Dev/kyty_diag_writefaults): a game write to memory the GPU wrote
+ // first downloads what the GPU wrote in the window around it. Is that data then overwritten anyway?
+@@ -3031,10 +3162,18 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+ 		struct WorkTimer {
+ 			bool                                  remote;
+ 			std::chrono::steady_clock::time_point started;
++			bool                                  write;
++			uint64_t                              copies_before;
++			uint32_t                              needed = 0; // 0 nothing left to do, 1 GPU-written: settled or downloaded
+ 			~WorkTimer() {
+-				if (remote) g_diag_fault_latency.work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
++				if (!remote) return;
++				const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
++				g_diag_fault_latency.work_ms += ms;
++				const auto kind = needed == 0u ? 0u : g_diag_downloads.copy_calls != copies_before ? 2u : 1u;
++				g_diag_fault_latency.kind_count[write ? 1 : 0][kind]++;
++				g_diag_fault_latency.kind_ms[write ? 1 : 0][kind] += ms;
+ 			}
+-		} work_timer {remote, started};
++		} work_timer {remote, started, is_write, g_diag_downloads.copy_calls};
+ 		if (remote) {
+ 			const auto waited = std::chrono::duration<double, std::milli>(started - queued_at).count();
+ 			g_diag_fault_latency.remote++;
+@@ -3067,6 +3206,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+ 		t_download_handed = false;
+ 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+ 		if (IsRegionGpuModified(vaddr, size)) {
++			work_timer.needed = 1u;
+ 			// A CPU access met GPU-written memory: the label readback takes its chunks from now on.
+ 			NoteReadbackWanted(vaddr, size);
+ 			// Tracked memory whose writers have all finished settles in one wide window: the
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index aa608f1c..213ddb3f 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -65,6 +65,8 @@ public:
+ 	KYTY_CLASS_NO_COPY(BufferCache);
+ 
+ 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
++	// A game write met GPU-written memory (called by the memory tracker on the faulting thread).
++	void                   FlushWriteFault(uint64_t vaddr, uint64_t size);
+ 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+ 	// [diag] Names the caller of the next ReadMemory calls on this thread (flush causes).
+ 	struct DiagReadSite {
