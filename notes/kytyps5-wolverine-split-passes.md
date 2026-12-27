@@ -8,6 +8,19 @@ metadata:
   modified: 2026-12-27T01:30:51.627Z
 ---
 
+STATE 2026-12-27 EVENING - EVERYTHING PUSHED, MOVE TO LINUX
+  The user said: "push everything we have.. i am going to reinstall linux". Done:
+  - fork gomork/KytyPS5, branch wolverine-amd-fixes = 4e0de0c8 = the former local HEAD. Nothing is unpushed.
+    Every "N commits not pushed" line further down is history.
+  - fork branch wolverine-notes-and-tools (no shared history, the user chose to push it to the public fork):
+    notes/ (these memory files), tools/ (the scripts of C:/Dev/kyty_tools + sources of gpuclock, sampler,
+    spvval), tools/patches/ (all patch records, plus the diff of the throw-away branch
+    exp-bound-and-drop-2026-12-23 against 7ab1a0cf), untracked-sources/ExecLiveness.cpp/.h.
+  - NOT saved (large, can be made again): built exes, logs, traces, GPU profiler captures, _diag_screens,
+    the pipeline cache. The game dump and the firmware files are the user's to carry over.
+  On Linux: every C:/Dev path, switch file path and PowerShell script named below is Windows-only and has to
+  be re-made; the fps figures were measured on the AMD Windows driver and do not carry over.
+
 Repo C:\Dev\KytyPS5, branch wolverine-amd-fixes, pushed to fork gomork/KytyPS5 up to ccd6e119 (2026-12-18).
 READ FIRST: docs/table-calls-design.md (our split-pass design + its "Open" list) and [[check-prior-work-before-proposing]].
 
