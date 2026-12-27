@@ -59,6 +59,14 @@ namespace Libs::Graphics {
 
 namespace {
 
+// [diag] KYTY_DIAG_REUSE=1: how often a lookup could be answered from an earlier one with the same
+// content ("[diag] reuse by content 2s", see DiagReuseRecord).
+bool DiagReuseOn();
+void DiagReuseRecord(uint32_t kind, const void* program, const ShaderRecompiler::IR::ResourcePlan& plan,
+                     const ShaderRecompiler::IR::ResourceSnapshot& resources, const void* module, int64_t find_ns,
+                     int64_t search_ns, uint32_t candidates);
+void DiagReuseFrame();
+
 // Table-call programs run as one dispatch per linked function (KYTY_SPLIT_TABLE_CALLS=0 links
 // every function into one program instead, which AMD's driver may take very long to compile).
 bool SplitTableCalls() {
@@ -314,6 +322,8 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
                                                  ShaderRecompiler::IR::ResourcePremat*   premat) {
 	// A cached program whose resources no longer materialize (the game changed its tables) goes
 	// back through translation, which skips or recovers the dispatch like a first failure does.
+	const bool diag_reuse       = DiagReuseOn();
+	const auto diag_reuse_start = diag_reuse ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	uint32_t diag_caller_end = UINT32_MAX;
 	if (HasCalls && call_source) {
 		const auto& tail = call_source->decoded.instructions.back();
@@ -383,7 +393,10 @@ static int64_t  window = 0;
 			std::fprintf(stderr, "[diag] cached program no longer materializes: retranslating\n");
 		return nullptr;
 	}
+	const auto diag_search_start = diag_reuse ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	uint32_t   diag_candidates   = 0;
 	for (auto& candidate: modules) {
+		++diag_candidates;
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
 		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
@@ -392,6 +405,13 @@ static int64_t  window = 0;
 		}
 		if constexpr (HasCalls) {
 			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+		}
+		if (diag_reuse) {
+			const auto now = std::chrono::steady_clock::now();
+			const auto ns  = [](auto span) { return std::chrono::duration_cast<std::chrono::nanoseconds>(span).count(); };
+			DiagReuseRecord(!HasCalls ? (resource_plan.stage == ShaderType::Compute ? 1u : 0u) : g_diag_in_split_pass ? 2u : 3u,
+			                this, resource_plan, resources, &candidate, ns(now - diag_reuse_start), ns(now - diag_search_start),
+			                diag_candidates);
 		}
 		return &candidate;
 	}
@@ -658,6 +678,162 @@ bool DiagRepeatOn() {
 	return on;
 }
 
+bool DiagReuseOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DIAG_REUSE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+// [diag] Reuse by content. Per lookup that found its module (kinds: 0 draw stage, 1 plain compute, 2 split
+// pass, 3 other linked):
+// - the INPUT key = program + what the walk loaded for the image and sampler descriptors (their slots in
+//   the walker's scratch and the active flags) - what a memo could test before evaluating anything;
+// - the RESULT key = program + the image and sampler descriptors of the snapshot + the module found;
+// - the FULL key = result key + the buffer descriptors.
+// Each key is looked up among the keys of this frame, the previous frame and the 120 frames before.
+// "another result" = an input key seen before whose result key differs now (a table's content changed, or
+// an input the key does not hold).
+struct DiagReuse {
+	struct Seen {
+		uint32_t frame = 0;
+		uint64_t out   = 0;
+	};
+	struct Kind {
+		uint64_t lookups = 0, images = 0, samplers = 0, tables = 0, no_scratch = 0;
+		std::array<uint64_t, 4> in {}, out {}, all {}; // this frame, previous frame, earlier, new
+		uint64_t in_other = 0, in_other_tables = 0, in_hit_tables = 0, last_same = 0;
+		int64_t  find_ns = 0, search_ns = 0;
+		uint64_t candidates = 0;
+	};
+	std::mutex                                             mutex;
+	std::array<Kind, 4>                                    kinds;
+	std::array<std::unordered_map<uint64_t, Seen>, 4>      in_keys;
+	std::array<std::unordered_map<uint64_t, uint32_t>, 4>  out_keys, all_keys;
+	std::unordered_map<const void*, uint64_t>              last_in;
+	std::atomic<uint32_t>                                  frame {1};
+	std::chrono::steady_clock::time_point                  last = std::chrono::steady_clock::now();
+};
+DiagReuse g_diag_reuse;
+
+void DiagReuseFrame() {
+	if (DiagReuseOn()) g_diag_reuse.frame.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DiagReuseRecord(uint32_t kind, const void* program, const ShaderRecompiler::IR::ResourcePlan& plan,
+                     const ShaderRecompiler::IR::ResourceSnapshot& resources, const void* module, int64_t find_ns,
+                     int64_t search_ns, uint32_t candidates) {
+	namespace IR = ShaderRecompiler::IR;
+	thread_local std::vector<uint32_t> words;
+	words.clear();
+	bool         tables  = false;
+	const size_t sources = plan.descriptor_sources.size();
+	// The walker's scratch holds a descriptor per source, then the active flags of sources and images.
+	const bool scratch = plan.srt_scratch.size() * sizeof(uint64_t) >= sources * 36u + sources + plan.info.images.size() + 8u;
+	const auto add_source = [&](uint32_t source) {
+		if (source >= sources) {
+			words.push_back(0xffffffffu);
+			return;
+		}
+		if (plan.descriptor_sources[source].indirect_descriptor.has_value()) tables = true;
+		const bool          active = IR::WalkedActive(plan, source);
+		IR::DescriptorValue value;
+		const bool          known = active && IR::WalkedDescriptor(plan, source, value);
+		words.push_back((active ? 1u : 0u) | (known ? 2u : 0u));
+		words.insert(words.end(), value.dwords.begin(), value.dwords.end());
+	};
+	if (scratch) {
+		for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
+			add_source(plan.info.images[i].source);
+			words.push_back(IR::WalkedImageActive(plan, i) ? 1u : 0u);
+		}
+		for (const auto& sampler: plan.info.samplers) {
+			add_source(sampler.source);
+			if (sampler.source < sources && plan.descriptor_sources[sampler.source].indirect_descriptor.has_value())
+				for (const auto source: plan.descriptor_sources[sampler.source].indirect_descriptor->sources) add_source(source);
+		}
+	}
+	const auto values = [](const std::vector<IR::DescriptorValue>& list) {
+		return XXH3_64bits(list.data(), list.size() * sizeof(IR::DescriptorValue));
+	};
+	const auto identity = reinterpret_cast<uint64_t>(program) * 0x9e3779b97f4a7c15ull;
+	const auto in_key   = identity ^ XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
+	const auto out_key  = identity ^ values(resources.images) ^ (values(resources.samplers) * 5u) ^
+	                      (reinterpret_cast<uint64_t>(module) * 0xc2b2ae3d27d4eb4full);
+	const auto all_key  = out_key ^ (values(resources.buffers) * 7u);
+
+	auto&            d = g_diag_reuse;
+	std::scoped_lock lock(d.mutex);
+	const auto       frame = d.frame.load(std::memory_order_relaxed);
+	const auto       age   = [&](uint32_t seen) { return seen == frame ? 0u : seen + 1u == frame ? 1u : 2u; };
+	auto&            k     = d.kinds[kind & 3u];
+	k.lookups++;
+	k.images += resources.images.size();
+	k.samplers += resources.samplers.size();
+	k.tables += tables ? 1u : 0u;
+	k.no_scratch += scratch ? 0u : 1u;
+	k.find_ns += find_ns;
+	k.search_ns += search_ns;
+	k.candidates += candidates;
+	if (auto [it, added] = d.in_keys[kind & 3u].try_emplace(in_key, DiagReuse::Seen {frame, out_key}); added) {
+		k.in[3]++;
+	} else {
+		k.in[age(it->second.frame)]++;
+		k.in_hit_tables += tables ? 1u : 0u;
+		if (it->second.out != out_key) {
+			k.in_other++;
+			k.in_other_tables += tables ? 1u : 0u;
+		}
+		it->second = {frame, out_key};
+	}
+	if (auto [it, added] = d.out_keys[kind & 3u].try_emplace(out_key, frame); added) {
+		k.out[3]++;
+	} else {
+		k.out[age(it->second)]++;
+		it->second = frame;
+	}
+	if (auto [it, added] = d.all_keys[kind & 3u].try_emplace(all_key, frame); added) {
+		k.all[3]++;
+	} else {
+		k.all[age(it->second)]++;
+		it->second = frame;
+	}
+	if (auto [it, added] = d.last_in.try_emplace(program, in_key); !added) {
+		k.last_same += it->second == in_key ? 1u : 0u;
+		it->second = in_key;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - d.last < std::chrono::seconds(2)) return;
+	d.last = now;
+	static const char* const names[] = {"draw stages", "plain compute", "split passes", "other linked"};
+	for (uint32_t i = 0; i < 4u; ++i) {
+		auto& s = d.kinds[i];
+		if (s.lookups != 0u) {
+			std::fprintf(stderr,
+			             "[diag] reuse by content 2s: %s: %llu lookups (%llu images, %llu samplers; %llu with table descriptors, %llu "
+			             "without a walk); input key seen this frame %llu, last frame %llu, earlier %llu, new %llu; of the hits %llu "
+			             "gave another result (%llu with tables; hits with tables %llu); same input as the program's last lookup "
+			             "%llu; result key this frame %llu, last frame %llu, earlier %llu, new %llu; full key (with buffers) this frame "
+			             "%llu, last frame %llu, earlier %llu, new %llu; kept %zu inputs, %zu results; lookup %.1f ms (module search "
+			             "%.1f ms, %llu candidates compared)\n",
+			             names[i], (unsigned long long)s.lookups, (unsigned long long)s.images, (unsigned long long)s.samplers,
+			             (unsigned long long)s.tables, (unsigned long long)s.no_scratch, (unsigned long long)s.in[0],
+			             (unsigned long long)s.in[1], (unsigned long long)s.in[2], (unsigned long long)s.in[3],
+			             (unsigned long long)s.in_other, (unsigned long long)s.in_other_tables, (unsigned long long)s.in_hit_tables,
+			             (unsigned long long)s.last_same, (unsigned long long)s.out[0], (unsigned long long)s.out[1],
+			             (unsigned long long)s.out[2], (unsigned long long)s.out[3], (unsigned long long)s.all[0],
+			             (unsigned long long)s.all[1], (unsigned long long)s.all[2], (unsigned long long)s.all[3], d.in_keys[i].size(),
+			             d.out_keys[i].size(), s.find_ns / 1e6, s.search_ns / 1e6, (unsigned long long)s.candidates);
+		}
+		s = {};
+		// Keys not seen for 120 frames are dropped.
+		std::erase_if(d.in_keys[i], [&](const auto& entry) { return entry.second.frame + 120u < frame; });
+		std::erase_if(d.out_keys[i], [&](const auto& entry) { return entry.second + 120u < frame; });
+		std::erase_if(d.all_keys[i], [&](const auto& entry) { return entry.second + 120u < frame; });
+	}
+}
+
 struct DiagRepeatEntry {
 	uint64_t              walk = 0, resources = 0;
 	std::vector<uint64_t> pages;
@@ -748,6 +924,7 @@ void PipelineCache::DiagFrameEnd() {
 		}
 	}
 #endif
+	DiagReuseFrame();
 	if (!DiagRepeatOn()) return;
 	auto& d = g_diag_repeat;
 	// The pages this frame's walks read, hashed now and compared with the previous frame's end.
